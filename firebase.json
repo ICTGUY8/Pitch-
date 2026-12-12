@@ -1,8 +1,23 @@
 {
   "firestore": [
     {
-      "database": "ai-studio-android-pitchiq-901a8e66-727c-4732-88cd-84779b19c4f7",
+      "database": "ai-studio-pitch-11027f33-7ad3-4bfa-8988-67ef1afa3ad6",
       "rules": "firestore.rules"
+    }
+  ],
+  "hosting": {
+    "public": "dist",
+    "ignore": ["firebase.json", "**/.*", "**/node_modules/**"],
+    "rewrites": [
+      {
+        "source": "**",
+        "destination": "/index.html"
+      }
+    ]
+  },
+  "functions": [
+    {
+      "source": "functions"
     }
   ],
   "emulators": {
