@@ -1,0 +1,6 @@
+{
+  "name": "PitchIQ",
+  "description": "Autonomous AI football predictions & odds intelligence platform specializing in Over 2.5 Goals, BTTS Yes, Poisson modelling, multi-agent verification, and 3.00-20.00 odds combinations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

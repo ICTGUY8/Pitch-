@@ -1,0 +1,423 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidUserWorkspace(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.displayName is string && data.displayName.size() <= 120 &&
+             data.email is string && data.email.size() <= 160 &&
+             data.role in ['ADMIN', 'ANALYST'] &&
+             data.operatingMode in ['AUTONOMOUS', 'HYBRID', 'MANUAL'] &&
+             data.timezone is string && data.timezone.size() >= 2 && data.timezone.size() <= 64 &&
+             data.over25Threshold is number && data.over25Threshold >= 0.4 && data.over25Threshold <= 0.95 &&
+             data.bttsThreshold is number && data.bttsThreshold >= 0.4 && data.bttsThreshold <= 0.95 &&
+             data.dailyCombinationTarget is int && data.dailyCombinationTarget >= 1 && data.dailyCombinationTarget <= 50 &&
+             data.minOdds is number && data.minOdds >= 1.5 && data.minOdds <= 20.0 &&
+             data.maxOdds is number && data.maxOdds >= data.minOdds && data.maxOdds <= 50.0 &&
+             data.automationActive is bool &&
+             data.darkTheme is bool &&
+             data.activeModelVersion is string && data.activeModelVersion.size() >= 1 && data.activeModelVersion.size() <= 40;
+    }
+
+    function isValidProviderConfig(data) {
+      return data.providerType is string && data.providerType.size() >= 2 && data.providerType.size() <= 40 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.endpoint is string && data.endpoint.size() <= 300 &&
+             data.enabled is bool &&
+             data.priority is int && data.priority >= 1 && data.priority <= 100 &&
+             data.maskedKeyHint is string && data.maskedKeyHint.size() <= 40 &&
+             data.status in ['CONNECTED', 'MISSING_KEY', 'ERROR', 'UNTESTED'] &&
+             data.lastLatencyMs is int && data.lastLatencyMs >= 0 &&
+             data.failureCount is int && data.failureCount >= 0 &&
+             (!('lastError' in data) || data.lastError == null || (data.lastError is string && data.lastError.size() <= 300));
+    }
+
+    function isValidAiModel(data) {
+      return data.providerId is string && data.providerId.size() >= 1 && data.providerId.size() <= 128 &&
+             data.providerName is string && data.providerName.size() >= 1 && data.providerName.size() <= 80 &&
+             data.modelIdentifier is string && data.modelIdentifier.size() >= 1 && data.modelIdentifier.size() <= 160 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 160 &&
+             data.freeAvailable is bool &&
+             data.contextCapacity is int && data.contextCapacity >= 0 &&
+             data.supportsReasoning is bool &&
+             data.supportsStructuredOutput is bool &&
+             data.supportsTools is bool &&
+             data.available is bool &&
+             data.latencyMs is int && data.latencyMs >= 0 &&
+             (!('assignedAgentId' in data) || data.assignedAgentId == null || (data.assignedAgentId is string && data.assignedAgentId.size() <= 80)) &&
+             data.lastTestedStatus is string && data.lastTestedStatus.size() <= 40;
+    }
+
+    function isValidAiAgent(data) {
+      return data.agentCode is string && data.agentCode.size() >= 2 && data.agentCode.size() <= 40 &&
+             data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+             data.roleDescription is string && data.roleDescription.size() <= 300 &&
+             data.enabled is bool &&
+             data.assignedModelId is string && data.assignedModelId.size() <= 160 &&
+             data.fallbackModelId is string && data.fallbackModelId.size() <= 160 &&
+             data.lastTaskStatus is string && data.lastTaskStatus.size() <= 40 &&
+             data.tasksCompleted is int && data.tasksCompleted >= 0;
+    }
+
+    function isValidFixture(data) {
+      return data.source is string && data.source.size() >= 1 && data.source.size() <= 80 &&
+             data.externalMatchId is string && data.externalMatchId.size() >= 1 && data.externalMatchId.size() <= 128 &&
+             data.competition is string && data.competition.size() >= 1 && data.competition.size() <= 120 &&
+             data.homeTeam is string && data.homeTeam.size() >= 1 && data.homeTeam.size() <= 100 &&
+             data.awayTeam is string && data.awayTeam.size() >= 1 && data.awayTeam.size() <= 100 &&
+             data.kickoffIso is string && data.kickoffIso.size() >= 8 && data.kickoffIso.size() <= 64 &&
+             data.kickoffEpochMs is int && data.kickoffEpochMs >= 0 &&
+             data.retrievedAtIso is string && data.retrievedAtIso.size() <= 64 &&
+             data.freshnessMinutes is int && data.freshnessMinutes >= 0 &&
+             data.matchStatus in ['SCHEDULED', 'LIVE', 'FINISHED', 'POSTPONED', 'CANCELLED', 'RESCHEDULED'] &&
+             (!('homeGoals' in data) || data.homeGoals == null || (data.homeGoals is int && data.homeGoals >= 0 && data.homeGoals <= 30)) &&
+             (!('awayGoals' in data) || data.awayGoals == null || (data.awayGoals is int && data.awayGoals >= 0 && data.awayGoals <= 30)) &&
+             data.homeAvgGoalsScored is number && data.homeAvgGoalsScored >= 0 &&
+             data.homeAvgGoalsConceded is number && data.homeAvgGoalsConceded >= 0 &&
+             data.awayAvgGoalsScored is number && data.awayAvgGoalsScored >= 0 &&
+             data.awayAvgGoalsConceded is number && data.awayAvgGoalsConceded >= 0 &&
+             data.leagueAvgGoals is number && data.leagueAvgGoals > 0 &&
+             (!('homeXg' in data) || data.homeXg == null || (data.homeXg is number && data.homeXg >= 0)) &&
+             (!('awayXg' in data) || data.awayXg == null || (data.awayXg is number && data.awayXg >= 0)) &&
+             (!('over25Odds' in data) || data.over25Odds == null || (data.over25Odds is number && data.over25Odds >= 1.01)) &&
+             (!('bttsYesOdds' in data) || data.bttsYesOdds == null || (data.bttsYesOdds is number && data.bttsYesOdds >= 1.01)) &&
+             (!('oddsSource' in data) || data.oddsSource == null || (data.oddsSource is string && data.oddsSource.size() <= 80)) &&
+             data.oddsAgeMinutes is int && data.oddsAgeMinutes >= 0 &&
+             data.sampleSizeMatches is int && data.sampleSizeMatches >= 0;
+    }
+
+    function isValidPrediction(data) {
+      return data.fixtureId is string && data.fixtureId.size() >= 1 && data.fixtureId.size() <= 128 &&
+             data.homeTeam is string && data.homeTeam.size() >= 1 && data.homeTeam.size() <= 100 &&
+             data.awayTeam is string && data.awayTeam.size() >= 1 && data.awayTeam.size() <= 100 &&
+             data.competition is string && data.competition.size() >= 1 && data.competition.size() <= 120 &&
+             data.kickoffIso is string && data.kickoffIso.size() <= 64 &&
+             data.market in ['OVER_2_5', 'BTTS_YES'] &&
+             data.over25Probability is number && data.over25Probability >= 0.0 && data.over25Probability <= 1.0 &&
+             data.bttsProbability is number && data.bttsProbability >= 0.0 && data.bttsProbability <= 1.0 &&
+             data.selectedProbability is number && data.selectedProbability >= 0.0 && data.selectedProbability <= 1.0 &&
+             data.expectedHomeGoals is number && data.expectedHomeGoals >= 0.0 &&
+             data.expectedAwayGoals is number && data.expectedAwayGoals >= 0.0 &&
+             data.expectedTotalGoals is number && data.expectedTotalGoals >= 0.0 &&
+             data.decimalOdds is number && data.decimalOdds >= 1.0 &&
+             data.edgeValue is number &&
+             data.confidenceScore is number && data.confidenceScore >= 0.0 && data.confidenceScore <= 1.0 &&
+             data.modelVersion is string && data.modelVersion.size() >= 1 && data.modelVersion.size() <= 40 &&
+             data.dataSource is string && data.dataSource.size() <= 80 &&
+             data.supportingEvidence is string && data.supportingEvidence.size() <= 800 &&
+             data.contradictoryEvidence is string && data.contradictoryEvidence.size() <= 800 &&
+             data.verificationStatus in ['PENDING_REVIEW', 'VERIFIED', 'REJECTED'] &&
+             (!('rejectionReason' in data) || data.rejectionReason == null || (data.rejectionReason is string && data.rejectionReason.size() <= 300)) &&
+             data.settlementStatus in ['PENDING', 'WON', 'LOST', 'VOID', 'POSTPONED', 'UNVERIFIED'] &&
+             (!('actualHomeGoals' in data) || data.actualHomeGoals == null || (data.actualHomeGoals is int && data.actualHomeGoals >= 0)) &&
+             (!('actualAwayGoals' in data) || data.actualAwayGoals == null || (data.actualAwayGoals is int && data.actualAwayGoals >= 0));
+    }
+
+    function isValidCombination(data) {
+      return data.targetGroup is string && data.targetGroup.size() >= 1 && data.targetGroup.size() <= 40 &&
+             data.rangeGroup is string && data.rangeGroup.size() >= 1 && data.rangeGroup.size() <= 40 &&
+             data.combinedOdds is number && data.combinedOdds >= 1.01 &&
+             data.jointProbability is number && data.jointProbability >= 0.0 && data.jointProbability <= 1.0 &&
+             data.riskRating in ['LOW', 'MEDIUM', 'HIGH', 'ELEVATED'] &&
+             data.verificationStatus in ['VERIFIED', 'PENDING', 'REJECTED'] &&
+             data.settlementStatus in ['PENDING', 'WON', 'LOST', 'VOID', 'POSTPONED', 'UNVERIFIED'] &&
+             data.selectionCount is int && data.selectionCount >= 1 && data.selectionCount <= 15 &&
+             data.selections is list && data.selections.size() >= 1 && data.selections.size() <= 15 &&
+             data.bookmakerSource is string && data.bookmakerSource.size() <= 80 &&
+             data.oddsTimestampIso is string && data.oddsTimestampIso.size() <= 64;
+    }
+
+    function isValidAgentTask(data) {
+      return data.pipelineRunId is string && data.pipelineRunId.size() <= 128 &&
+             data.agentId is string && data.agentId.size() <= 64 &&
+             data.stage is string && data.stage.size() <= 64 &&
+             data.inputRefs is string && data.inputRefs.size() <= 500 &&
+             data.outputSummary is string && data.outputSummary.size() <= 1500 &&
+             data.confidence is number && data.confidence >= 0.0 && data.confidence <= 1.0 &&
+             data.evidenceRefs is string && data.evidenceRefs.size() <= 500 &&
+             data.executionStatus in ['COMPLETED', 'REJECTED', 'FAILED', 'FALLBACK'];
+    }
+
+    function isValidAssistantMemory(data) {
+      return data.category in ['DECISION', 'REJECTED', 'MODEL_PERF', 'ERROR_PATTERN', 'IMPROVEMENT', 'REPORT'] &&
+             data.temporalScope in ['LIVE', 'HISTORICAL'] &&
+             data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 1500 &&
+             (!('relatedEntityId' in data) || data.relatedEntityId == null || (data.relatedEntityId is string && data.relatedEntityId.size() <= 128));
+    }
+
+    function isValidAssistantMessage(data) {
+      return data.role in ['USER', 'ASSISTANT', 'SYSTEM_TOOL'] &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 8000 &&
+             data.requiresApproval is bool &&
+             (!('approvalAction' in data) || data.approvalAction == null || (data.approvalAction is string && data.approvalAction.size() <= 200)) &&
+             data.approvalStatus in ['NONE', 'PENDING', 'APPROVED', 'DENIED'];
+    }
+
+    function isValidSystemError(data) {
+      return data.severity in ['INFO', 'WARNING', 'ERROR', 'CRITICAL'] &&
+             data.sourceComponent is string && data.sourceComponent.size() >= 1 && data.sourceComponent.size() <= 120 &&
+             data.diagnosis is string && data.diagnosis.size() >= 1 && data.diagnosis.size() <= 1000 &&
+             data.resolutionStatus in ['OPEN', 'RETRIED', 'FALLBACK_USED', 'RESOLVED'];
+    }
+
+    function isValidAuditLog(data) {
+      return data.actor is string && data.actor.size() >= 1 && data.actor.size() <= 120 &&
+             data.action is string && data.action.size() >= 1 && data.action.size() <= 160 &&
+             data.details is string && data.details.size() <= 1000;
+    }
+
+    function isValidBacktestRun(data) {
+      return data.modelVersion is string && data.modelVersion.size() >= 1 && data.modelVersion.size() <= 40 &&
+             data.sampleCount is int && data.sampleCount >= 0 &&
+             data.accuracy is number &&
+             data.precision is number &&
+             data.recall is number &&
+             data.brierScore is number &&
+             data.logLoss is number &&
+             data.roiPercent is number &&
+             data.maxDrawdownPercent is number &&
+             data.recommendedOver25Threshold is number &&
+             data.recommendedBttsThreshold is number &&
+             data.promoted is bool &&
+             data.notes is string && data.notes.size() <= 1000;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) && isValidId(userId) &&
+                       isValidUserWorkspace(incoming(), userId) &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'email', 'role', 'operatingMode', 'timezone', 'over25Threshold', 'bttsThreshold', 'dailyCombinationTarget', 'minOdds', 'maxOdds', 'automationActive', 'darkTheme', 'activeModelVersion', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'role', 'operatingMode', 'timezone', 'over25Threshold', 'bttsThreshold', 'dailyCombinationTarget', 'minOdds', 'maxOdds', 'automationActive', 'darkTheme', 'activeModelVersion', 'createdAt', 'updatedAt']) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if isOwner(userId) && isValidId(userId) &&
+                       isValidUserWorkspace(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'operatingMode', 'timezone', 'over25Threshold', 'bttsThreshold', 'dailyCombinationTarget', 'minOdds', 'maxOdds', 'automationActive', 'darkTheme', 'activeModelVersion', 'updatedAt']);
+      allow delete: if false;
+
+      match /providers/{providerId} {
+        allow get: if isOwner(userId) && isValidId(providerId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(providerId) &&
+                         isValidProviderConfig(incoming()) &&
+                         incoming().keys().hasAll(['providerType', 'name', 'endpoint', 'enabled', 'priority', 'maskedKeyHint', 'status', 'lastLatencyMs', 'failureCount', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['providerType', 'name', 'endpoint', 'enabled', 'priority', 'maskedKeyHint', 'status', 'lastLatencyMs', 'failureCount', 'lastError', 'createdAt', 'updatedAt']) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt);
+        allow update: if isOwner(userId) && isValidId(providerId) &&
+                         isValidProviderConfig(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'endpoint', 'enabled', 'priority', 'maskedKeyHint', 'status', 'lastLatencyMs', 'failureCount', 'lastError', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(providerId);
+      }
+
+      match /ai_models/{modelId} {
+        allow get: if isOwner(userId) && isValidId(modelId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(modelId) &&
+                         isValidAiModel(incoming()) &&
+                         incoming().keys().hasAll(['providerId', 'providerName', 'modelIdentifier', 'displayName', 'freeAvailable', 'contextCapacity', 'supportsReasoning', 'supportsStructuredOutput', 'supportsTools', 'available', 'latencyMs', 'lastTestedStatus', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['providerId', 'providerName', 'modelIdentifier', 'displayName', 'freeAvailable', 'contextCapacity', 'supportsReasoning', 'supportsStructuredOutput', 'supportsTools', 'available', 'latencyMs', 'assignedAgentId', 'lastTestedStatus', 'createdAt', 'updatedAt']) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt);
+        allow update: if isOwner(userId) && isValidId(modelId) &&
+                         isValidAiModel(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['freeAvailable', 'contextCapacity', 'supportsReasoning', 'supportsStructuredOutput', 'supportsTools', 'available', 'latencyMs', 'assignedAgentId', 'lastTestedStatus', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(modelId);
+      }
+
+      match /ai_agents/{agentId} {
+        allow get: if isOwner(userId) && isValidId(agentId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(agentId) &&
+                         isValidAiAgent(incoming()) &&
+                         incoming().keys().hasAll(['agentCode', 'name', 'roleDescription', 'enabled', 'assignedModelId', 'fallbackModelId', 'lastTaskStatus', 'tasksCompleted', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['agentCode', 'name', 'roleDescription', 'enabled', 'assignedModelId', 'fallbackModelId', 'lastTaskStatus', 'tasksCompleted', 'createdAt', 'updatedAt']) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt);
+        allow update: if isOwner(userId) && isValidId(agentId) &&
+                         isValidAiAgent(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'assignedModelId', 'fallbackModelId', 'lastTaskStatus', 'tasksCompleted', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /fixtures/{fixtureId} {
+        allow get: if isOwner(userId) && isValidId(fixtureId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(fixtureId) &&
+                         isValidFixture(incoming()) &&
+                         incoming().keys().hasAll(['source', 'externalMatchId', 'competition', 'homeTeam', 'awayTeam', 'kickoffIso', 'kickoffEpochMs', 'retrievedAtIso', 'freshnessMinutes', 'matchStatus', 'homeAvgGoalsScored', 'homeAvgGoalsConceded', 'awayAvgGoalsScored', 'awayAvgGoalsConceded', 'leagueAvgGoals', 'oddsAgeMinutes', 'sampleSizeMatches', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['source', 'externalMatchId', 'competition', 'homeTeam', 'awayTeam', 'kickoffIso', 'kickoffEpochMs', 'retrievedAtIso', 'freshnessMinutes', 'matchStatus', 'homeGoals', 'awayGoals', 'homeAvgGoalsScored', 'homeAvgGoalsConceded', 'awayAvgGoalsScored', 'awayAvgGoalsConceded', 'leagueAvgGoals', 'homeXg', 'awayXg', 'over25Odds', 'bttsYesOdds', 'oddsSource', 'oddsAgeMinutes', 'sampleSizeMatches', 'createdAt', 'updatedAt']) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt);
+        allow update: if isOwner(userId) && isValidId(fixtureId) &&
+                         isValidFixture(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['retrievedAtIso', 'freshnessMinutes', 'matchStatus', 'homeGoals', 'awayGoals', 'homeAvgGoalsScored', 'homeAvgGoalsConceded', 'awayAvgGoalsScored', 'awayAvgGoalsConceded', 'leagueAvgGoals', 'homeXg', 'awayXg', 'over25Odds', 'bttsYesOdds', 'oddsSource', 'oddsAgeMinutes', 'sampleSizeMatches', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(fixtureId);
+      }
+
+      // Immutable historical prediction records: DELETE strictly forbidden
+      match /predictions/{predictionId} {
+        allow get: if isOwner(userId) && isValidId(predictionId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(predictionId) &&
+                         isValidPrediction(incoming()) &&
+                         incoming().keys().hasAll(['fixtureId', 'homeTeam', 'awayTeam', 'competition', 'kickoffIso', 'market', 'over25Probability', 'bttsProbability', 'selectedProbability', 'expectedHomeGoals', 'expectedAwayGoals', 'expectedTotalGoals', 'decimalOdds', 'edgeValue', 'confidenceScore', 'modelVersion', 'dataSource', 'supportingEvidence', 'contradictoryEvidence', 'verificationStatus', 'settlementStatus', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['fixtureId', 'homeTeam', 'awayTeam', 'competition', 'kickoffIso', 'market', 'over25Probability', 'bttsProbability', 'selectedProbability', 'expectedHomeGoals', 'expectedAwayGoals', 'expectedTotalGoals', 'decimalOdds', 'edgeValue', 'confidenceScore', 'modelVersion', 'dataSource', 'supportingEvidence', 'contradictoryEvidence', 'verificationStatus', 'rejectionReason', 'settlementStatus', 'actualHomeGoals', 'actualAwayGoals', 'createdAt', 'updatedAt']) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt);
+        allow update: if isOwner(userId) && isValidId(predictionId) &&
+                         isValidPrediction(incoming()) &&
+                         incoming().fixtureId == existing().fixtureId &&
+                         incoming().market == existing().market &&
+                         incoming().over25Probability == existing().over25Probability &&
+                         incoming().bttsProbability == existing().bttsProbability &&
+                         incoming().selectedProbability == existing().selectedProbability &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         existing().settlementStatus in ['PENDING', 'UNVERIFIED'] &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['verificationStatus', 'rejectionReason', 'settlementStatus', 'actualHomeGoals', 'actualAwayGoals', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /combinations/{combinationId} {
+        allow get: if isOwner(userId) && isValidId(combinationId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(combinationId) &&
+                         isValidCombination(incoming()) &&
+                         incoming().keys().hasAll(['targetGroup', 'rangeGroup', 'combinedOdds', 'jointProbability', 'riskRating', 'verificationStatus', 'settlementStatus', 'selectionCount', 'selections', 'bookmakerSource', 'oddsTimestampIso', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['targetGroup', 'rangeGroup', 'combinedOdds', 'jointProbability', 'riskRating', 'verificationStatus', 'settlementStatus', 'selectionCount', 'selections', 'bookmakerSource', 'oddsTimestampIso', 'createdAt', 'updatedAt']) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt);
+        allow update: if isOwner(userId) && isValidId(combinationId) &&
+                         isValidCombination(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         existing().settlementStatus in ['PENDING', 'UNVERIFIED'] &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['verificationStatus', 'settlementStatus', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /agent_tasks/{taskId} {
+        allow get: if isOwner(userId) && isValidId(taskId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(taskId) &&
+                         isValidAgentTask(incoming()) &&
+                         incoming().keys().hasAll(['pipelineRunId', 'agentId', 'stage', 'inputRefs', 'outputSummary', 'confidence', 'evidenceRefs', 'executionStatus', 'createdAt']) &&
+                         incoming().keys().hasOnly(['pipelineRunId', 'agentId', 'stage', 'inputRefs', 'outputSummary', 'confidence', 'evidenceRefs', 'executionStatus', 'createdAt']) &&
+                         isValidTimestamp(incoming().createdAt);
+        allow update, delete: if false;
+      }
+
+      match /assistant_memory/{memoryId} {
+        allow get: if isOwner(userId) && isValidId(memoryId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(memoryId) &&
+                         isValidAssistantMemory(incoming()) &&
+                         incoming().keys().hasAll(['category', 'temporalScope', 'summary', 'createdAt']) &&
+                         incoming().keys().hasOnly(['category', 'temporalScope', 'summary', 'relatedEntityId', 'createdAt']) &&
+                         isValidTimestamp(incoming().createdAt);
+        allow update, delete: if false;
+      }
+
+      match /assistant_messages/{messageId} {
+        allow get: if isOwner(userId) && isValidId(messageId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(messageId) &&
+                         isValidAssistantMessage(incoming()) &&
+                         incoming().keys().hasAll(['role', 'content', 'requiresApproval', 'approvalStatus', 'createdAt']) &&
+                         incoming().keys().hasOnly(['role', 'content', 'requiresApproval', 'approvalAction', 'approvalStatus', 'createdAt']) &&
+                         isValidTimestamp(incoming().createdAt);
+        allow update: if isOwner(userId) && isValidId(messageId) &&
+                         isValidAssistantMessage(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['approvalStatus']);
+        allow delete: if isOwner(userId) && isValidId(messageId);
+      }
+
+      match /system_errors/{errorId} {
+        allow get: if isOwner(userId) && isValidId(errorId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(errorId) &&
+                         isValidSystemError(incoming()) &&
+                         incoming().keys().hasAll(['severity', 'sourceComponent', 'diagnosis', 'resolutionStatus', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['severity', 'sourceComponent', 'diagnosis', 'resolutionStatus', 'createdAt', 'updatedAt']) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt);
+        allow update: if isOwner(userId) && isValidId(errorId) &&
+                         isValidSystemError(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['resolutionStatus', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /audit_logs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(logId) &&
+                         isValidAuditLog(incoming()) &&
+                         incoming().keys().hasAll(['actor', 'action', 'details', 'createdAt']) &&
+                         incoming().keys().hasOnly(['actor', 'action', 'details', 'createdAt']) &&
+                         isValidTimestamp(incoming().createdAt);
+        allow update, delete: if false;
+      }
+
+      match /backtest_runs/{runId} {
+        allow get: if isOwner(userId) && isValidId(runId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(runId) &&
+                         isValidBacktestRun(incoming()) &&
+                         incoming().keys().hasAll(['modelVersion', 'sampleCount', 'accuracy', 'precision', 'recall', 'brierScore', 'logLoss', 'roiPercent', 'maxDrawdownPercent', 'recommendedOver25Threshold', 'recommendedBttsThreshold', 'promoted', 'notes', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['modelVersion', 'sampleCount', 'accuracy', 'precision', 'recall', 'brierScore', 'logLoss', 'roiPercent', 'maxDrawdownPercent', 'recommendedOver25Threshold', 'recommendedBttsThreshold', 'promoted', 'notes', 'createdAt', 'updatedAt']) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt);
+        allow update: if isOwner(userId) && isValidId(runId) &&
+                         isValidBacktestRun(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['promoted', 'notes', 'updatedAt']);
+        allow delete: if false;
+      }
+    }
+  }
+}

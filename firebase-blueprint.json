@@ -1,0 +1,325 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Administrator/analyst workspace configuration, operating mode, timezone, and thresholds.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "email": { "type": "string" },
+        "role": { "type": "string", "enum": ["ADMIN", "ANALYST"] },
+        "operatingMode": { "type": "string", "enum": ["AUTONOMOUS", "HYBRID", "MANUAL"] },
+        "timezone": { "type": "string" },
+        "over25Threshold": { "type": "number" },
+        "bttsThreshold": { "type": "number" },
+        "dailyCombinationTarget": { "type": "integer" },
+        "minOdds": { "type": "number" },
+        "maxOdds": { "type": "number" },
+        "automationActive": { "type": "boolean" },
+        "darkTheme": { "type": "boolean" },
+        "activeModelVersion": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "role", "operatingMode", "timezone", "over25Threshold", "bttsThreshold", "dailyCombinationTarget", "minOdds", "maxOdds", "automationActive", "darkTheme", "activeModelVersion", "createdAt", "updatedAt"]
+    },
+    "ProviderConfig": {
+      "title": "ProviderConfig",
+      "description": "AI or Football Data provider metadata (raw API keys are stored encrypted locally, never in Firestore).",
+      "type": "object",
+      "properties": {
+        "providerType": { "type": "string" },
+        "name": { "type": "string" },
+        "endpoint": { "type": "string" },
+        "enabled": { "type": "boolean" },
+        "priority": { "type": "integer" },
+        "maskedKeyHint": { "type": "string" },
+        "status": { "type": "string" },
+        "lastLatencyMs": { "type": "integer" },
+        "failureCount": { "type": "integer" },
+        "lastError": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["providerType", "name", "endpoint", "enabled", "priority", "maskedKeyHint", "status", "lastLatencyMs", "failureCount", "createdAt", "updatedAt"]
+    },
+    "AiModelRecord": {
+      "title": "AiModelRecord",
+      "description": "Discovered AI model with free-availability status and verified capabilities.",
+      "type": "object",
+      "properties": {
+        "providerId": { "type": "string" },
+        "providerName": { "type": "string" },
+        "modelIdentifier": { "type": "string" },
+        "displayName": { "type": "string" },
+        "freeAvailable": { "type": "boolean" },
+        "contextCapacity": { "type": "integer" },
+        "supportsReasoning": { "type": "boolean" },
+        "supportsStructuredOutput": { "type": "boolean" },
+        "supportsTools": { "type": "boolean" },
+        "available": { "type": "boolean" },
+        "latencyMs": { "type": "integer" },
+        "assignedAgentId": { "type": "string" },
+        "lastTestedStatus": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["providerId", "providerName", "modelIdentifier", "displayName", "freeAvailable", "contextCapacity", "supportsReasoning", "supportsStructuredOutput", "supportsTools", "available", "latencyMs", "lastTestedStatus", "createdAt", "updatedAt"]
+    },
+    "AiAgentConfig": {
+      "title": "AiAgentConfig",
+      "description": "Specialist agent definition, enabled state, and assigned free models.",
+      "type": "object",
+      "properties": {
+        "agentCode": { "type": "string" },
+        "name": { "type": "string" },
+        "roleDescription": { "type": "string" },
+        "enabled": { "type": "boolean" },
+        "assignedModelId": { "type": "string" },
+        "fallbackModelId": { "type": "string" },
+        "lastTaskStatus": { "type": "string" },
+        "tasksCompleted": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["agentCode", "name", "roleDescription", "enabled", "assignedModelId", "fallbackModelId", "lastTaskStatus", "tasksCompleted", "createdAt", "updatedAt"]
+    },
+    "FootballFixture": {
+      "title": "FootballFixture",
+      "description": "Verified football match record with source provenance, kickoff time, and statistical inputs.",
+      "type": "object",
+      "properties": {
+        "source": { "type": "string" },
+        "externalMatchId": { "type": "string" },
+        "competition": { "type": "string" },
+        "homeTeam": { "type": "string" },
+        "awayTeam": { "type": "string" },
+        "kickoffIso": { "type": "string" },
+        "kickoffEpochMs": { "type": "integer" },
+        "retrievedAtIso": { "type": "string" },
+        "freshnessMinutes": { "type": "integer" },
+        "matchStatus": { "type": "string" },
+        "homeGoals": { "type": "integer" },
+        "awayGoals": { "type": "integer" },
+        "homeAvgGoalsScored": { "type": "number" },
+        "homeAvgGoalsConceded": { "type": "number" },
+        "awayAvgGoalsScored": { "type": "number" },
+        "awayAvgGoalsConceded": { "type": "number" },
+        "leagueAvgGoals": { "type": "number" },
+        "homeXg": { "type": "number" },
+        "awayXg": { "type": "number" },
+        "over25Odds": { "type": "number" },
+        "bttsYesOdds": { "type": "number" },
+        "oddsSource": { "type": "string" },
+        "oddsAgeMinutes": { "type": "integer" },
+        "sampleSizeMatches": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["source", "externalMatchId", "competition", "homeTeam", "awayTeam", "kickoffIso", "kickoffEpochMs", "retrievedAtIso", "freshnessMinutes", "matchStatus", "homeAvgGoalsScored", "homeAvgGoalsConceded", "awayAvgGoalsScored", "awayAvgGoalsConceded", "leagueAvgGoals", "oddsAgeMinutes", "sampleSizeMatches", "createdAt", "updatedAt"]
+    },
+    "MatchPrediction": {
+      "title": "MatchPrediction",
+      "description": "Immutable pre-kickoff statistical prediction snapshot and settlement record.",
+      "type": "object",
+      "properties": {
+        "fixtureId": { "type": "string" },
+        "homeTeam": { "type": "string" },
+        "awayTeam": { "type": "string" },
+        "competition": { "type": "string" },
+        "kickoffIso": { "type": "string" },
+        "market": { "type": "string", "enum": ["OVER_2_5", "BTTS_YES"] },
+        "over25Probability": { "type": "number" },
+        "bttsProbability": { "type": "number" },
+        "selectedProbability": { "type": "number" },
+        "expectedHomeGoals": { "type": "number" },
+        "expectedAwayGoals": { "type": "number" },
+        "expectedTotalGoals": { "type": "number" },
+        "decimalOdds": { "type": "number" },
+        "edgeValue": { "type": "number" },
+        "confidenceScore": { "type": "number" },
+        "modelVersion": { "type": "string" },
+        "dataSource": { "type": "string" },
+        "supportingEvidence": { "type": "string" },
+        "contradictoryEvidence": { "type": "string" },
+        "verificationStatus": { "type": "string", "enum": ["PENDING_REVIEW", "VERIFIED", "REJECTED"] },
+        "rejectionReason": { "type": "string" },
+        "settlementStatus": { "type": "string", "enum": ["PENDING", "WON", "LOST", "VOID", "POSTPONED", "UNVERIFIED"] },
+        "actualHomeGoals": { "type": "integer" },
+        "actualAwayGoals": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fixtureId", "homeTeam", "awayTeam", "competition", "kickoffIso", "market", "over25Probability", "bttsProbability", "selectedProbability", "expectedHomeGoals", "expectedAwayGoals", "expectedTotalGoals", "decimalOdds", "edgeValue", "confidenceScore", "modelVersion", "dataSource", "supportingEvidence", "contradictoryEvidence", "verificationStatus", "settlementStatus", "createdAt", "updatedAt"]
+    },
+    "OddsCombination": {
+      "title": "OddsCombination",
+      "description": "Verified multi-match accumulator combination from 3.00 to 20.00 decimal odds.",
+      "type": "object",
+      "properties": {
+        "targetGroup": { "type": "string" },
+        "rangeGroup": { "type": "string" },
+        "combinedOdds": { "type": "number" },
+        "jointProbability": { "type": "number" },
+        "riskRating": { "type": "string" },
+        "verificationStatus": { "type": "string" },
+        "settlementStatus": { "type": "string" },
+        "selectionCount": { "type": "integer" },
+        "selections": { "type": "array" },
+        "bookmakerSource": { "type": "string" },
+        "oddsTimestampIso": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["targetGroup", "rangeGroup", "combinedOdds", "jointProbability", "riskRating", "verificationStatus", "settlementStatus", "selectionCount", "selections", "bookmakerSource", "oddsTimestampIso", "createdAt", "updatedAt"]
+    },
+    "AgentTaskRecord": {
+      "title": "AgentTaskRecord",
+      "description": "Auditable multi-agent pipeline execution record.",
+      "type": "object",
+      "properties": {
+        "pipelineRunId": { "type": "string" },
+        "agentId": { "type": "string" },
+        "stage": { "type": "string" },
+        "inputRefs": { "type": "string" },
+        "outputSummary": { "type": "string" },
+        "confidence": { "type": "number" },
+        "evidenceRefs": { "type": "string" },
+        "executionStatus": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["pipelineRunId", "agentId", "stage", "inputRefs", "outputSummary", "confidence", "evidenceRefs", "executionStatus", "createdAt"]
+    },
+    "AssistantMemoryEntry": {
+      "title": "AssistantMemoryEntry",
+      "description": "Persistent operational memory distinguishing live vs historical knowledge.",
+      "type": "object",
+      "properties": {
+        "category": { "type": "string" },
+        "temporalScope": { "type": "string" },
+        "summary": { "type": "string" },
+        "relatedEntityId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["category", "temporalScope", "summary", "createdAt"]
+    },
+    "AssistantMessage": {
+      "title": "AssistantMessage",
+      "description": "Autonomous AI Assistant chat message and approval gate record.",
+      "type": "object",
+      "properties": {
+        "role": { "type": "string" },
+        "content": { "type": "string" },
+        "requiresApproval": { "type": "boolean" },
+        "approvalAction": { "type": "string" },
+        "approvalStatus": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["role", "content", "requiresApproval", "approvalStatus", "createdAt"]
+    },
+    "SystemErrorRecord": {
+      "title": "SystemErrorRecord",
+      "description": "Transparent system failure log for error dashboard.",
+      "type": "object",
+      "properties": {
+        "severity": { "type": "string" },
+        "sourceComponent": { "type": "string" },
+        "diagnosis": { "type": "string" },
+        "resolutionStatus": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["severity", "sourceComponent", "diagnosis", "resolutionStatus", "createdAt", "updatedAt"]
+    },
+    "AuditLogRecord": {
+      "title": "AuditLogRecord",
+      "description": "Immutable administrative and autonomous audit trail.",
+      "type": "object",
+      "properties": {
+        "actor": { "type": "string" },
+        "action": { "type": "string" },
+        "details": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actor", "action", "details", "createdAt"]
+    },
+    "BacktestRunRecord": {
+      "title": "BacktestRunRecord",
+      "description": "Walk-forward validation and model calibration evaluation record.",
+      "type": "object",
+      "properties": {
+        "modelVersion": { "type": "string" },
+        "sampleCount": { "type": "integer" },
+        "accuracy": { "type": "number" },
+        "precision": { "type": "number" },
+        "recall": { "type": "number" },
+        "brierScore": { "type": "number" },
+        "logLoss": { "type": "number" },
+        "roiPercent": { "type": "number" },
+        "maxDrawdownPercent": { "type": "number" },
+        "recommendedOver25Threshold": { "type": "number" },
+        "recommendedBttsThreshold": { "type": "number" },
+        "promoted": { "type": "boolean" },
+        "notes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["modelVersion", "sampleCount", "accuracy", "precision", "recall", "brierScore", "logLoss", "roiPercent", "maxDrawdownPercent", "recommendedOver25Threshold", "recommendedBttsThreshold", "promoted", "notes", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserWorkspace" },
+      "description": "Owner-isolated workspace configuration and operational thresholds."
+    },
+    "/users/{userId}/providers/{providerId}": {
+      "schema": { "$ref": "#/entities/ProviderConfig" },
+      "description": "Configured AI and football data providers."
+    },
+    "/users/{userId}/ai_models/{modelId}": {
+      "schema": { "$ref": "#/entities/AiModelRecord" },
+      "description": "Discovered AI models with verified capabilities and free-only status."
+    },
+    "/users/{userId}/ai_agents/{agentId}": {
+      "schema": { "$ref": "#/entities/AiAgentConfig" },
+      "description": "12 specialist agents and their assigned free models."
+    },
+    "/users/{userId}/fixtures/{fixtureId}": {
+      "schema": { "$ref": "#/entities/FootballFixture" },
+      "description": "Validated upcoming and settled football fixtures."
+    },
+    "/users/{userId}/predictions/{predictionId}": {
+      "schema": { "$ref": "#/entities/MatchPrediction" },
+      "description": "Immutable pre-kickoff match predictions and settlement outcomes."
+    },
+    "/users/{userId}/combinations/{combinationId}": {
+      "schema": { "$ref": "#/entities/OddsCombination" },
+      "description": "Generated 3.00-20.00 decimal odds combinations."
+    },
+    "/users/{userId}/agent_tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/AgentTaskRecord" },
+      "description": "Auditable structured multi-agent execution tasks."
+    },
+    "/users/{userId}/assistant_memory/{memoryId}": {
+      "schema": { "$ref": "#/entities/AssistantMemoryEntry" },
+      "description": "Persistent AI assistant operational memory."
+    },
+    "/users/{userId}/assistant_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/AssistantMessage" },
+      "description": "Autonomous AI assistant conversation and approval history."
+    },
+    "/users/{userId}/system_errors/{errorId}": {
+      "schema": { "$ref": "#/entities/SystemErrorRecord" },
+      "description": "System errors and failure diagnoses."
+    },
+    "/users/{userId}/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogRecord" },
+      "description": "Immutable administrative and autonomous audit log."
+    },
+    "/users/{userId}/backtest_runs/{runId}": {
+      "schema": { "$ref": "#/entities/BacktestRunRecord" },
+      "description": "Historical backtesting and model calibration evaluations."
+    }
+  }
+}

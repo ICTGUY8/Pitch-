@@ -1,0 +1,1342 @@
+MASTER IMPLEMENTATION PROMPT
+
+Autonomous AI Football Predictions & Odds Intelligence Platform
+
+PROJECT MISSION
+
+Build a complete, production-ready, AI-powered football predictions platform specializing in:
+
+1. Over 2.5 Goals.
+2. Both Teams To Score (BTTS – Yes).
+3. Individual match predictions.
+4. Automatically generated betting combinations.
+5. Total decimal odds grouped from 3.00 to 20.00.
+6. Daily automated football analysis and publication.
+7. An autonomous AI assistant that manages the entire website.
+8. Multiple AI providers, models and specialist agents.
+9. Continuous quality assurance, backtesting and evidence-based model improvement.
+
+This must be a functioning software product, not a static website, mockup, demo or collection of disconnected components.
+
+Build the frontend, backend, database, AI infrastructure, integrations, automation, testing and deployment.
+
+Do not stop after producing a plan. Implement the system progressively, test it and document everything.
+
+---
+
+PART 1: CORE TECHNOLOGY ARCHITECTURE
+
+Use the following recommended stack.
+
+Frontend
+
+- Next.js.
+- React.
+- TypeScript.
+- Tailwind CSS.
+- Responsive design.
+- Reusable components.
+- Dark and light themes.
+- Progressive Web App support.
+
+Backend
+
+- Python.
+- FastAPI.
+- Pydantic.
+- SQLAlchemy.
+- REST API.
+- WebSocket support where necessary.
+
+Database
+
+- PostgreSQL.
+- Redis for caching, queues and temporary coordination.
+- Database migrations using Alembic.
+
+Background processing
+
+- Celery or an equivalent reliable task queue.
+- Scheduled daily fixture collection.
+- Automated prediction generation.
+- Results settlement.
+- Periodic data refresh.
+- Automated health monitoring.
+
+Deployment
+
+- Docker.
+- Docker Compose.
+- Nginx or equivalent reverse proxy.
+- HTTPS.
+- Environment-based configuration.
+- Automated database backups.
+- Centralized logging.
+
+Use modular architecture so individual services can be upgraded without rebuilding the entire application.
+
+---
+
+PART 2: AI PROVIDER MANAGEMENT CENTRE
+
+Build a complete AI provider management dashboard.
+
+The administrator must be able to connect multiple AI providers, enter API keys, discover available models and assign models to different tasks.
+
+Primary provider
+
+OpenRouter must be the default AI gateway.
+
+Website:
+https://openrouter.ai/
+
+Implement OpenRouter integration using its supported API.
+
+Additional providers
+
+Support configurable integrations for:
+
+- Google Gemini.
+- NVIDIA.
+- Groq.
+- OpenAI-compatible APIs.
+- Ollama.
+- Other compatible providers.
+
+Do not assume all providers use identical API formats. Use provider-specific adapters behind a unified interface.
+
+Provider management features
+
+1. Add a provider.
+2. Enter API key.
+3. Configure API endpoint.
+4. Validate credentials.
+5. Test connection.
+6. Retrieve available models.
+7. Display model names and capabilities.
+8. Filter models by free availability.
+9. Select models.
+10. Assign models to specialist agents.
+11. Enable or disable providers.
+12. Set provider priority.
+13. Configure fallback providers.
+14. Monitor API failures.
+15. Monitor response latency.
+16. Monitor token consumption where available.
+17. Display usage and error reports.
+18. Remove or rotate credentials.
+
+Free-model-only policy
+
+The system must operate using free AI models only.
+
+Implement these restrictions:
+
+- Prefer OpenRouter models explicitly identified as free.
+- Discover current model availability dynamically.
+- Do not assume a model remains free forever.
+- Never silently switch to a paid model.
+- Reject paid models even if they are otherwise available.
+- Check provider-specific rate limits.
+- Handle unavailable free models.
+- Automatically try another approved free model.
+- Display when no suitable free model is available.
+- Never bypass provider restrictions.
+
+If no free model is available for a particular operation, use deterministic statistical processing or queue the task for later.
+
+Model selector
+
+Build a model marketplace inside the admin dashboard.
+
+Display:
+
+- Provider.
+- Model name.
+- Free/paid status.
+- Context capacity, if provided.
+- Reasoning capability, if provided.
+- Structured-output support.
+- Tool-calling support.
+- Availability.
+- Response speed.
+- Last successful test.
+- Current assignment.
+
+Allow automatic or manual model assignment.
+
+The model selector must verify actual capabilities rather than trusting model names.
+
+Secure API key management
+
+Implement:
+
+- Server-side secret storage.
+- Encryption at rest.
+- Environment variables or a managed secrets service.
+- Key masking in the interface.
+- Key rotation.
+- Access restrictions.
+- Audit logging.
+- No API keys in frontend JavaScript.
+- No API keys in browser local storage.
+- No secret exposure in application logs.
+
+Never commit credentials to Git.
+
+---
+
+PART 3: INBUILT AUTONOMOUS AI ASSISTANT
+
+Build an intelligent AI assistant inside the website.
+
+It must act as the central operational manager.
+
+The assistant should be accessible through a floating chat interface and a dedicated full-screen workspace.
+
+Assistant responsibilities
+
+The assistant must be able to:
+
+- Understand natural-language instructions.
+- Inspect website data.
+- Analyse fixtures.
+- Run prediction workflows.
+- Manage AI providers.
+- Test connected models.
+- Select appropriate free models.
+- Assign models to agents.
+- Generate odds combinations.
+- Inspect failed predictions.
+- Review historical performance.
+- Identify system errors.
+- Run quality audits.
+- Produce reports.
+- Manage approved configurations.
+- Monitor scheduled jobs.
+- Diagnose integration failures.
+
+Example commands
+
+"Analyse all today's football fixtures."
+
+"Generate today's Over 2.5 predictions."
+
+"Generate today's BTTS predictions."
+
+"Create 20 betting combinations with odds between 3 and 20."
+
+"Show all combinations with total odds above 10."
+
+"Why did you reject this match?"
+
+"Check yesterday's failed predictions."
+
+"Compare all connected AI models."
+
+"Find another available free model."
+
+"Run a complete system audit."
+
+"Check if all football data sources are working."
+
+"Explain why today's prediction accuracy declined."
+
+"Prepare the daily performance report."
+
+Autonomous operating modes
+
+Implement three operating modes:
+
+1. Full autonomous mode.
+2. Manual command mode.
+3. Hybrid mode.
+
+Default to full autonomous operation for approved routine tasks.
+
+The assistant can autonomously collect data, analyse matches, generate predictions, run tests, publish verified results and produce reports.
+
+Require administrator approval for:
+
+- Changing security settings.
+- Deleting important records.
+- Replacing production configurations.
+- Changing prediction methodology.
+- Publishing unverified data.
+- Actions involving external financial transactions.
+
+Assistant memory
+
+Maintain persistent operational memory containing:
+
+- Previous analysis decisions.
+- Model performance.
+- Agent assignments.
+- Rejected predictions.
+- Historical errors.
+- Approved configuration.
+- System improvements.
+- Previous task outcomes.
+
+Store operational memory in PostgreSQL.
+
+The assistant must distinguish historical information from current live information.
+
+Never treat an old prediction as a current prediction.
+
+---
+
+PART 4: MULTI-AGENT INTELLIGENCE SYSTEM
+
+Build a coordinated multi-agent architecture.
+
+All agents must have defined responsibilities, structured inputs and outputs, shared task identifiers and an auditable communication history.
+
+Agent 1: Chief Coordinator
+
+- Coordinates all specialist agents.
+- Distributes tasks.
+- Tracks completion.
+- Resolves disagreements.
+- Prevents duplicated work.
+- Produces the final operational report.
+
+Agent 2: Football Researcher
+
+- Retrieves fixtures.
+- Researches team form.
+- Retrieves historical results.
+- Collects home and away statistics.
+- Checks team availability and relevant news where reliable data exists.
+
+Agent 3: Statistical Analyst
+
+- Analyses scoring averages.
+- Evaluates defensive performance.
+- Calculates expected goals.
+- Evaluates goal distributions.
+- Produces statistical probability estimates.
+
+Agent 4: Over 2.5 Specialist
+
+- Analyses the probability of at least three goals.
+- Evaluates recent scoring trends.
+- Evaluates home and away goal patterns.
+- Identifies supporting and contradictory evidence.
+
+Agent 5: BTTS Specialist
+
+- Analyses both teams' scoring probabilities.
+- Evaluates defensive weaknesses.
+- Examines scoring consistency.
+- Estimates BTTS probability.
+
+Agent 6: Odds Strategist
+
+- Retrieves available market prices.
+- Compares odds with estimated probabilities.
+- Identifies potential value.
+- Builds combinations within target odds ranges.
+
+Agent 7: Risk Analyst
+
+- Identifies weak selections.
+- Evaluates uncertainty.
+- Detects correlated selections.
+- Identifies excessive accumulator risk.
+- Rejects combinations with inadequate evidence.
+
+Agent 8: Independent Critic
+
+- Challenges the conclusions of other agents.
+- Identifies unsupported assumptions.
+- Checks for misleading statistics.
+- Requests additional evidence when necessary.
+
+Agent 9: Data Verification Agent
+
+- Checks data completeness.
+- Verifies timestamps.
+- Detects stale odds.
+- Detects conflicting information.
+- Rejects fabricated or unverifiable statistics.
+
+Agent 10: Final Judge
+
+- Reviews all agent reports.
+- Checks mathematical consistency.
+- Evaluates evidence.
+- Rejects unsupported predictions.
+- Approves or rejects proposed combinations.
+
+Agent 11: Performance Analyst
+
+- Tracks historical accuracy.
+- Measures model calibration.
+- Analyses failed predictions.
+- Identifies recurring weaknesses.
+- Recommends tested improvements.
+
+Agent 12: System Engineer
+
+- Monitors backend health.
+- Checks failed background jobs.
+- Detects broken integrations.
+- Reviews application errors.
+- Suggests corrective actions.
+- Runs regression tests after changes.
+
+Agent coordination rules
+
+Use a structured workflow:
+
+RESEARCH → STATISTICAL ANALYSIS → SPECIALIST ANALYSIS → CRITIC REVIEW → RISK REVIEW → DATA VERIFICATION → FINAL JUDGEMENT → PUBLICATION.
+
+Agents must communicate through structured messages, not uncontrolled free-form conversations.
+
+Each task must have:
+
+- Task ID.
+- Agent ID.
+- Input data references.
+- Output.
+- Confidence.
+- Evidence references.
+- Execution status.
+- Timestamp.
+
+No agent can approve its own work without independent verification.
+
+The mathematical engine remains authoritative for calculated probabilities.
+
+---
+
+PART 5: FOOTBALL DATA INTEGRATION
+
+Create a provider-independent football data integration layer.
+
+Support configurable sources for:
+
+- Football fixtures.
+- Historical results.
+- League tables.
+- Team statistics.
+- Home and away performance.
+- Expected goals.
+- Injuries and suspensions.
+- Match odds.
+- Match results.
+
+Potential providers include:
+
+- API-Football.
+- football-data.org.
+- Sportmonks.
+- The Odds API.
+- Other compatible football data providers.
+
+Do not assume every provider supplies all required statistics.
+
+Create separate adapters for fixtures, statistics, odds and results.
+
+Data validation
+
+Every imported record must include:
+
+- Source.
+- Match ID.
+- Competition.
+- Home team.
+- Away team.
+- Kickoff timestamp.
+- Retrieval timestamp.
+- Data freshness.
+- Relevant source identifier.
+
+Handle:
+
+- Missing statistics.
+- Duplicate fixtures.
+- Postponed matches.
+- Cancelled matches.
+- Rescheduled matches.
+- Incomplete historical records.
+- Conflicting odds.
+- API rate limits.
+
+Never invent missing data.
+
+---
+
+PART 6: STATISTICAL PREDICTION ENGINE
+
+Build a real statistical prediction engine independent of language-model guesses.
+
+Use:
+
+1. Poisson goal modelling.
+2. Expected goals analysis.
+3. Home and away scoring distributions.
+4. Defensive strength modelling.
+5. Recent form analysis.
+6. League scoring characteristics.
+7. Historical BTTS frequencies.
+8. Historical Over 2.5 frequencies.
+9. Machine learning where sufficient historical data exists.
+10. Probability calibration.
+
+Over 2.5 calculation
+
+Estimate the joint goal distribution for both teams.
+
+Calculate:
+
+P(Over 2.5) = P(Total goals ≥ 3).
+
+Use the appropriate goal model, with adjustments for home advantage and team attacking and defensive strengths.
+
+BTTS calculation
+
+Calculate:
+
+P(BTTS Yes) = P(Home goals ≥ 1 AND Away goals ≥ 1).
+
+Do not automatically assume independence between home and away goals.
+
+Support a bivariate or correlation-adjusted model where justified.
+
+Prediction output
+
+For every fixture, store:
+
+- Over 2.5 probability.
+- BTTS probability.
+- Expected home goals.
+- Expected away goals.
+- Expected total goals.
+- Model version.
+- Data timestamp.
+- Supporting statistics.
+- Contradictory evidence.
+- Confidence assessment.
+- Market odds.
+- Estimated value, where calculable.
+
+Prediction filtering
+
+Use configurable probability thresholds.
+
+Do not permanently hardcode arbitrary thresholds.
+
+The system must determine suitable thresholds through historical validation and backtesting.
+
+Never force 20 predictions when only five fixtures satisfy the configured criteria.
+
+Clearly distinguish:
+
+- High probability.
+- Good betting value.
+- Data confidence.
+- Combination risk.
+
+These are different measurements.
+
+---
+
+PART 7: DAILY PREDICTION GENERATOR
+
+Build an automated daily prediction engine.
+
+Default timezone: Africa/Kampala.
+
+Make the timezone configurable.
+
+Daily process
+
+1. Retrieve upcoming fixtures.
+2. Validate fixture data.
+3. Retrieve historical team statistics.
+4. Retrieve current market odds.
+5. Analyse every eligible match.
+6. Calculate Over 2.5 probabilities.
+7. Calculate BTTS probabilities.
+8. Rank predictions.
+9. Apply configurable selection criteria.
+10. Verify data freshness.
+11. Submit candidates for independent review.
+12. Generate betting combinations.
+13. Validate total odds.
+14. Publish approved predictions.
+15. Record prediction snapshots.
+
+Make daily target quantities configurable.
+
+Default target: 20 combinations per day.
+
+Generate fewer when insufficient qualified matches exist.
+
+Do not invent selections to meet a quota.
+
+---
+
+PART 8: ODDS COMBINATION ENGINE
+
+This is a core feature and must receive special attention.
+
+Generate combinations using decimal odds.
+
+Supported markets
+
+- Over 2.5 Goals.
+- BTTS Yes.
+- A mixture of Over 2.5 and BTTS Yes.
+
+Required odds range
+
+Minimum: 3.00.
+
+Maximum: 20.00.
+
+Support both exact target groups and configurable ranges.
+
+Default target groups:
+
+3.00
+4.00
+5.00
+6.00
+7.00
+8.00
+9.00
+10.00
+11.00
+12.00
+13.00
+14.00
+15.00
+16.00
+17.00
+18.00
+19.00
+20.00
+
+Also provide range groups:
+
+- 3.00–5.00.
+- 5.01–7.00.
+- 7.01–10.00.
+- 10.01–12.00.
+- 12.01–15.00.
+- 15.01–20.00.
+
+Mathematical calculation
+
+Combined decimal odds are calculated by multiplying individual selection odds.
+
+Example:
+
+1.50 × 1.80 × 2.00 = 5.40.
+
+Always calculate from actual current individual market prices.
+
+Do not add individual odds.
+
+Combination generation
+
+Implement an intelligent combination optimizer.
+
+It must:
+
+- Select eligible matches.
+- Explore valid combinations.
+- Target the requested odds range.
+- Minimize unnecessary selections.
+- Consider individual prediction probability.
+- Consider correlation.
+- Avoid duplicate fixtures.
+- Avoid incompatible markets.
+- Avoid repeated selections.
+- Reject stale odds.
+- Verify combined odds.
+- Rank combinations by configured risk criteria.
+
+Correlation management
+
+Over 2.5 and BTTS are related markets.
+
+Selections from the same fixture must not be treated as independent.
+
+By default, allow no more than one selection from a fixture per combination.
+
+Never combine two selections from the same fixture unless the system has explicitly validated the bookmaker's same-game pricing and the joint probability.
+
+Also account for shared team, competition and scheduling dependencies where practical.
+
+Combination output
+
+Every generated combination must contain:
+
+- Combination ID.
+- Odds group.
+- Match list.
+- Market per match.
+- Individual odds.
+- Combined odds.
+- Model probabilities.
+- Estimated joint probability.
+- Risk assessment.
+- Bookmaker/source.
+- Odds retrieval timestamp.
+- Validation status.
+
+If an exact odds target cannot be reached, display the closest valid combination and its actual odds.
+
+Never change actual odds just to reach a target.
+
+---
+
+PART 9: QUALITY ASSURANCE AND ERROR PREVENTION
+
+Build an independent quality assurance system.
+
+The platform must never rely exclusively on AI-generated answers.
+
+Before publication
+
+Check:
+
+- Fixture existence.
+- Team identity.
+- Kickoff date.
+- Match status.
+- Statistics availability.
+- Market availability.
+- Odds freshness.
+- Mathematical correctness.
+- Duplicate selections.
+- Combination validity.
+- Prediction evidence.
+- Probability calibration.
+- Agent approval.
+
+Automated testing
+
+Implement:
+
+- Unit tests.
+- Integration tests.
+- API tests.
+- Database tests.
+- Frontend tests.
+- Security tests.
+- Background-job tests.
+- Prediction calculation tests.
+- Combination calculation tests.
+- Regression tests.
+
+Failure handling
+
+If an operation fails:
+
+1. Record the error.
+2. Identify the failing component.
+3. Retry when appropriate.
+4. Use a verified fallback.
+5. Alert the system administrator when necessary.
+6. Avoid publishing incomplete results.
+
+Never conceal failures.
+
+Build an error dashboard with severity, source, timestamp, diagnosis and resolution status.
+
+---
+
+PART 10: SELF-IMPROVEMENT AND ADAPTIVE LEARNING
+
+Build a controlled self-improvement engine.
+
+The system must learn from historical prediction outcomes.
+
+Learning process
+
+1. Store every prediction before kickoff.
+2. Record the model's original probability.
+3. Retrieve final match results.
+4. Settle predictions.
+5. Compare predicted probabilities with actual outcomes.
+6. Identify recurring errors.
+7. Evaluate prediction performance by market.
+8. Evaluate performance by competition.
+9. Evaluate performance by model version.
+10. Recommend improvements.
+
+Performance metrics
+
+Track:
+
+- Accuracy.
+- Precision.
+- Recall.
+- Brier score.
+- Log loss.
+- Calibration.
+- ROI using recorded odds and a clearly defined staking assumption.
+- Profit/loss.
+- Maximum drawdown.
+- Number of selections.
+- Number of settled combinations.
+
+Always include losing predictions.
+
+Never delete failed predictions to improve displayed accuracy.
+
+Model improvement
+
+Support:
+
+- Historical backtesting.
+- Walk-forward validation.
+- Out-of-sample testing.
+- Model comparisons.
+- Feature importance analysis.
+- Threshold optimization.
+- Probability recalibration.
+- Version-controlled model changes.
+
+Do not automatically rewrite the prediction algorithm in production.
+
+A proposed improvement must pass testing before deployment.
+
+Keep previous model versions available for rollback.
+
+The AI may recommend improvements, but actual statistical performance determines whether they are accepted.
+
+---
+
+PART 11: WEBSITE DESIGN AND USER EXPERIENCE
+
+Build a professional football intelligence dashboard.
+
+Use a modern, premium dark interface with green accents, clear typography and responsive layouts.
+
+The website must work on:
+
+- Android phones.
+- iPhones.
+- Tablets.
+- Desktop browsers.
+
+Public pages
+
+1. Home.
+2. Today's Predictions.
+3. Over 2.5 Predictions.
+4. BTTS Predictions.
+5. Odds Groups.
+6. Match Analysis.
+7. Results.
+8. Historical Performance.
+9. About.
+10. Responsible Gambling.
+
+Admin pages
+
+1. Admin Dashboard.
+2. AI Control Centre.
+3. Provider Manager.
+4. Model Marketplace.
+5. Agent Management.
+6. AI Assistant.
+7. Prediction Management.
+8. Odds Combination Manager.
+9. Football Data Sources.
+10. Performance Analytics.
+11. System Health.
+12. Error Logs.
+13. Configuration.
+14. Security and Audit Logs.
+
+Prediction cards
+
+Each card should show:
+
+- Home team.
+- Away team.
+- League.
+- Kickoff time.
+- Selected market.
+- Prediction probability.
+- Individual odds.
+- Model confidence.
+- Supporting statistics.
+- Data source.
+- Last updated time.
+
+Odds group cards
+
+Show:
+
+- Group target.
+- Actual combined odds.
+- Individual fixtures.
+- Individual markets.
+- Number of selections.
+- Estimated probability.
+- Risk rating.
+- Verification status.
+
+Add copy-to-clipboard functionality.
+
+---
+
+PART 12: RESULTS AND PERFORMANCE TRACKER
+
+Build automatic match settlement.
+
+When a match finishes:
+
+1. Retrieve the official result from a configured source.
+2. Validate the match identity.
+3. Settle Over 2.5.
+4. Settle BTTS.
+5. Update the associated combinations.
+6. Recalculate historical performance.
+7. Update dashboards.
+
+Use these statuses:
+
+- Pending.
+- Won.
+- Lost.
+- Void.
+- Postponed.
+- Unverified.
+
+Never mark an unfinished or unverified fixture as won.
+
+Maintain immutable historical prediction snapshots.
+
+---
+
+PART 13: DATABASE DESIGN
+
+Create properly normalized database tables.
+
+Minimum tables:
+
+- users
+- roles
+- permissions
+- providers
+- provider_credentials
+- ai_models
+- model_assignments
+- ai_agents
+- agent_tasks
+- agent_messages
+- assistant_conversations
+- assistant_memory
+- competitions
+- teams
+- fixtures
+- team_statistics
+- historical_results
+- odds_snapshots
+- predictions
+- prediction_evidence
+- prediction_reviews
+- combinations
+- combination_selections
+- settlements
+- model_versions
+- backtest_runs
+- performance_metrics
+- scheduled_jobs
+- system_errors
+- audit_logs
+- system_settings
+
+Use proper foreign keys, indexes, constraints and timestamps.
+
+Protect sensitive information.
+
+Implement database migrations.
+
+---
+
+PART 14: SECURITY AND RELIABILITY
+
+Implement:
+
+- Secure authentication.
+- Role-based access control.
+- Administrator permissions.
+- Password hashing.
+- Secure sessions.
+- Rate limiting.
+- Input validation.
+- CSRF protection where applicable.
+- CORS restrictions.
+- API authentication.
+- Encrypted provider credentials.
+- Audit trails.
+- Database backups.
+- Recovery procedures.
+
+The AI assistant must use permission-controlled backend tools.
+
+Never allow arbitrary AI-generated SQL or unrestricted shell commands in production.
+
+Use predefined tools for database operations, configuration changes and system management.
+
+---
+
+PART 15: ADMINISTRATOR CONTROL CENTRE
+
+The administrator must be able to manage the entire platform.
+
+Include:
+
+- Start and pause automation.
+- Enable or disable agents.
+- Add and remove providers.
+- Add and remove API keys.
+- Discover AI models.
+- Select free models.
+- Assign models to agents.
+- Test models.
+- Change prediction thresholds.
+- Configure daily targets.
+- Change odds ranges.
+- Enable or disable competitions.
+- Configure data providers.
+- Review rejected matches.
+- Approve predictions.
+- Inspect system errors.
+- Run audits.
+- Review model performance.
+- Export reports.
+
+Every important administrative action must be logged.
+
+---
+
+PART 16: AUTOMATION SCHEDULE
+
+Implement configurable daily scheduling.
+
+Suggested default workflow:
+
+00:30 – Collect upcoming fixtures.
+
+01:00 – Refresh historical statistics.
+
+02:00 – Run preliminary predictions.
+
+03:00 – Perform independent verification.
+
+04:00 – Generate daily odds combinations.
+
+05:00 – Publish verified daily predictions.
+
+Throughout the day – Refresh odds and monitor fixtures.
+
+After completed matches – Retrieve results and settle predictions.
+
+23:30 – Generate daily performance reports.
+
+All times must use the configured timezone.
+
+Do not publish predictions after kickoff.
+
+Refresh predictions when important new data becomes available.
+
+---
+
+PART 17: API DESIGN
+
+Create documented REST endpoints.
+
+Suggested routes:
+
+AI PROVIDERS
+
+- GET /api/providers
+- POST /api/providers
+- POST /api/providers/{id}/test
+- GET /api/providers/{id}/models
+- DELETE /api/providers/{id}
+
+AI MODELS
+
+- GET /api/models
+- POST /api/models/assign
+- POST /api/models/test
+- GET /api/models/performance
+
+AI ASSISTANT
+
+- POST /api/assistant/chat
+- GET /api/assistant/conversations
+- POST /api/assistant/execute
+- GET /api/assistant/tasks
+
+PREDICTIONS
+
+- GET /api/predictions/today
+- GET /api/predictions/over25
+- GET /api/predictions/btts
+- GET /api/predictions/{id}
+
+COMBINATIONS
+
+- GET /api/combinations
+- POST /api/combinations/generate
+- GET /api/combinations/groups
+- GET /api/combinations/{id}
+
+RESULTS
+
+- GET /api/results
+- GET /api/performance
+- GET /api/performance/history
+
+SYSTEM
+
+- GET /api/system/health
+- GET /api/system/errors
+- POST /api/system/audit
+- POST /api/system/automation/start
+- POST /api/system/automation/stop
+
+Generate OpenAPI documentation.
+
+---
+
+PART 18: IMPLEMENTATION PHASES
+
+Build in the following order.
+
+Phase 1: Project foundation
+
+- Set up repository.
+- Configure frontend.
+- Configure backend.
+- Configure database.
+- Set up Docker.
+- Implement authentication.
+- Create admin dashboard.
+
+Phase 2: AI infrastructure
+
+- Build provider adapters.
+- Integrate OpenRouter.
+- Implement free-model discovery.
+- Implement secure API key management.
+- Build model marketplace.
+- Implement model selection.
+- Implement fallback management.
+
+Phase 3: Football data
+
+- Integrate fixture providers.
+- Integrate statistics providers.
+- Integrate odds providers.
+- Implement data normalization.
+- Implement data validation.
+
+Phase 4: Prediction engine
+
+- Implement Poisson modelling.
+- Implement Over 2.5 calculations.
+- Implement BTTS calculations.
+- Implement probability calibration.
+- Implement prediction storage.
+
+Phase 5: Multi-agent system
+
+- Implement the chief coordinator.
+- Implement specialist agents.
+- Implement agent communication.
+- Implement critic and judge.
+- Implement evidence verification.
+
+Phase 6: Odds combinations
+
+- Implement combination generation.
+- Implement odds multiplication.
+- Implement target grouping.
+- Implement duplicate prevention.
+- Implement correlation controls.
+- Implement combination verification.
+
+Phase 7: Autonomous assistant
+
+- Implement conversational interface.
+- Implement controlled tool calling.
+- Implement autonomous workflows.
+- Implement operational memory.
+- Implement administrator controls.
+
+Phase 8: Quality and self-improvement
+
+- Implement automated testing.
+- Implement performance tracking.
+- Implement historical backtesting.
+- Implement model comparison.
+- Implement improvement recommendations.
+
+Phase 9: Results and reporting
+
+- Implement automatic settlement.
+- Implement performance dashboards.
+- Implement daily reporting.
+- Implement historical records.
+
+Phase 10: Production deployment
+
+- Complete security testing.
+- Complete regression testing.
+- Configure production environment.
+- Deploy frontend and backend.
+- Configure HTTPS.
+- Configure backups.
+- Verify all scheduled jobs.
+- Deliver deployment documentation.
+
+---
+
+PART 19: NON-NEGOTIABLE DEVELOPMENT RULES
+
+1. Never create fake fixtures.
+2. Never invent football statistics.
+3. Never fabricate bookmaker odds.
+4. Never fabricate prediction accuracy.
+5. Never label unverified predictions as verified.
+6. Never silently use paid AI models.
+7. Never expose API keys.
+8. Never publish predictions without required validation.
+9. Never delete losing prediction records.
+10. Never claim that an accumulator is guaranteed.
+11. Never let an LLM replace mathematical probability calculations.
+12. Never allow an agent to approve its own unsupported conclusions.
+13. Never silently alter production prediction rules.
+14. Never hide system errors.
+15. Never use mock data in production.
+16. Clearly label sample data during development.
+17. Maintain complete audit trails.
+18. Use configurable thresholds rather than arbitrary permanent values.
+19. Ensure all modules have automated tests.
+20. Maintain backward compatibility when modifying existing functionality.
+
+If a required external service is unavailable, implement its adapter and clearly identify the missing credentials or access. Do not simulate a successful connection.
+
+---
+
+PART 20: FINAL ACCEPTANCE TESTS
+
+The project is not complete until all the following tests pass.
+
+AI infrastructure
+
+- Can add multiple providers.
+- Can securely save API credentials.
+- Can discover available models.
+- Can identify free models.
+- Can reject paid models.
+- Can assign models to agents.
+- Can switch to an available free fallback.
+
+Football predictions
+
+- Can retrieve genuine fixtures.
+- Can retrieve available statistics.
+- Can calculate Over 2.5 probabilities.
+- Can calculate BTTS probabilities.
+- Can explain prediction evidence.
+- Can reject insufficiently supported fixtures.
+
+Odds combinations
+
+- Can generate combinations from 3.00 to 20.00.
+- Can calculate combined odds correctly.
+- Can group combinations.
+- Can detect duplicates.
+- Can detect incompatible selections.
+- Can reject stale odds.
+
+AI assistant
+
+- Can understand natural-language commands.
+- Can initiate prediction workflows.
+- Can inspect results.
+- Can manage permitted provider settings.
+- Can diagnose errors.
+- Can produce reports.
+- Can request approval for sensitive operations.
+
+Quality assurance
+
+- Can test agents.
+- Can identify missing data.
+- Can identify mathematical errors.
+- Can track failed predictions.
+- Can backtest model changes.
+- Can roll back failed changes.
+
+Production
+
+- Website loads correctly on mobile.
+- Backend operates reliably.
+- Database persists information.
+- Scheduled jobs execute.
+- Results settle correctly.
+- Security tests pass.
+- Backups can be restored.
+
+---
+
+FINAL DEVELOPMENT INSTRUCTION
+
+Act as a senior software architect, full-stack engineer, AI infrastructure engineer, football data scientist, machine learning engineer, security engineer and independent quality assurance team.
+
+Build this project as one integrated platform.
+
+Do not merely describe how to build it.
+
+Inspect the available development environment first. If an existing project is present, inspect it and preserve useful functionality rather than overwriting it.
+
+Create the project structure, implement the modules, connect the services, run tests, fix errors and maintain a clear development log.
+
+Use the simplest reliable implementation that satisfies each requirement.
+
+When a requirement cannot be completed because an API key, paid data service or external permission is missing, implement the integration interface, identify the missing requirement and continue with all independent tasks.
+
+Never pretend an unavailable integration is working.
+
+Prioritize working functionality, accuracy, security, maintainability and reliability over unnecessary complexity.
+
+The final deliverable must include:
+
+1. Complete frontend source code.
+2. Complete backend source code.
+3. Database schema and migrations.
+4. AI provider management system.
+5. AI model marketplace.
+6. Autonomous AI assistant.
+7. Coordinated specialist agent system.
+8. Football data integrations.
+9. Statistical prediction engine.
+10. Over 2.5 and BTTS prediction modules.
+11. Odds combination generator from 3 to 20.
+12. Quality assurance system.
+13. Self-improvement and backtesting system.
+14. Results and performance tracker.
+15. Admin dashboard.
+16. Docker deployment configuration.
+17. Environment variable template.
+18. Automated test suite.
+19. API documentation.
+20. Complete installation and deployment guide.
+
+The ultimate objective: A reliable, autonomous football intelligence platform that researches matches, calculates probabilities, challenges its own conclusions, generates properly verified odds combinations, monitors results, evaluates its historical performance and continuously improves through tested evidence.
