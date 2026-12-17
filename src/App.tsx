@@ -79,10 +79,10 @@ function savePublicHistoryCache(payload: PublicDashboardPayload) {
     }
     const predictions = Array.from(predMap.values())
       .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-      .slice(0, 120);
+      .slice(0, 500);
     const combinations = Array.from(comboMap.values())
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, 50);
+      .slice(0, 150);
     localStorage.setItem(HISTORY_CACHE_KEY, JSON.stringify({ predictions, combinations }));
   } catch {
     // ignore storage quota errors

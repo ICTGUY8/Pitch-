@@ -13,7 +13,6 @@ export type ProviderType =
   | 'GROQ'
   | 'OPENAI'
   | 'ANTHROPIC'
-  | 'OLLAMA'
   | 'CUSTOM_OPENAI'
   | 'NVIDIA'
   | 'FOOTBALL_DATA'

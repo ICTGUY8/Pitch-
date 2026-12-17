@@ -44,7 +44,6 @@ const AI_PROVIDER_TYPES: Array<{ value: ProviderType; label: string; defaultEndp
   { value: 'ANTHROPIC', label: 'Anthropic Key (OpenAI-Compatible Custom)', defaultEndpoint: '' },
   { value: 'GEMINI', label: 'Google Gemini', defaultEndpoint: 'https://generativelanguage.googleapis.com' },
   { value: 'GROQ', label: 'Groq', defaultEndpoint: 'https://api.groq.com/openai/v1' },
-  { value: 'OLLAMA', label: 'Ollama (Local/Remote)', defaultEndpoint: 'http://127.0.0.1:11434/api' },
   { value: 'CUSTOM_OPENAI', label: 'Custom Endpoint', defaultEndpoint: '' },
 ];
 
@@ -133,7 +132,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
   const aiProviders = useMemo(
     () =>
       (adminData?.providers ?? []).filter((p) =>
-        ['GEMINI', 'OPENROUTER', 'GROQ', 'ANTHROPIC', 'OPENAI', 'OLLAMA', 'CUSTOM_OPENAI', 'NVIDIA'].includes(
+        ['GEMINI', 'OPENROUTER', 'GROQ', 'ANTHROPIC', 'OPENAI', 'CUSTOM_OPENAI', 'NVIDIA'].includes(
           p.providerType
         )
       ),
@@ -155,9 +154,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
         ? 'AI Studio Secret'
         : prov.providerType === 'OPENROUTER'
           ? 'Public Discovery'
-          : prov.providerType === 'OLLAMA'
-            ? 'Local Endpoint'
-            : 'No Key';
+          : 'No Key';
 
     if (prov.status === 'CONNECTED') {
       return (
@@ -913,7 +910,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
             const needsUrlPrompt =
               baseUrlAlertId === prov.id ||
               (!prov.endpoint?.trim() &&
-                ['ANTHROPIC', 'CUSTOM_OPENAI', 'OPENAI', 'OLLAMA'].includes(prov.providerType));
+                ['ANTHROPIC', 'CUSTOM_OPENAI', 'OPENAI'].includes(prov.providerType));
             return (
               <div
                 key={prov.id}

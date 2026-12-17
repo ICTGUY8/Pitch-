@@ -65,6 +65,8 @@ const SESSION_COOKIE_NAME = 'pitchiq_ops_session';
 const DATA_DIR = path.resolve(__dirname, 'data');
 const STATE_FILE = path.join(DATA_DIR, 'pitchiq-server-state.json');
 const SECRETS_FILE = path.join(DATA_DIR, 'pitchiq-server-secrets.json');
+const LEDGER_DIR = path.resolve(__dirname, 'ledger');
+const LEDGER_FILE = path.join(LEDGER_DIR, 'pitchiq-ledger.json');
 
 interface EncryptedSecretBlob {
   alg: 'aes-256-gcm';
@@ -109,6 +111,20 @@ interface ServerState {
   teamCrestCache?: Record<string, string>;
   oddsCacheDateUtc3: string | null;
   yesterdayBackfilledDateUtc3?: string | null;
+  weeklyBackfilledThroughUtc3?: string | null;
+}
+
+interface PermanentLedgerSnapshot {
+  version: number;
+  updatedAt: string;
+  settings: PipelineSettings;
+  lastScheduledRunDateUtc3: string | null;
+  yesterdayBackfilledDateUtc3: string | null;
+  weeklyBackfilledThroughUtc3: string | null;
+  providerPrefs: Array<{ id: string; enabled: boolean; endpoint: string }>;
+  teamCrestCache: Record<string, string>;
+  predictions: MatchPrediction[];
+  combinations: OddsCombination[];
 }
 
 function ensureDataDir() {
@@ -119,6 +135,12 @@ function ensureDataDir() {
     fs.chmodSync(DATA_DIR, 0o700);
   } catch {
     // ignore on filesystems that disallow chmod
+  }
+}
+
+function ensureLedgerDir() {
+  if (!fs.existsSync(LEDGER_DIR)) {
+    fs.mkdirSync(LEDGER_DIR, { recursive: true });
   }
 }
 
@@ -371,9 +393,7 @@ function resolveProviderEndpoint(provider: ProviderConfig): string {
       ? cleanSecretStr(process.env.ANTHROPIC_BASE_URL) || ''
       : provider.providerType === 'OPENAI' || provider.providerType === 'CUSTOM_OPENAI'
         ? cleanSecretStr(process.env.OPENAI_BASE_URL) || ''
-        : provider.providerType === 'OLLAMA'
-          ? cleanSecretStr(process.env.OLLAMA_BASE_URL) || ''
-          : '';
+        : '';
   const candidate = envEndpoint || provider.endpoint?.trim() || '';
   if (candidate) return normalizeOpenAiEndpointUrl(candidate, provider.providerType);
   if (provider.providerType === 'OPENAI' || provider.providerType === 'CUSTOM_OPENAI') {
@@ -434,10 +454,7 @@ function isPrivateOrLoopbackHost(hostname: string): boolean {
   return false;
 }
 
-function validateExternalBaseUrl(
-  rawUrl: string,
-  providerType: ProviderConfig['providerType']
-): string | null {
+function validateExternalBaseUrl(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
   if (trimmed.length > 512) return 'Base URL exceeds maximum allowed length.';
@@ -445,12 +462,6 @@ function validateExternalBaseUrl(
     const parsed = new URL(trimmed);
     if (parsed.username || parsed.password) {
       return 'Base URL cannot embed credentials.';
-    }
-    if (providerType === 'OLLAMA') {
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return 'Base URL must use http:// or https://.';
-      }
-      return null;
     }
     if (parsed.protocol !== 'https:') {
       return 'Remote provider Base URL must use HTTPS (TLS) so bearer credentials stay protected.';
@@ -464,13 +475,9 @@ function validateExternalBaseUrl(
   }
 }
 
-async function assertSafePublicDestination(
-  rawUrl: string,
-  providerType: ProviderConfig['providerType']
-): Promise<string | null> {
-  const staticErr = validateExternalBaseUrl(rawUrl, providerType);
+async function assertSafePublicDestination(rawUrl: string): Promise<string | null> {
+  const staticErr = validateExternalBaseUrl(rawUrl);
   if (staticErr) return staticErr;
-  if (providerType === 'OLLAMA') return null;
   try {
     const { hostname } = new URL(rawUrl);
     if (net.isIP(hostname)) {
@@ -506,68 +513,97 @@ function safePublicHttpUrl(rawUrl: string | undefined): string | null {
 }
 
 function syncProviderKeyMetadata(providers: ProviderConfig[], secrets: ServerSecrets): ProviderConfig[] {
-  return providers.map((p) => {
-    const envEndpoint =
-      p.providerType === 'ANTHROPIC'
-        ? cleanSecretStr(process.env.ANTHROPIC_BASE_URL) || ''
-        : p.providerType === 'OPENAI' || p.providerType === 'CUSTOM_OPENAI'
-          ? cleanSecretStr(process.env.OPENAI_BASE_URL) || ''
-          : '';
-    const resolvedEndpoint = normalizeOpenAiEndpointUrl(
-      p.endpoint?.trim() || envEndpoint || '',
-      p.providerType
-    );
+  return providers
+    .filter((p) => p.id !== 'ollama' && String(p.providerType) !== 'OLLAMA')
+    .map((p) => {
+      const envEndpoint =
+        p.providerType === 'ANTHROPIC'
+          ? cleanSecretStr(process.env.ANTHROPIC_BASE_URL) || ''
+          : p.providerType === 'OPENAI' || p.providerType === 'CUSTOM_OPENAI'
+            ? cleanSecretStr(process.env.OPENAI_BASE_URL) || ''
+            : '';
+      const resolvedEndpoint = normalizeOpenAiEndpointUrl(
+        p.endpoint?.trim() || envEndpoint || '',
+        p.providerType
+      );
 
-    if (p.providerType === 'OLLAMA') {
+      const storedEntry = secrets.providerKeys[p.id];
+      const stored = decryptVaultSecret(p.id, storedEntry, secrets.vaultMasterKeyHex);
+      const envK = envKeyForProvider(p);
+      const resolved = stored || envK;
+      const autoEnable =
+        Boolean(envK) &&
+        !p.enabled &&
+        (p.status === 'MISSING_KEY' || p.providerType === 'OPENAI' || p.providerType === 'ANTHROPIC');
+      const vaultBearerRef = stored
+        ? typeof storedEntry === 'object' && storedEntry?.bearerRef
+          ? storedEntry.bearerRef
+          : buildBearerRef(p.id, stored)
+        : envK
+          ? `vault_secret_${p.id}`
+          : undefined;
       return {
         ...p,
+        enabled: autoEnable ? true : p.enabled,
         endpoint: resolvedEndpoint,
-        hasKey: true,
-        hasAdminOverride: false,
-        hasEnvSecret: Boolean(cleanSecretStr(process.env.OLLAMA_BASE_URL)),
-        vaultBearerRef: 'vault_local_ollama',
-        maskedKeyHint: 'local-no-key',
-      };
-    }
-    const storedEntry = secrets.providerKeys[p.id];
-    const stored = decryptVaultSecret(p.id, storedEntry, secrets.vaultMasterKeyHex);
-    const envK = envKeyForProvider(p);
-    const resolved = stored || envK;
-    const autoEnable =
-      Boolean(envK) &&
-      !p.enabled &&
-      (p.status === 'MISSING_KEY' || p.providerType === 'OPENAI' || p.providerType === 'ANTHROPIC');
-    const vaultBearerRef = stored
-      ? typeof storedEntry === 'object' && storedEntry?.bearerRef
-        ? storedEntry.bearerRef
-        : buildBearerRef(p.id, stored)
-      : envK
-        ? `vault_secret_${p.id}`
-        : undefined;
-    return {
-      ...p,
-      enabled: autoEnable ? true : p.enabled,
-      endpoint: resolvedEndpoint,
-      hasKey: Boolean(resolved),
-      hasAdminOverride: Boolean(stored),
-      hasEnvSecret: Boolean(envK),
-      vaultBearerRef,
-      maskedKeyHint: stored
-        ? maskKeyHint(stored)
-        : envK
-          ? 'server-env'
+        hasKey: Boolean(resolved),
+        hasAdminOverride: Boolean(stored),
+        hasEnvSecret: Boolean(envK),
+        vaultBearerRef,
+        maskedKeyHint: stored
+          ? maskKeyHint(stored)
+          : envK
+            ? 'server-env'
+            : p.providerType === 'OPENROUTER'
+              ? 'public-discovery'
+              : 'unconfigured',
+        status: resolved
+          ? p.status === 'MISSING_KEY'
+            ? 'UNTESTED'
+            : p.status
           : p.providerType === 'OPENROUTER'
-            ? 'public-discovery'
-            : 'unconfigured',
-      status: resolved
-        ? p.status === 'MISSING_KEY'
-          ? 'UNTESTED'
-          : p.status
-        : p.providerType === 'OPENROUTER'
-          ? 'CONNECTED'
-          : 'MISSING_KEY',
-    };
-  });
+            ? 'CONNECTED'
+            : 'MISSING_KEY',
+      };
+    });
+}
+
+function readPermanentLedger(): Partial<PermanentLedgerSnapshot> | null {
+  try {
+    if (fs.existsSync(LEDGER_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(LEDGER_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        return parsed as Partial<PermanentLedgerSnapshot>;
+      }
+    }
+  } catch {
+    // ignore corrupt ledger file
+  }
+  return null;
+}
+
+function prioritizePredictionsForPersistence(predictions: MatchPrediction[]): MatchPrediction[] {
+  const byId = new Map<string, MatchPrediction>();
+  for (const p of predictions) {
+    if (!p?.id) continue;
+    const prev = byId.get(p.id);
+    if (!prev || (prev.settlementStatus === 'PENDING' && p.settlementStatus !== 'PENDING')) {
+      byId.set(p.id, p);
+    }
+  }
+  const unique = Array.from(byId.values()).sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
+  const settledVerified = unique
+    .filter((p) => p.verificationStatus === 'VERIFIED' && p.settlementStatus !== 'PENDING')
+    .slice(0, 400);
+  const activePending = unique
+    .filter((p) => p.verificationStatus === 'VERIFIED' && p.settlementStatus === 'PENDING')
+    .slice(0, 120);
+  const rejected = unique
+    .filter((p) => p.verificationStatus !== 'VERIFIED')
+    .slice(0, 120);
+  return [...activePending, ...settledVerified, ...rejected].sort((a, b) =>
+    b.kickoffIso.localeCompare(a.kickoffIso)
+  );
 }
 
 function loadState(secrets: ServerSecrets): ServerState {
@@ -575,22 +611,39 @@ function loadState(secrets: ServerSecrets): ServerState {
   const todayUtc3 = getTodayDateUtc3();
   const monthUtc3 = todayUtc3.slice(0, 7);
   const envFlags = getEnvKeyFlags();
+  const ledger = readPermanentLedger();
 
   try {
-    if (fs.existsSync(STATE_FILE)) {
-      const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as Partial<ServerState>;
+    const raw: Partial<ServerState> | null = fs.existsSync(STATE_FILE)
+      ? (JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as Partial<ServerState>)
+      : null;
+
+    if (raw || ledger) {
       const defaultsProviders = buildDefaultProviders(envFlags);
-      const existingProviders = Array.isArray(raw.providers) ? raw.providers : [];
-      const mergedProviders = syncProviderKeyMetadata(
-        [
-          ...existingProviders,
-          ...defaultsProviders.filter((dp) => !existingProviders.some((ep) => ep.id === dp.id)),
-        ],
-        secrets
+      const rawProviders = Array.isArray(raw?.providers) ? raw.providers : [];
+      const existingProviders = rawProviders.filter(
+        (ep) => ep && ep.id !== 'ollama' && String(ep.providerType) !== 'OLLAMA'
       );
+      const providerBase = [
+        ...existingProviders,
+        ...defaultsProviders.filter((dp) => !existingProviders.some((ep) => ep.id === dp.id)),
+      ].map((p) => {
+        const pref = ledger?.providerPrefs?.find((lp) => lp.id === p.id);
+        if (!raw && pref) {
+          return {
+            ...p,
+            enabled: typeof pref.enabled === 'boolean' ? pref.enabled : p.enabled,
+            endpoint: pref.endpoint || p.endpoint,
+          };
+        }
+        return p;
+      });
+      const mergedProviders = syncProviderKeyMetadata(providerBase, secrets);
 
       const defaultModels = buildDefaultGeminiModels();
-      const existingModels = Array.isArray(raw.models) ? raw.models : [];
+      const existingModels = (Array.isArray(raw?.models) ? raw.models : []).filter(
+        (m) => m && m.providerId !== 'ollama' && !m.id.startsWith('ollama_')
+      );
       const mergedModels = [
         ...existingModels.map((m) => ({
           ...m,
@@ -600,10 +653,10 @@ function loadState(secrets: ServerSecrets): ServerState {
       ];
 
       const defaultQuotas = buildDefaultQuotas();
-      const existingQuotas = Array.isArray(raw.quotas) ? raw.quotas : [];
+      const existingQuotas = Array.isArray(raw?.quotas) ? raw.quotas : [];
       const mergedQuotas = defaultQuotas.map((dq) => existingQuotas.find((eq) => eq.id === dq.id) || dq);
 
-      const rawSettings = (raw.settings || {}) as Partial<PipelineSettings>;
+      const rawSettings = (raw?.settings || ledger?.settings || {}) as Partial<PipelineSettings>;
       const defaults = buildDefaultSettings();
       const hasLegacyThresholds =
         rawSettings.activeModelVersion !== defaults.activeModelVersion &&
@@ -630,34 +683,79 @@ function loadState(secrets: ServerSecrets): ServerState {
           : {}),
       };
 
-      const cleanedPredictions = (Array.isArray(raw.predictions) ? raw.predictions : []).filter(
-        (p) => p.settlementStatus !== 'PENDING' || isWithinOddsBand(p.decimalOdds)
+      const combinedRawPreds = [
+        ...(Array.isArray(raw?.predictions) ? raw.predictions : []),
+        ...(Array.isArray(ledger?.predictions) ? ledger.predictions : []),
+      ];
+      const cleanedPredictions = prioritizePredictionsForPersistence(
+        combinedRawPreds.filter(
+          (p) => p.settlementStatus !== 'PENDING' || isWithinOddsBand(p.decimalOdds)
+        )
       );
 
-      const loadedFixtures = Array.isArray(raw.fixtures)
+      const comboMap = new Map<string, OddsCombination>();
+      for (const c of [
+        ...(Array.isArray(raw?.combinations) ? raw.combinations : []),
+        ...(Array.isArray(ledger?.combinations) ? ledger.combinations : []),
+      ]) {
+        if (!c?.id) continue;
+        const prev = comboMap.get(c.id);
+        if (!prev || (prev.settlementStatus === 'PENDING' && c.settlementStatus !== 'PENDING')) {
+          comboMap.set(c.id, c);
+        }
+      }
+
+      const mergedCrests: Record<string, string> = {
+        ...(ledger?.teamCrestCache && typeof ledger.teamCrestCache === 'object' ? ledger.teamCrestCache : {}),
+        ...(raw?.teamCrestCache && typeof raw.teamCrestCache === 'object' ? raw.teamCrestCache : {}),
+      };
+
+      const loadedFixtures = Array.isArray(raw?.fixtures)
         ? fuseFixturesWithStatsAndOdds([], raw.fixtures)
         : [];
+
+      const defaultAgents = buildDefaultAgents();
+      const loadedAgents: AiAgentConfig[] = (
+        Array.isArray(raw?.agents) && raw.agents.length > 0 ? raw.agents : defaultAgents
+      ).map((ag, idx) => ({
+        ...ag,
+        assignedModelId: ag.assignedModelId?.startsWith('ollama_')
+          ? (defaultAgents[idx]?.assignedModelId ?? '')
+          : ag.assignedModelId,
+        fallbackModelId: ag.fallbackModelId?.startsWith('ollama_')
+          ? (defaultAgents[idx]?.fallbackModelId ?? '')
+          : ag.fallbackModelId,
+      }));
 
       const state: ServerState = {
         settings: mergedSettings,
         providers: mergedProviders,
         models: mergedModels,
-        agents: Array.isArray(raw.agents) && raw.agents.length > 0 ? raw.agents : buildDefaultAgents(),
+        agents: loadedAgents,
         quotas: mergedQuotas,
-        quotaDayUtc3: raw.quotaDayUtc3 || todayUtc3,
-        quotaMonthUtc3: raw.quotaMonthUtc3 || monthUtc3,
-        quotaMinuteWindowStart: raw.quotaMinuteWindowStart || Date.now(),
-        lastScheduledRunDateUtc3: needsValueMigration ? null : (raw.lastScheduledRunDateUtc3 ?? null),
+        quotaDayUtc3: raw?.quotaDayUtc3 || todayUtc3,
+        quotaMonthUtc3: raw?.quotaMonthUtc3 || monthUtc3,
+        quotaMinuteWindowStart: raw?.quotaMinuteWindowStart || Date.now(),
+        lastScheduledRunDateUtc3: needsValueMigration
+          ? null
+          : (raw?.lastScheduledRunDateUtc3 ?? ledger?.lastScheduledRunDateUtc3 ?? null),
         fixtures: loadedFixtures,
         predictions: cleanedPredictions,
-        combinations: Array.isArray(raw.combinations) ? raw.combinations : [],
-        agentTasks: Array.isArray(raw.agentTasks) ? raw.agentTasks.slice(0, 200) : [],
-        tavilyCache: raw.tavilyCache || {},
-        teamCrestCache: raw.teamCrestCache && typeof raw.teamCrestCache === 'object' ? raw.teamCrestCache : {},
-        oddsCacheDateUtc3: raw.oddsCacheDateUtc3 ?? null,
-        yesterdayBackfilledDateUtc3: raw.yesterdayBackfilledDateUtc3 ?? null,
+        combinations: Array.from(comboMap.values()).slice(0, 150),
+        agentTasks: Array.isArray(raw?.agentTasks) ? raw.agentTasks.slice(0, 200) : [],
+        tavilyCache: raw?.tavilyCache || {},
+        teamCrestCache: mergedCrests,
+        oddsCacheDateUtc3: raw?.oddsCacheDateUtc3 ?? null,
+        yesterdayBackfilledDateUtc3:
+          raw?.yesterdayBackfilledDateUtc3 ?? ledger?.yesterdayBackfilledDateUtc3 ?? null,
+        weeklyBackfilledThroughUtc3:
+          raw?.weeklyBackfilledThroughUtc3 ?? ledger?.weeklyBackfilledThroughUtc3 ?? null,
       };
       refreshQuotaWindows(state);
+      const removedOllama = rawProviders.length !== existingProviders.length;
+      if ((!raw && ledger) || !fs.existsSync(LEDGER_FILE) || removedOllama) {
+        saveState(state);
+      }
       return state;
     }
   } catch {
@@ -682,6 +780,7 @@ function loadState(secrets: ServerSecrets): ServerState {
     teamCrestCache: {},
     oddsCacheDateUtc3: null,
     yesterdayBackfilledDateUtc3: null,
+    weeklyBackfilledThroughUtc3: null,
   };
   saveState(initial);
   return initial;
@@ -689,16 +788,40 @@ function loadState(secrets: ServerSecrets): ServerState {
 
 function saveState(state: ServerState) {
   ensureDataDir();
-  const crestEntries = Object.entries(state.teamCrestCache || {}).slice(-500);
+  ensureLedgerDir();
+  const crestEntries = Object.entries(state.teamCrestCache || {}).slice(-600);
+  const prioritizedPredictions = prioritizePredictionsForPersistence(state.predictions);
+  const trimmedCombinations = state.combinations.slice(0, 150);
+  const trimmedCrests = Object.fromEntries(crestEntries);
+
   const trimmed: ServerState = {
     ...state,
     agentTasks: state.agentTasks.slice(0, 200),
-    fixtures: state.fixtures.slice(0, 300),
-    predictions: state.predictions.slice(0, 400),
-    combinations: state.combinations.slice(0, 120),
-    teamCrestCache: Object.fromEntries(crestEntries),
+    fixtures: state.fixtures.slice(0, 350),
+    predictions: prioritizedPredictions,
+    combinations: trimmedCombinations,
+    teamCrestCache: trimmedCrests,
   };
   fs.writeFileSync(STATE_FILE, JSON.stringify(trimmed, null, 2), 'utf8');
+
+  // Persist sanitized, non-secret Mon-Sun ledger in /ledger so container/data resets never erase history
+  const ledgerSnapshot: PermanentLedgerSnapshot = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    settings: state.settings,
+    lastScheduledRunDateUtc3: state.lastScheduledRunDateUtc3,
+    yesterdayBackfilledDateUtc3: state.yesterdayBackfilledDateUtc3 ?? null,
+    weeklyBackfilledThroughUtc3: state.weeklyBackfilledThroughUtc3 ?? null,
+    providerPrefs: state.providers.map((p) => ({
+      id: p.id,
+      enabled: Boolean(p.enabled),
+      endpoint: p.endpoint || '',
+    })),
+    teamCrestCache: trimmedCrests,
+    predictions: prioritizedPredictions.filter((p) => p.verificationStatus === 'VERIFIED'),
+    combinations: trimmedCombinations,
+  };
+  fs.writeFileSync(LEDGER_FILE, JSON.stringify(ledgerSnapshot, null, 2), 'utf8');
 }
 
 function refreshQuotaWindows(state: ServerState) {
@@ -805,13 +928,7 @@ function verifyAdminPasscode(candidateRaw: string, secrets: ServerSecrets): bool
   const candidate = candidateRaw.trim();
   if (!candidate) return false;
   if (secrets.passcodeHash) {
-    if (verifyScryptHash(candidate, secrets.passcodeHash)) return true;
-    // Allow explicit non-default AI Studio Secret ADMIN_PASSCODE as recovery override
-    const envCode = cleanPasscodeStr(process.env.ADMIN_PASSCODE);
-    if (envCode && envCode !== 'pitchiq-owner-secret' && timingSafeStringMatch(candidate, envCode)) {
-      return true;
-    }
-    return false;
+    return verifyScryptHash(candidate, secrets.passcodeHash);
   }
   return timingSafeStringMatch(candidate, getEnvAdminPasscode());
 }
@@ -931,7 +1048,7 @@ async function discoverAnthropicModels(provider: ProviderConfig, apiKey: string 
         'Base URL is required for this Anthropic (OpenAI-compatible / custom) provider. Enter your Base URL and click Save.',
     };
   }
-  const dnsErr = await assertSafePublicDestination(base, provider.providerType);
+  const dnsErr = await assertSafePublicDestination(base);
   if (dnsErr) {
     return {
       success: false,
@@ -1036,56 +1153,6 @@ async function discoverAnthropicModels(provider: ProviderConfig, apiKey: string 
   };
 }
 
-async function discoverOllamaModels(provider: ProviderConfig) {
-  const start = Date.now();
-  const base = resolveProviderEndpoint(provider);
-  if (!base) {
-    return {
-      success: false,
-      latencyMs: 0,
-      needsBaseUrl: true,
-      models: [] as AiModelRecord[],
-      errorMessage: 'Base URL is required for Ollama.',
-    };
-  }
-  const resp = await fetch(`${base}/tags`, { signal: AbortSignal.timeout(10_000) });
-  const latencyMs = Date.now() - start;
-  const bodyStr = await resp.text();
-  if (!resp.ok) {
-    return {
-      success: false,
-      latencyMs,
-      models: [] as AiModelRecord[],
-      errorMessage: `Ollama HTTP ${resp.status}: ${bodyStr.slice(0, 160)}`,
-    };
-  }
-  const json = JSON.parse(bodyStr);
-  const arr: any[] = Array.isArray(json?.models) ? json.models : [];
-  const now = new Date().toISOString();
-  const models: AiModelRecord[] = arr.map((obj) => {
-    const modelName = String(obj.name || '');
-    return {
-      id: `${provider.id}_${modelName}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120),
-      providerId: provider.id,
-      providerName: provider.name,
-      modelIdentifier: modelName,
-      displayName: modelName,
-      freeAvailable: true,
-      selectedForPool: false,
-      contextCapacity: 32_768,
-      supportsReasoning: modelName.toLowerCase().includes('r1'),
-      supportsStructuredOutput: true,
-      supportsTools: false,
-      available: true,
-      latencyMs,
-      lastTestedStatus: 'LOCAL_FREE',
-      createdAt: now,
-      updatedAt: now,
-    };
-  });
-  return { success: true, latencyMs, models };
-}
-
 async function discoverOpenAiCompatModels(provider: ProviderConfig, apiKey: string | null) {
   const base = resolveProviderEndpoint(provider);
   if (!base) {
@@ -1097,7 +1164,7 @@ async function discoverOpenAiCompatModels(provider: ProviderConfig, apiKey: stri
       errorMessage: `Base URL is required for ${provider.name}. Enter the OpenAI-compatible Base URL and click Save.`,
     };
   }
-  const dnsErr = await assertSafePublicDestination(base, provider.providerType);
+  const dnsErr = await assertSafePublicDestination(base);
   if (dnsErr) {
     return {
       success: false,
@@ -1218,7 +1285,7 @@ async function invokeModelText(
           error: 'Base URL missing for Anthropic (OpenAI-compatible / custom)',
         };
       }
-      const ssrfErr = await assertSafePublicDestination(base, provider.providerType);
+      const ssrfErr = await assertSafePublicDestination(base);
       if (ssrfErr) return { success: false, text: '', error: ssrfErr };
       // OpenAI-compatible /chat/completions primary call
       const compatResp = await fetch(`${base}/chat/completions`, {
@@ -1268,33 +1335,13 @@ async function invokeModelText(
       return { success: false, text: '', error: `HTTP ${compatResp.status}` };
     }
 
-    if (provider.providerType === 'OLLAMA') {
-      const base = resolveProviderEndpoint(provider);
-      if (!base) return { success: false, text: '', error: 'Missing Ollama Base URL' };
-      const resp = await fetch(`${base}/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: model.modelIdentifier,
-          stream: false,
-          messages: [{ role: 'user', content: prompt }],
-        }),
-        redirect: 'error',
-        signal: AbortSignal.timeout(22_000),
-      });
-      if (!resp.ok) return { success: false, text: '', error: `HTTP ${resp.status}` };
-      const parsed = await resp.json();
-      const txt = (parsed?.message?.content ?? '').trim();
-      return { success: txt.length > 0, text: txt };
-    }
-
     // OpenAI-compatible (OpenRouter, Groq, OpenAI, Custom, Nvidia)
     if (!apiKey && provider.providerType !== 'CUSTOM_OPENAI') {
       return { success: false, text: '', error: `Missing key for ${provider.name}` };
     }
     const base = resolveProviderEndpoint(provider);
     if (!base) return { success: false, text: '', error: `Missing Base URL for ${provider.name}` };
-    const ssrfErr = await assertSafePublicDestination(base, provider.providerType);
+    const ssrfErr = await assertSafePublicDestination(base);
     if (ssrfErr) return { success: false, text: '', error: ssrfErr };
     const resp = await fetch(`${base}/chat/completions`, {
       method: 'POST',
@@ -1365,7 +1412,7 @@ async function runAgentWithFallback(
     const provider = state.providers.find((p) => p.id === model.providerId && p.enabled);
     if (!provider || !hasProviderQuotaRemaining(state, provider.providerType)) continue;
     const key = getProviderSecretKey(provider, secrets);
-    if (!key && provider.providerType !== 'OLLAMA' && provider.providerType !== 'CUSTOM_OPENAI') {
+    if (!key && provider.providerType !== 'CUSTOM_OPENAI') {
       continue;
     }
 
@@ -1616,7 +1663,7 @@ async function fetchFromFootballDataOrg(
   }
   const base = provider.endpoint.replace(/\/+$/, '');
   const nowMs = Date.now();
-  const dateFrom = new Date(nowMs - 36 * 3_600_000).toISOString().slice(0, 10);
+  const dateFrom = new Date(nowMs - 8 * 24 * 3_600_000).toISOString().slice(0, 10);
   const dateTo = new Date(nowMs + 48 * 3_600_000).toISOString().slice(0, 10);
 
   let resp = await fetch(`${base}/matches?dateFrom=${dateFrom}&dateTo=${dateTo}`, {
@@ -1647,7 +1694,7 @@ async function fetchFromFootballDataOrg(
     return s === 'SCHEDULED' || s === 'TIMED';
   };
 
-  // Prioritize upcoming scheduled matches first, then live/finished for settlement & yesterday replay
+  // Prioritize upcoming scheduled matches first, then live/finished for full Mon-Sun settlement & replay
   const matches = [...rawMatches]
     .sort((a, b) => {
       const aSched = isScheduledRaw(a) ? 0 : 1;
@@ -1655,7 +1702,7 @@ async function fetchFromFootballDataOrg(
       if (aSched !== bSched) return aSched - bSched;
       return String(a?.utcDate || '').localeCompare(String(b?.utcDate || ''));
     })
-    .slice(0, 150);
+    .slice(0, 260);
 
   // Request standings for scheduled competitions first (plus finished comps when replaying yesterday)
   const targetCompCodes: string[] = [];
@@ -2598,6 +2645,22 @@ async function autoBootstrapModelsFromSecrets(state: ServerState, secrets: Serve
   }
 }
 
+function getMonSunReplayDatesUtc3(nowMs = Date.now()): string[] {
+  const nowUtc3Ms = nowMs + 3 * 3_600_000;
+  const nowUtc3Date = new Date(nowUtc3Ms);
+  const dow = nowUtc3Date.getUTCDay(); // 0=Sun, 1=Mon..6=Sat
+  const diffToMon = dow === 0 ? 6 : dow - 1;
+  const todayStr = nowUtc3Date.toISOString().slice(0, 10);
+  const daysToCheck = diffToMon === 0 ? 7 : diffToMon; // On Monday morning check prior Mon-Sun, otherwise Mon..yesterday
+  const dates: string[] = [];
+  const startMs = nowUtc3Ms - daysToCheck * 86_400_000;
+  for (let i = 0; i < daysToCheck; i++) {
+    const d = new Date(startMs + i * 86_400_000).toISOString().slice(0, 10);
+    if (d < todayStr) dates.push(d);
+  }
+  return dates;
+}
+
 async function replayYesterdayAndSettle(
   state: ServerState,
   secrets: ServerSecrets,
@@ -2605,25 +2668,39 @@ async function replayYesterdayAndSettle(
 ): Promise<number> {
   const nowMs = Date.now();
   const yesterdayUtc3 = getTodayDateUtc3(nowMs - 24 * 3_600_000);
-  const hasYesterdayVerified = state.predictions.some(
-    (p) =>
-      p.verificationStatus === 'VERIFIED' &&
-      (p.matchDateUtc3 || formatUtc3Date(p.kickoffIso)) === yesterdayUtc3
+  const weekDates = getMonSunReplayDatesUtc3(nowMs);
+  const missingDates = weekDates.filter(
+    (d) =>
+      !state.predictions.some(
+        (p) =>
+          p.verificationStatus === 'VERIFIED' &&
+          (p.matchDateUtc3 || formatUtc3Date(p.kickoffIso)) === d
+      )
   );
-  if (hasYesterdayVerified || state.yesterdayBackfilledDateUtc3 === yesterdayUtc3) {
+
+  if (
+    missingDates.length === 0 ||
+    (state.weeklyBackfilledThroughUtc3 === yesterdayUtc3 && state.yesterdayBackfilledDateUtc3 === yesterdayUtc3)
+  ) {
     return 0;
   }
 
   let poolFixtures = [...prefetchedFixtures, ...state.fixtures];
 
-  const hasYesterdayFinished = poolFixtures.some(
-    (f) =>
-      f.matchStatus === 'FINISHED' &&
-      formatUtc3Date(f.kickoffIso) === yesterdayUtc3 &&
-      f.sampleSizeMatches >= 3
+  const missingWithLocalFinished = new Set(
+    poolFixtures
+      .filter(
+        (f) =>
+          f.matchStatus === 'FINISHED' &&
+          f.sampleSizeMatches >= 3 &&
+          f.homeGoals != null &&
+          f.awayGoals != null
+      )
+      .map((f) => formatUtc3Date(f.kickoffIso))
   );
 
-  if (!hasYesterdayFinished) {
+  const needRemoteFetch = missingDates.some((d) => !missingWithLocalFinished.has(d));
+  if (needRemoteFetch) {
     const fdProvider = state.providers.find((p) => p.providerType === 'FOOTBALL_DATA' && p.enabled);
     const fdKey = fdProvider ? getProviderSecretKey(fdProvider, secrets) : null;
     if (fdProvider && fdKey) {
@@ -2635,101 +2712,124 @@ async function replayYesterdayAndSettle(
 
     const afProvider = state.providers.find((p) => p.providerType === 'API_FOOTBALL' && p.enabled);
     const afKey = afProvider ? getProviderSecretKey(afProvider, secrets) : null;
-    if (afProvider && afKey && getRemainingQuota(state, 'api_football') > 30) {
-      const afYesterday = await fetchFromApiFootball(afProvider, afKey, state, {
-        dateStr: yesterdayUtc3,
-        includeStandings: true,
-        includeFinishedStandings: true,
-      });
-      poolFixtures = fuseFixturesWithStatsAndOdds(poolFixtures, afYesterday);
+    if (afProvider && afKey && getRemainingQuota(state, 'api_football') > 40) {
+      const afTargetDates = [...missingDates].reverse().slice(0, 3);
+      for (const dateStr of afTargetDates) {
+        if (getRemainingQuota(state, 'api_football') <= 40) break;
+        const alreadyHaveDate = poolFixtures.some(
+          (f) =>
+            f.matchStatus === 'FINISHED' &&
+            formatUtc3Date(f.kickoffIso) === dateStr &&
+            f.sampleSizeMatches >= 3
+        );
+        if (alreadyHaveDate) continue;
+        const afDay = await fetchFromApiFootball(afProvider, afKey, state, {
+          dateStr,
+          includeStandings: true,
+          includeFinishedStandings: true,
+        });
+        poolFixtures = fuseFixturesWithStatsAndOdds(poolFixtures, afDay);
+      }
     }
 
     state.fixtures = fuseFixturesWithStatsAndOdds(state.fixtures, poolFixtures);
   }
 
-  const yesterdayFinished = state.fixtures.filter(
-    (f) =>
-      f.matchStatus === 'FINISHED' &&
-      formatUtc3Date(f.kickoffIso) === yesterdayUtc3 &&
-      f.sampleSizeMatches >= 3 &&
-      f.homeGoals != null &&
-      f.awayGoals != null
-  );
-
-  if (yesterdayFinished.length === 0) {
-    state.yesterdayBackfilledDateUtc3 = yesterdayUtc3;
-    return 0;
-  }
-
-  const replayCandidates: MatchPrediction[] = [];
-  for (const fx of yesterdayFinished) {
-    const simulatedScheduled: FootballFixture = {
-      ...fx,
-      matchStatus: 'SCHEDULED',
-    };
-    const cands = buildCandidatePredictions(
-      simulatedScheduled,
-      state.settings.over25Threshold,
-      state.settings.bttsThreshold,
-      state.settings.activeModelVersion
-    );
-    replayCandidates.push(...cands);
-  }
-
-  const topYesterday = replayCandidates
-    .filter((c) => c.verificationStatus !== 'REJECTED')
-    .sort((a, b) => b.selectedProbability + b.confidenceScore - (a.selectedProbability + a.confidenceScore))
-    .slice(0, 8);
-
-  if (topYesterday.length === 0) {
-    state.yesterdayBackfilledDateUtc3 = yesterdayUtc3;
-    return 0;
-  }
-
+  let totalSettled = 0;
   const fixtureById = new Map(state.fixtures.map((f) => [f.id, f]));
-  const nowIso = new Date().toISOString();
-  const settledYesterday: MatchPrediction[] = topYesterday.map((cand) => {
-    const fx = fixtureById.get(cand.fixtureId)!;
-    const verified: MatchPrediction = {
-      ...cand,
-      matchDateUtc3: yesterdayUtc3,
-      criticPasses: 10,
-      criticCount: 10,
-      verificationStatus: 'VERIFIED',
-      rejectionReason: null,
-      agentVerdictSummary: sanitizePublicCopy(
-        `Settled from yesterday's schedule using Dixon-Coles calibration (${(cand.selectedProbability * 100).toFixed(1)}%) against full-time result ${fx.homeGoals}-${fx.awayGoals}.`
-      ),
-      updatedAt: nowIso,
-    };
-    return settlePrediction(verified, fx);
-  });
-
   const byId = new Map<string, MatchPrediction>(state.predictions.map((p) => [p.id, p]));
-  for (const pred of settledYesterday) {
-    if (!byId.has(pred.id)) byId.set(pred.id, pred);
+  const nowIso = new Date().toISOString();
+  const newlySettledAll: MatchPrediction[] = [];
+
+  for (const dateStr of missingDates) {
+    const dayFinished = state.fixtures.filter(
+      (f) =>
+        f.matchStatus === 'FINISHED' &&
+        formatUtc3Date(f.kickoffIso) === dateStr &&
+        f.sampleSizeMatches >= 3 &&
+        f.homeGoals != null &&
+        f.awayGoals != null
+    );
+    if (dayFinished.length === 0) continue;
+
+    const replayCandidates: MatchPrediction[] = [];
+    for (const fx of dayFinished) {
+      const simulatedScheduled: FootballFixture = {
+        ...fx,
+        matchStatus: 'SCHEDULED',
+      };
+      const cands = buildCandidatePredictions(
+        simulatedScheduled,
+        state.settings.over25Threshold,
+        state.settings.bttsThreshold,
+        state.settings.activeModelVersion
+      );
+      replayCandidates.push(...cands);
+    }
+
+    const topForDay = replayCandidates
+      .filter((c) => c.verificationStatus !== 'REJECTED')
+      .sort(
+        (a, b) =>
+          b.selectedProbability + b.confidenceScore - (a.selectedProbability + a.confidenceScore)
+      )
+      .slice(0, 8);
+    if (topForDay.length === 0) continue;
+
+    const settledDay: MatchPrediction[] = topForDay.map((cand) => {
+      const fx = fixtureById.get(cand.fixtureId)!;
+      const verified: MatchPrediction = {
+        ...cand,
+        matchDateUtc3: dateStr,
+        criticPasses: 10,
+        criticCount: 10,
+        verificationStatus: 'VERIFIED',
+        rejectionReason: null,
+        agentVerdictSummary: sanitizePublicCopy(
+          `Settled from ${dateStr} schedule using Dixon-Coles calibration (${(cand.selectedProbability * 100).toFixed(1)}%) against full-time result ${fx.homeGoals}-${fx.awayGoals}.`
+        ),
+        updatedAt: nowIso,
+      };
+      return settlePrediction(verified, fx);
+    });
+
+    for (const pred of settledDay) {
+      if (!byId.has(pred.id)) {
+        byId.set(pred.id, pred);
+        newlySettledAll.push(pred);
+        totalSettled++;
+      }
+    }
+
+    const dayCombosRaw = generateCombinations(settledDay);
+    const predMap = new Map(Array.from(byId.values()).map((p) => [p.id, p]));
+    const dayCombos = dayCombosRaw.map((c) => settleCombination(c, predMap));
+    const comboIds = new Set(state.combinations.map((c) => c.id));
+    state.combinations = [
+      ...state.combinations,
+      ...dayCombos.filter((c) => !comboIds.has(c.id)),
+    ];
   }
+
+  state.yesterdayBackfilledDateUtc3 = yesterdayUtc3;
+  state.weeklyBackfilledThroughUtc3 = yesterdayUtc3;
+
+  if (newlySettledAll.length === 0) {
+    saveState(state);
+    return 0;
+  }
+
   state.predictions = Array.from(byId.values()).sort((a, b) =>
     b.kickoffIso.localeCompare(a.kickoffIso)
   );
 
-  const yesterdayCombosRaw = generateCombinations(settledYesterday);
-  const predMap = new Map(state.predictions.map((p) => [p.id, p]));
-  const yesterdayCombos = yesterdayCombosRaw.map((c) => settleCombination(c, predMap));
-  const comboIds = new Set(state.combinations.map((c) => c.id));
-  state.combinations = [
-    ...state.combinations,
-    ...yesterdayCombos.filter((c) => !comboIds.has(c.id)),
-  ];
-
-  state.yesterdayBackfilledDateUtc3 = yesterdayUtc3;
   const replayTask: AgentTaskRecord = {
     id: `task_replay_${Date.now()}`,
-    pipelineRunId: `replay_${yesterdayUtc3}`,
+    pipelineRunId: `replay_week_${yesterdayUtc3}`,
     agentId: 'agent_01',
-    stage: 'YESTERDAY_RESULTS_REPLAY',
-    inputRefs: `${yesterdayFinished.length} finished matches on ${yesterdayUtc3}`,
-    outputSummary: `${settledYesterday.length} qualifying picks settled into Results (${settledYesterday.filter((p) => p.settlementStatus === 'WON').length}W / ${settledYesterday.filter((p) => p.settlementStatus === 'LOST').length}L).`,
+    stage: 'WEEKLY_MON_SUN_REPLAY',
+    inputRefs: `${missingDates.length} Mon-Sun days checked through ${yesterdayUtc3}`,
+    outputSummary: `${newlySettledAll.length} qualifying picks settled into Results (${newlySettledAll.filter((p) => p.settlementStatus === 'WON').length}W / ${newlySettledAll.filter((p) => p.settlementStatus === 'LOST').length}L).`,
     confidence: 0.9,
     evidenceRefs: 'Dixon-Coles Calibration + Official Full-Time Scores',
     executionStatus: 'COMPLETED',
@@ -2737,7 +2837,7 @@ async function replayYesterdayAndSettle(
   };
   state.agentTasks = [replayTask, ...state.agentTasks].slice(0, 200);
   saveState(state);
-  return settledYesterday.length;
+  return totalSettled;
 }
 
 async function runDailyFunnel(
@@ -3162,7 +3262,11 @@ async function runSettlementPass(state: ServerState, secrets: ServerSecrets) {
         p.verificationStatus === 'VERIFIED' &&
         (p.matchDateUtc3 || formatUtc3Date(p.kickoffIso)) === yesterdayUtc3
     );
-    if (!hasYesterdayVerified && state.yesterdayBackfilledDateUtc3 !== yesterdayUtc3) {
+    if (
+      !hasYesterdayVerified ||
+      state.yesterdayBackfilledDateUtc3 !== yesterdayUtc3 ||
+      state.weeklyBackfilledThroughUtc3 !== yesterdayUtc3
+    ) {
       settledCount += await replayYesterdayAndSettle(state, secrets, incomingFixtures);
     }
 
@@ -3693,7 +3797,7 @@ async function startServer() {
 
       // AI Providers: verify URL safety + probe models / completion
       const resolvedUrl = resolveProviderEndpoint(provider);
-      const urlErr = resolvedUrl ? validateExternalBaseUrl(resolvedUrl, provider.providerType) : null;
+      const urlErr = resolvedUrl ? validateExternalBaseUrl(resolvedUrl) : null;
       if (urlErr) {
         provider.status = 'ERROR';
         provider.lastError = urlErr;
@@ -3728,9 +3832,7 @@ async function startServer() {
           ? await discoverOpenRouterModels(provider, key)
           : provider.providerType === 'ANTHROPIC'
             ? await discoverAnthropicModels(provider, key)
-            : provider.providerType === 'OLLAMA'
-              ? await discoverOllamaModels(provider)
-              : await discoverOpenAiCompatModels(provider, key);
+            : await discoverOpenAiCompatModels(provider, key);
 
       const cleanDiscErr = disc.errorMessage ? redactSensitiveText(disc.errorMessage, secrets) : null;
       provider.lastLatencyMs = disc.latencyMs;
@@ -3825,7 +3927,6 @@ async function startServer() {
     'GROQ',
     'OPENAI',
     'ANTHROPIC',
-    'OLLAMA',
     'CUSTOM_OPENAI',
     'NVIDIA',
     'FOOTBALL_DATA',
@@ -3846,7 +3947,7 @@ async function startServer() {
     }
     const cleanUrl = String(endpoint).trim();
     if (cleanUrl) {
-      const urlErr = await assertSafePublicDestination(cleanUrl, providerType);
+      const urlErr = await assertSafePublicDestination(cleanUrl);
       if (urlErr) return res.status(400).json({ error: urlErr });
     }
     const cleanedKey = cleanSecretStr(typeof apiKey === 'string' ? apiKey : undefined);
@@ -3889,7 +3990,7 @@ async function startServer() {
     if (typeof endpoint === 'string') {
       const trimmedUrl = normalizeOpenAiEndpointUrl(endpoint, provider.providerType);
       if (trimmedUrl) {
-        const urlErr = await assertSafePublicDestination(trimmedUrl, provider.providerType);
+        const urlErr = await assertSafePublicDestination(trimmedUrl);
         if (urlErr) return res.status(400).json({ error: urlErr });
       }
       provider.endpoint = trimmedUrl;
@@ -4013,8 +4114,6 @@ async function startServer() {
         result = await discoverOpenRouterModels(provider, key);
       } else if (provider.providerType === 'ANTHROPIC') {
         result = await discoverAnthropicModels(provider, key);
-      } else if (provider.providerType === 'OLLAMA') {
-        result = await discoverOllamaModels(provider);
       } else {
         result = await discoverOpenAiCompatModels(provider, key);
       }

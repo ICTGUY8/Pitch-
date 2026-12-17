@@ -41,6 +41,43 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
     return Array.from(map.entries());
   }, [data]);
 
+  const weeklyMonSun = useMemo(() => {
+    const nowUtc3Ms = Date.now() + 3 * 3_600_000;
+    const nowUtc3Date = new Date(nowUtc3Ms);
+    const dow = nowUtc3Date.getUTCDay(); // 0=Sun, 1=Mon..6=Sat
+    const diffToMon = dow === 0 ? 6 : dow - 1;
+    const mondayMs = nowUtc3Ms - diffToMon * 86_400_000;
+    const labels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const todayKey = nowUtc3Date.toISOString().slice(0, 10);
+
+    const byDate = new Map<string, MatchPrediction[]>();
+    for (const p of data?.predictions ?? []) {
+      if (p.verificationStatus !== 'VERIFIED') continue;
+      const d = p.matchDateUtc3 || formatUtc3Date(p.kickoffIso);
+      const list = byDate.get(d) ?? [];
+      list.push(p);
+      byDate.set(d, list);
+    }
+
+    return labels.map((label, idx) => {
+      const dateIso = new Date(mondayMs + idx * 86_400_000).toISOString().slice(0, 10);
+      const list = byDate.get(dateIso) ?? [];
+      const won = list.filter((p) => p.settlementStatus === 'WON').length;
+      const lost = list.filter((p) => p.settlementStatus === 'LOST').length;
+      const pending = list.filter((p) => p.settlementStatus === 'PENDING').length;
+      return {
+        label,
+        dateIso,
+        dayNum: dateIso.slice(8, 10),
+        isToday: dateIso === todayKey,
+        won,
+        lost,
+        pending,
+        total: list.length,
+      };
+    });
+  }, [data]);
+
   const statusStyle = (status: MatchPrediction['settlementStatus']) => {
     if (status === 'WON') {
       return {
@@ -76,8 +113,8 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
             Performance &amp; Calibration History
           </h1>
           <p className="text-sm text-[var(--text-secondary)] max-w-2xl">
-            Every published matchday selection is graded against official full-time scores as Won,
-            Lost, Void, or Postponed — immutable once settled.
+            Every published matchday selection from Monday through Sunday is graded against official
+            full-time scores as Won, Lost, Void, or Postponed — immutable once settled.
           </p>
         </div>
 
@@ -130,6 +167,50 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
             <div className="text-[11px] font-mono-num text-[var(--text-muted)] mt-0.5">
               Brier: {perf && perf.settledCount > 0 ? perf.brierScore.toFixed(3) : '—'}
             </div>
+          </div>
+        </div>
+
+        {/* Mon - Sun Weekly Ledger Strip */}
+        <div className="space-y-2 pt-1">
+          <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            <span>Weekly Schedule (Mon – Sun)</span>
+            <span className="font-mono-num">
+              {weeklyMonSun.reduce((s, d) => s + d.won, 0)}W ·{' '}
+              {weeklyMonSun.reduce((s, d) => s + d.lost, 0)}L
+            </span>
+          </div>
+          <div className="grid grid-cols-7 gap-1.5 sm:gap-2">
+            {weeklyMonSun.map((day) => {
+              const hasSettled = day.won + day.lost > 0;
+              return (
+                <div
+                  key={day.dateIso}
+                  className="rounded-xl p-2 border text-center transition-colors"
+                  style={{
+                    background: day.isToday ? 'var(--accent-soft)' : 'var(--surface-subtle)',
+                    borderColor: day.isToday ? 'var(--accent-border)' : 'var(--border-subtle)',
+                  }}
+                >
+                  <div className="text-[10px] font-bold uppercase text-[var(--text-muted)]">
+                    {day.label}
+                  </div>
+                  <div className="font-mono-num text-xs font-extrabold text-[var(--text-primary)] mt-0.5">
+                    {day.dayNum}
+                  </div>
+                  <div className="font-mono-num text-[10px] font-bold mt-1">
+                    {hasSettled ? (
+                      <span className="text-[var(--accent)]">
+                        {day.won}W/{day.lost}L
+                      </span>
+                    ) : day.pending > 0 ? (
+                      <span className="text-[var(--text-secondary)]">{day.pending} live</span>
+                    ) : (
+                      <span className="text-[var(--text-muted)]">—</span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       </section>
