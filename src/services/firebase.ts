@@ -9,7 +9,6 @@ import {
   query,
   where,
 } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
 import type {
   FootballFixture,
   MatchPrediction,
@@ -17,8 +16,49 @@ import type {
   PublicDashboardPayload,
 } from '../types/pitch';
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+function loadFirebaseConfig() {
+  const envConfig = {
+    apiKey: import.meta.env.VITE_FIREBASE_API_KEY || '',
+    authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '',
+    projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || '',
+    storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '',
+    messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
+    appId: import.meta.env.VITE_FIREBASE_APP_ID || '',
+    firestoreDatabaseId: import.meta.env.VITE_FIREBASE_DATABASE_ID || '(default)',
+  };
+
+  if (envConfig.apiKey && envConfig.projectId) {
+    return envConfig;
+  }
+
+  try {
+    const modules = import.meta.glob('../../firebase-applet-config.json', { eager: true }) as Record<
+      string,
+      { default?: Record<string, string> } & Record<string, string>
+    >;
+    const first = Object.values(modules)[0];
+    const jsonCfg = first?.default ?? first;
+    if (jsonCfg && jsonCfg.projectId) {
+      return {
+        apiKey: jsonCfg.apiKey || '',
+        authDomain: jsonCfg.authDomain || '',
+        projectId: jsonCfg.projectId || '',
+        storageBucket: jsonCfg.storageBucket || '',
+        messagingSenderId: jsonCfg.messagingSenderId || '',
+        appId: jsonCfg.appId || '',
+        firestoreDatabaseId: jsonCfg.firestoreDatabaseId || '(default)',
+      };
+    }
+  } catch {
+    // fallback if config file is omitted
+  }
+
+  return envConfig;
+}
+
+const firebaseConfig = loadFirebaseConfig();
+const app = firebaseConfig.apiKey && firebaseConfig.projectId ? initializeApp(firebaseConfig) : null;
+export const db = app ? getFirestore(app, firebaseConfig.firestoreDatabaseId || '(default)') : null;
 
 export enum OperationType {
   CREATE = 'create',
@@ -62,6 +102,7 @@ export function handleFirestoreError(
 }
 
 export async function testFirestoreConnection(): Promise<boolean> {
+  if (!db) return false;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
@@ -74,6 +115,7 @@ export async function testFirestoreConnection(): Promise<boolean> {
 }
 
 export async function loadPublicFirestoreDashboard(): Promise<Partial<PublicDashboardPayload> | null> {
+  if (!db) return null;
   try {
     const [fixSnap, predSnap, comboSnap, metaSnap] = await Promise.all([
       getDocs(query(collection(db, 'public_fixtures'), limit(100))),
@@ -88,7 +130,10 @@ export async function loadPublicFirestoreDashboard(): Promise<Partial<PublicDash
       getDocs(query(collection(db, 'public_metadata'), limit(5))),
     ]);
 
-    const fixtures = fixSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) })) as FootballFixture[];
+    const fixtures = fixSnap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Record<string, unknown>),
+    })) as FootballFixture[];
     const predictions = predSnap.docs.map((d) => ({
       id: d.id,
       ...(d.data() as Record<string, unknown>),

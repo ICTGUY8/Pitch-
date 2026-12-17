@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Copy, Layers, Sparkles } from 'lucide-react';
+import { Check, Copy } from 'lucide-react';
 import type { OddsCombination, PublicDashboardPayload } from '../types/pitch';
 import { formatUtc3Time } from '../utils/formatting';
+import { CouponTicketIcon } from '../components/PitchIcons';
 
 interface OddsPickerScreenProps {
   data: PublicDashboardPayload | null;
@@ -9,10 +10,10 @@ interface OddsPickerScreenProps {
 }
 
 const TARGET_OPTIONS: Array<{ id: '3' | '5' | '10' | '20'; title: string; subtitle: string }> = [
-  { id: '3', title: '3x Target', subtitle: '2–3 higher-probability legs' },
-  { id: '5', title: '5x Target', subtitle: 'Balanced multi-match slip' },
-  { id: '10', title: '10x Target', subtitle: 'Extended verified combo' },
-  { id: '20', title: '20x Target', subtitle: 'Full-card multi-leg builder' },
+  { id: '3', title: '3x Coupon', subtitle: 'Compact 2–3 leg value slip' },
+  { id: '5', title: '5x Coupon', subtitle: 'Balanced mid-multiplier card' },
+  { id: '10', title: '10x Coupon', subtitle: 'Multi-league combo slip' },
+  { id: '20', title: '20x Coupon', subtitle: 'Full-card extended accumulator' },
 ];
 
 export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loading }) => {
@@ -29,23 +30,20 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
 
     return data.combinations
       .filter((c) => c.settlementStatus === 'PENDING')
-      .filter(
-        (c) =>
-          Math.abs(c.combinedOdds - targetNum) <= targetNum * 0.45
-      )
+      .filter((c) => Math.abs(c.combinedOdds - targetNum) <= targetNum * 0.45)
       .sort((a, b) => Math.abs(a.combinedOdds - targetNum) - Math.abs(b.combinedOdds - targetNum));
   }, [data, selectedTarget]);
 
   const copySlip = async (combo: OddsCombination) => {
     const lines = [
-      `PitchIQ ${combo.targetGroup}x Odds Slip (Total: ${combo.combinedOdds.toFixed(2)})`,
+      `PitchIQ ${combo.targetGroup}x Matchday Coupon (Total: ${combo.combinedOdds.toFixed(2)})`,
       ...combo.selections.map(
         (s, i) =>
-          `${i + 1}. ${s.matchLabel} (${formatUtc3Time(s.kickoffIso)} UTC+3) — ${
+          `${i + 1}. ${s.matchLabel} (${formatUtc3Time(s.kickoffIso)}) — ${
             s.market === 'OVER_2_5' ? 'Over 2.5 Goals' : 'BTTS Yes'
           } @ ${s.decimalOdds.toFixed(2)}`
       ),
-      'Predictions are probabilities, not guarantees.',
+      'Statistical goal projections · Intended for analytical reference.',
     ];
     try {
       await navigator.clipboard.writeText(lines.join('\n'));
@@ -58,22 +56,22 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
 
   return (
     <div className="space-y-6">
-      <section className="pitch-glass-card rounded-3xl p-5 sm:p-6 space-y-5">
+      <section className="pitch-glass-card pitch-tactical-grid rounded-3xl p-5 sm:p-6 space-y-5">
         <div className="space-y-1.5">
           <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--accent)]">
-            <Layers className="w-4 h-4" />
-            <span>Accumulator Builder</span>
+            <CouponTicketIcon className="w-4 h-4" />
+            <span>Curated Value Slips · Single Legs 1.44 – 2.20</span>
           </div>
           <h1 className="font-display font-extrabold text-2xl text-[var(--text-primary)]">
-            Target Odds Picker
+            Matchday Odds Coupons
           </h1>
-          <p className="text-sm text-[var(--text-secondary)]">
-            Choose a target total odd (3, 5, 10, or 20) to view combinations assembled from today&apos;s
-            verified Over 2.5 and BTTS picks (at most one pick per match).
+          <p className="text-sm text-[var(--text-secondary)] max-w-2xl">
+            Select a target multiplier (3x, 5x, 10x, or 20x) to inspect structured accumulator slips
+            assembled from today&apos;s verified fixtures — strictly one market per match.
           </p>
         </div>
 
-        {/* 4 Target Selector Tiles */}
+        {/* Target Stamps */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           {TARGET_OPTIONS.map((opt) => {
             const active = selectedTarget === opt.id;
@@ -82,7 +80,7 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
                 key={opt.id}
                 type="button"
                 onClick={() => setSelectedTarget(opt.id)}
-                className={`rounded-2xl p-4 text-left border transition-all cursor-pointer ${
+                className={`rounded-2xl p-4 min-h-[44px] text-left border transition-all cursor-pointer ${
                   active
                     ? 'border-[var(--accent)] shadow-md -translate-y-0.5'
                     : 'border-[var(--border-subtle)] hover:border-[var(--accent-border)]'
@@ -114,40 +112,46 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
       )}
 
       {!loading && matchingCombinations.length === 0 && (
-        <div className="pitch-glass-card rounded-3xl p-10 text-center space-y-2">
-          <Sparkles className="w-7 h-7 text-[var(--accent)] mx-auto" />
+        <div className="pitch-glass-card rounded-3xl p-10 text-center space-y-2.5">
+          <div
+            className="w-11 h-11 rounded-2xl mx-auto flex items-center justify-center border border-[var(--accent-border)]"
+            style={{ background: 'var(--accent-soft)' }}
+          >
+            <CouponTicketIcon className="w-5 h-5 text-[var(--accent)]" />
+          </div>
           <h2 className="font-display font-bold text-lg text-[var(--text-primary)]">
-            No {selectedTarget}x combinations ready yet
+            No {selectedTarget}x coupon available on current slate
           </h2>
           <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto">
-            Building a {selectedTarget}x slip requires multiple verified fixtures from today&apos;s{' '}
-            00:00 UTC+3 run that multiply within range. Check back after the daily pipeline runs or
-            try another target multiplier.
+            Assembling a {selectedTarget}x coupon requires multiple verified 1.44–2.20 single legs
+            combining cleanly within target bounds. Try another multiplier or check back once the
+            daily slate updates.
           </p>
         </div>
       )}
 
       {!loading && matchingCombinations.length > 0 && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           {matchingCombinations.map((combo) => (
             <div
               key={combo.id}
-              className="pitch-glass-card pitch-animate-up rounded-3xl p-5 flex flex-col justify-between gap-4"
+              className="pitch-glass-card pitch-animate-up rounded-3xl p-5 flex flex-col justify-between gap-4 overflow-hidden"
             >
               <div>
-                <div className="flex items-center justify-between gap-3 pb-3 border-b border-[var(--border-subtle)]">
+                {/* Ticket Stamp Header */}
+                <div className="flex items-center justify-between gap-3 pb-4">
                   <div>
                     <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                      {combo.selectionCount} Verified Legs · {combo.riskRating} Risk
+                      {combo.selectionCount} Verified Legs · {combo.riskRating} Risk Profile
                     </div>
                     <div className="font-mono-num text-2xl font-extrabold text-[var(--accent)] mt-0.5">
-                      {combo.combinedOdds.toFixed(2)}x
+                      {combo.combinedOdds.toFixed(2)}x Total
                     </div>
                   </div>
 
                   <div className="text-right">
                     <div className="text-[11px] font-semibold text-[var(--text-muted)]">
-                      Joint Model Confidence
+                      Joint Calibration
                     </div>
                     <div className="font-mono-num text-base font-bold text-[var(--text-primary)]">
                       {(combo.jointProbability * 100).toFixed(1)}%
@@ -155,19 +159,25 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
                   </div>
                 </div>
 
-                <div className="mt-3 space-y-2">
+                {/* Perforated Divider */}
+                <div className="pitch-coupon-divider py-4 space-y-2.5">
                   {combo.selections.map((sel, idx) => (
                     <div
                       key={`${combo.id}_${idx}`}
-                      className="rounded-2xl px-3.5 py-2.5 border border-[var(--border-subtle)] flex items-center justify-between gap-3"
+                      className="rounded-xl px-3.5 py-2.5 border border-[var(--border-subtle)] flex items-center justify-between gap-3"
                       style={{ background: 'var(--surface-subtle)' }}
                     >
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold text-[var(--text-primary)] truncate">
-                          {sel.matchLabel}
-                        </div>
-                        <div className="text-[11px] text-[var(--text-muted)] truncate">
-                          {sel.competition} · {formatUtc3Time(sel.kickoffIso)} UTC+3
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="w-5 h-5 rounded-md border border-[var(--border-subtle)] font-mono-num text-[10px] font-bold flex items-center justify-center text-[var(--text-muted)] shrink-0">
+                          {idx + 1}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-[var(--text-primary)] truncate">
+                            {sel.matchLabel}
+                          </div>
+                          <div className="text-[11px] text-[var(--text-muted)] truncate font-mono-num">
+                            {sel.competition} · {formatUtc3Time(sel.kickoffIso)}
+                          </div>
                         </div>
                       </div>
 
@@ -175,7 +185,7 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
                         <div className="text-[11px] font-bold text-[var(--accent)]">
                           {sel.market === 'OVER_2_5' ? 'Over 2.5' : 'BTTS Yes'}
                         </div>
-                        <div className="font-mono-num text-xs font-bold text-[var(--text-primary)]">
+                        <div className="font-mono-num text-xs font-extrabold text-[var(--text-primary)]">
                           @ {sel.decimalOdds.toFixed(2)}
                         </div>
                       </div>
@@ -184,14 +194,14 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--border-subtle)]">
-                <span className="text-[11px] text-[var(--text-muted)] truncate">
-                  Source: {combo.bookmakerSource}
+              <div className="pitch-coupon-divider flex items-center justify-between gap-3 pt-4">
+                <span className="text-[11px] font-mono-num text-[var(--text-muted)] truncate">
+                  {combo.bookmakerSource}
                 </span>
                 <button
                   type="button"
                   onClick={() => copySlip(combo)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border border-[var(--accent-border)] text-[var(--accent)] hover:opacity-85 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-4 min-h-[44px] rounded-xl text-xs font-bold border border-[var(--accent-border)] text-[var(--accent)] hover:opacity-85 cursor-pointer"
                   style={{ background: 'var(--accent-soft)' }}
                 >
                   {copiedId === combo.id ? (
@@ -202,7 +212,7 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
                   ) : (
                     <>
                       <Copy className="w-3.5 h-3.5" />
-                      Copy Slip
+                      Copy Coupon
                     </>
                   )}
                 </button>

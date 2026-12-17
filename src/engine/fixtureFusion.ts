@@ -13,14 +13,19 @@ export function normalizeTeamName(raw: string): string {
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
   const cleaned = noDiacritics
-    .replace(/\b(fc|cf|sc|ac|afc|ssc|cd|ud|rc|rcd|as|us|fk|sk|bk|club|sporting)\b/g, ' ')
+    .replace(
+      /\b(fc|cf|sc|ac|afc|ssc|cd|ud|rc|rcd|as|us|ss|fk|sk|bk|sv|tsg|vfl|vfb|fsv|bsc|rb|calcio|tilburg|albion|club|sporting|1963)\b/g,
+      ' '
+    )
+    .replace(/\bmunchen\b/g, 'munich')
+    .replace(/\butd\b/g, 'united')
     .replace(/[^a-z0-9 ]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
   switch (cleaned) {
-    case 'man utd':
     case 'man united':
+    case 'manchester united':
       return 'manchester united';
     case 'man city':
       return 'manchester city';
@@ -30,15 +35,31 @@ export function normalizeTeamName(raw: string): string {
       return 'wolverhampton wanderers';
     case 'inter':
     case 'internazionale':
+    case 'internazionale milano':
+    case 'inter milan':
       return 'inter milan';
+    case 'milan':
+      return 'ac milan';
     case 'psg':
       return 'paris saint germain';
     case 'atletico':
+    case 'atletico de madrid':
       return 'atletico madrid';
     case 'bayern':
+    case 'bayern munich':
       return 'bayern munich';
     case 'dortmund':
       return 'borussia dortmund';
+    case 'west bromwich':
+    case 'west brom':
+      return 'west bromwich';
+    case 'willem ii':
+      return 'willem ii';
+    case 'werder bremen':
+      return 'werder bremen';
+    case 'nott m forest':
+    case 'nottingham forest':
+      return 'nottingham forest';
     default:
       return cleaned;
   }
@@ -50,13 +71,18 @@ export function teamsEquivalent(rawA: string, rawB: string): boolean {
   if (!a || !b) return false;
   if (a === b) return true;
   if (a.length >= 5 && b.length >= 5 && (a.includes(b) || b.includes(a))) return true;
-  const tokensA = new Set(a.split(' ').filter((t) => t.length >= 3));
-  const tokensB = new Set(b.split(' ').filter((t) => t.length >= 3));
-  if (tokensA.size === 0 || tokensA.size !== tokensB.size) return false;
-  for (const t of tokensA) {
-    if (!tokensB.has(t)) return false;
+  const tokensA = a.split(' ').filter((t) => t.length >= 3);
+  const tokensB = b.split(' ').filter((t) => t.length >= 3);
+  if (tokensA.length === 0 || tokensB.length === 0) return false;
+  const setA = new Set(tokensA);
+  const setB = new Set(tokensB);
+  const smaller = setA.size <= setB.size ? setA : setB;
+  const larger = setA.size <= setB.size ? setB : setA;
+  let shared = 0;
+  for (const t of smaller) {
+    if (larger.has(t)) shared++;
   }
-  return true;
+  return shared === smaller.size;
 }
 
 export function matchesFixture(a: FootballFixture, b: FootballFixture): boolean {
@@ -108,6 +134,8 @@ export function fuseFixturesWithStatsAndOdds(
         oddsAgeMinutes:
           item.over25Odds != null || item.bttsYesOdds != null ? 0 : cur.oddsAgeMinutes,
         sampleSizeMatches: Math.max(cur.sampleSizeMatches, item.sampleSizeMatches),
+        homeCrestUrl: item.homeCrestUrl ?? cur.homeCrestUrl ?? null,
+        awayCrestUrl: item.awayCrestUrl ?? cur.awayCrestUrl ?? null,
         updatedAt: new Date().toISOString(),
       };
     } else {

@@ -39,22 +39,22 @@ export const ScorelineHeatmapCard: React.FC<ScorelineHeatmapCardProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
         <div>
           <h4 className="font-display text-sm font-bold text-[var(--text-primary)]">
-            Dixon-Coles 5×5 Scoreline Matrix
+            Projected Scoreline Distribution
           </h4>
-          <p className="text-xs text-[var(--text-muted)]">
-            {homeTeam} (λ={lambdaHome.toFixed(2)}) vs {awayTeam} (λ={lambdaAway.toFixed(2)})
+          <p className="text-xs text-[var(--text-muted)] font-mono-num">
+            {homeTeam} xG {lambdaHome.toFixed(2)} · {awayTeam} xG {lambdaAway.toFixed(2)}
           </p>
         </div>
-        <span
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-mono-num font-semibold border"
+        <div
+          className="px-2.5 py-1 rounded-lg text-xs font-mono-num font-bold border"
           style={{
             background: 'var(--accent-soft)',
             borderColor: 'var(--accent-border)',
             color: 'var(--accent)',
           }}
         >
-          Peak {peakScore} ({(peakProb * 100).toFixed(1)}%)
-        </span>
+          Modal {peakScore} ({(peakProb * 100).toFixed(1)}%)
+        </div>
       </div>
 
       <div className="overflow-x-auto">
@@ -86,7 +86,7 @@ export const ScorelineHeatmapCard: React.FC<ScorelineHeatmapCardProps> = ({
                   const isPeak = `${h}-${a}` === peakScore;
                   const intensity = Math.min(1, p / Math.max(0.01, peakProb));
                   const cellBg = isOver25
-                    ? `rgba(var(--accent-rgb), ${0.1 + intensity * 0.34})`
+                    ? `rgba(var(--accent-rgb), ${0.11 + intensity * 0.34})`
                     : `rgba(100, 116, 139, ${0.06 + intensity * 0.16})`;
 
                   return (
@@ -100,12 +100,12 @@ export const ScorelineHeatmapCard: React.FC<ScorelineHeatmapCardProps> = ({
                             ? 'var(--accent-border)'
                             : 'var(--border-subtle)',
                       }}
-                      className={`rounded-xl py-2 px-1 border transition-colors ${
+                      className={`rounded-lg py-2 px-1 border transition-colors ${
                         isPeak ? 'ring-2 ring-[var(--accent)]' : ''
                       }`}
                     >
                       <div className="text-[10px] font-mono-num font-semibold text-[var(--text-muted)]">
-                        {h}-{a}
+                        {h}–{a}
                       </div>
                       <div className="text-[11px] font-mono-num font-bold text-[var(--text-primary)]">
                         {(p * 100).toFixed(1)}%
@@ -126,14 +126,14 @@ export const ScorelineHeatmapCard: React.FC<ScorelineHeatmapCardProps> = ({
               className="w-2.5 h-2.5 rounded-sm border"
               style={{ background: 'var(--accent-soft)', borderColor: 'var(--accent-border)' }}
             />
-            Over 2.5 Scoreline
+            Over 2.5 Scorelines
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="w-2.5 h-2.5 rounded-sm bg-slate-400/25 border border-slate-400/40" />
-            Under 2.5 Scoreline
+            Under 2.5 Scorelines
           </span>
         </div>
-        <span className="font-mono-num">Dixon-Coles ρ = -0.075</span>
+        <span className="font-mono-num">Bivariate Dixon-Coles Calibration</span>
       </div>
     </div>
   );

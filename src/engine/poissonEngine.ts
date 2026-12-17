@@ -178,6 +178,13 @@ export function analyzeFixture(fixture: FootballFixture): PoissonCalculationResu
   };
 }
 
+export const MIN_PUBLIC_ODDS = 1.44;
+export const MAX_PUBLIC_ODDS = 2.20;
+
+export function isWithinOddsBand(odds: number): boolean {
+  return Number.isFinite(odds) && odds >= MIN_PUBLIC_ODDS && odds <= MAX_PUBLIC_ODDS;
+}
+
 export function buildCandidatePredictions(
   fixture: FootballFixture,
   over25Threshold: number,
@@ -196,7 +203,7 @@ export function buildCandidatePredictions(
 
   const defaultH2h =
     fixture.h2hSummary ||
-    `Poisson split ${fixture.homeAvgGoalsScored.toFixed(1)} vs ${fixture.awayAvgGoalsScored.toFixed(1)} avg goals`;
+    `Attacking index ${fixture.homeAvgGoalsScored.toFixed(1)} vs ${fixture.awayAvgGoalsScored.toFixed(1)} avg goals`;
   const homeForm = fixture.homeForm || 'N/A';
   const awayForm = fixture.awayForm || 'N/A';
 
@@ -206,26 +213,29 @@ export function buildCandidatePredictions(
     odds: number | null | undefined,
     threshold: number
   ) => {
-    // Allow shortlist scoring even if bookmaker quote attaches later, using fair implied odds fallback if missing until Odds API enriches
-    const effectiveOdds =
-      odds != null && odds >= 1.01
-        ? odds
-        : Number(Math.max(1.25, Math.min(3.5, 0.94 / Math.max(0.28, prob))).toFixed(2));
     if (prob < threshold) return;
+
+    const hasRealOdds = odds != null && odds >= 1.01;
+    const impliedMarketOdds = Number((0.99 / Math.max(0.45, Math.min(0.69, prob))).toFixed(2));
+    const effectiveOdds = hasRealOdds ? Number(odds.toFixed(2)) : impliedMarketOdds;
+
+    // Exclude heavy sub-1.44 favorites (e.g. 1.10-1.39) and out-of-band >2.20 prices
+    if (hasRealOdds && !isWithinOddsBand(effectiveOdds)) return;
+    if (!hasRealOdds && !isWithinOddsBand(impliedMarketOdds)) return;
 
     const edge = prob * effectiveOdds - 1.0;
     const stale = fixture.oddsAgeMinutes > maxOddsAgeMinutes;
-    const lowSample = fixture.sampleSizeMatches < 5;
+    const lowSample = fixture.sampleSizeMatches < 3;
     const rejectedReason = stale
       ? `Rejected by QA: Stale odds (${fixture.oddsAgeMinutes}m > ${maxOddsAgeMinutes}m)`
       : lowSample
-        ? `Rejected by QA: Insufficient sample (${fixture.sampleSizeMatches} < 5)`
+        ? `Rejected by QA: Insufficient sample (${fixture.sampleSizeMatches} < 3)`
         : null;
 
     const shortReason =
       market === 'OVER_2_5'
-        ? `Projected ${calc.expectedTotalGoals.toFixed(2)} goals (${fixture.homeAvgGoalsScored.toFixed(1)}H / ${fixture.awayAvgGoalsScored.toFixed(1)}A GF avg).`
-        : `Both sides average ${fixture.homeAvgGoalsScored.toFixed(1)} and ${fixture.awayAvgGoalsScored.toFixed(1)} GF with ${(calc.bttsProbability * 100).toFixed(0)}% BTTS model fit.`;
+        ? `Projected ${calc.expectedTotalGoals.toFixed(2)} combined xG (${fixture.homeAvgGoalsScored.toFixed(1)} home / ${fixture.awayAvgGoalsScored.toFixed(1)} away scoring rate).`
+        : `Mutual scoring projection at ${(calc.bttsProbability * 100).toFixed(0)}% backed by ${fixture.homeAvgGoalsScored.toFixed(1)}H and ${fixture.awayAvgGoalsScored.toFixed(1)}A goal splits.`;
 
     candidates.push({
       id: `pred_${fixtureId}_${market}`,
@@ -243,15 +253,16 @@ export function buildCandidatePredictions(
       expectedAwayGoals: calc.expectedAwayGoals,
       expectedTotalGoals: calc.expectedTotalGoals,
       decimalOdds: effectiveOdds,
+      hasLiveBookmakerOdds: hasRealOdds,
       edgeValue: edge,
       confidenceScore: calc.confidenceScore,
       modelVersion,
-      dataSource: fixture.oddsSource || fixture.source,
+      dataSource: hasRealOdds ? fixture.oddsSource || fixture.source : `${fixture.source} (Fair Model)`,
       shortReason,
       h2hSummary: defaultH2h,
       homeForm,
       awayForm,
-      agentVerdictSummary: 'Pending 12-agent shortlist verification.',
+      agentVerdictSummary: 'Under independent analyst & risk verification.',
       supportingEvidence: calc.supportingEvidence,
       contradictoryEvidence: calc.contradictoryEvidence,
       supportingClaims: calc.supportingClaims,
@@ -261,6 +272,8 @@ export function buildCandidatePredictions(
       verificationStatus: rejectedReason == null ? 'PENDING_REVIEW' : 'REJECTED',
       rejectionReason: rejectedReason,
       settlementStatus: 'PENDING',
+      homeCrestUrl: fixture.homeCrestUrl ?? null,
+      awayCrestUrl: fixture.awayCrestUrl ?? null,
       createdAt: now,
       updatedAt: now,
     });

@@ -34,6 +34,9 @@ export interface ProviderConfig {
   enabled: boolean;
   priority: number;
   hasKey: boolean;
+  hasAdminOverride?: boolean;
+  hasEnvSecret?: boolean;
+  vaultBearerRef?: string;
   maskedKeyHint: string;
   status: ProviderStatus;
   lastLatencyMs: number;
@@ -106,6 +109,8 @@ export interface FootballFixture {
   oddsSource?: string | null;
   oddsAgeMinutes: number;
   sampleSizeMatches: number;
+  homeCrestUrl?: string | null;
+  awayCrestUrl?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -126,6 +131,7 @@ export interface MatchPrediction {
   expectedAwayGoals: number;
   expectedTotalGoals: number;
   decimalOdds: number;
+  hasLiveBookmakerOdds?: boolean;
   edgeValue: number;
   confidenceScore: number;
   modelVersion: string;
@@ -146,6 +152,8 @@ export interface MatchPrediction {
   settlementStatus: SettlementStatus;
   actualHomeGoals?: number | null;
   actualAwayGoals?: number | null;
+  homeCrestUrl?: string | null;
+  awayCrestUrl?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -249,6 +257,7 @@ export interface PublicDashboardPayload {
     supportedLeagues: string[];
     activeModelVersion: string;
     pipelineUpdating?: boolean;
+    feedNotice?: string | null;
   };
 }
 
@@ -263,4 +272,6 @@ export interface AdminDashboardPayload {
   predictionsCount: number;
   combinationsCount: number;
   adminSecretPath: string;
+  hasCustomPasscode?: boolean;
+  passcodeUpdatedAt?: string | null;
 }

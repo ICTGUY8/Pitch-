@@ -1,11 +1,12 @@
 import React, { useMemo } from 'react';
-import { Activity, BarChart3, Calendar } from 'lucide-react';
+import { Calendar } from 'lucide-react';
 import type { MatchPrediction, PublicDashboardPayload } from '../types/pitch';
 import {
   formatUtc3Date,
   formatUtc3DateReadable,
   formatUtc3Time,
 } from '../utils/formatting';
+import { VerifiedLedgerIcon } from '../components/PitchIcons';
 
 interface ResultsHistoryScreenProps {
   data: PublicDashboardPayload | null;
@@ -64,19 +65,19 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Honest Always-Visible Track Record Banner */}
-      <section className="pitch-glass-card rounded-3xl p-5 sm:p-6 space-y-5">
+      {/* Broadcast Verified Performance Ledger Header */}
+      <section className="pitch-glass-card pitch-tactical-grid rounded-3xl p-5 sm:p-6 space-y-5">
         <div className="space-y-1.5">
           <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--accent)]">
-            <BarChart3 className="w-4 h-4" />
-            <span>Verified Track Record</span>
+            <VerifiedLedgerIcon className="w-4 h-4" />
+            <span>Audited Settlement Ledger</span>
           </div>
           <h1 className="font-display font-extrabold text-2xl text-[var(--text-primary)]">
-            Results &amp; Historical Hit-Rate
+            Performance &amp; Calibration History
           </h1>
-          <p className="text-sm text-[var(--text-secondary)]">
-            Every published pick is tracked transparently after full-time settlement as Won, Lost,
-            Void, or Postponed. Nothing is hidden or edited after kickoff.
+          <p className="text-sm text-[var(--text-secondary)] max-w-2xl">
+            Every published matchday selection is graded against official full-time scores as Won,
+            Lost, Void, or Postponed — immutable once settled.
           </p>
         </div>
 
@@ -85,7 +86,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
             className="rounded-2xl p-4 border border-[var(--accent-border)]"
             style={{ background: 'var(--accent-soft)' }}
           >
-            <div className="text-[11px] font-semibold text-[var(--accent)]">Running Hit Rate</div>
+            <div className="text-[11px] font-semibold text-[var(--accent)]">Overall Hit Rate</div>
             <div className="font-mono-num text-2xl font-extrabold text-[var(--text-primary)] mt-1">
               {perf && perf.settledCount > 0 ? `${perf.hitRatePercent}%` : '—'}
             </div>
@@ -142,14 +143,26 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
       )}
 
       {!loading && settledByDate.length === 0 && (
-        <div className="pitch-glass-card rounded-3xl p-10 text-center space-y-2">
-          <Activity className="w-7 h-7 text-[var(--accent)] mx-auto" />
+        <div className="pitch-glass-card rounded-3xl p-10 text-center space-y-2.5">
+          <div
+            className="w-11 h-11 rounded-2xl mx-auto flex items-center justify-center border border-[var(--accent-border)]"
+            style={{ background: 'var(--accent-soft)' }}
+          >
+            <VerifiedLedgerIcon
+              className={`w-5 h-5 text-[var(--accent)] ${
+                data?.metadata?.pipelineUpdating ? 'animate-pulse' : ''
+              }`}
+            />
+          </div>
           <h2 className="font-display font-bold text-lg text-[var(--text-primary)]">
-            No settled picks recorded yet
+            {data?.metadata?.pipelineUpdating
+              ? 'Verifying Completed Fixtures…'
+              : 'No Settled Matchday Entries Yet'}
           </h2>
           <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto">
-            Once scheduled verified matches finish, final scores are fetched and settled
-            automatically here.
+            {data?.metadata?.pipelineUpdating
+              ? 'Synchronizing official full-time scores from recent fixtures to update the ledger.'
+              : 'Completed verified fixtures are graded automatically here after full-time results post.'}
           </p>
         </div>
       )}
@@ -162,7 +175,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                 <Calendar className="w-4 h-4 text-[var(--accent)]" />
                 {formatUtc3DateReadable(dateKey)}
               </h2>
-              <span className="font-mono-num text-xs text-[var(--text-muted)]">
+              <span className="font-mono-num text-xs font-semibold text-[var(--text-muted)]">
                 {items.filter((i) => i.settlementStatus === 'WON').length}W ·{' '}
                 {items.filter((i) => i.settlementStatus === 'LOST').length}L
               </span>
@@ -174,11 +187,11 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                   key={item.id}
                   type="button"
                   onClick={() => onSelectPrediction(item)}
-                  className="w-full text-left px-4 py-3.5 hover:bg-[var(--surface-subtle)] transition-colors flex flex-wrap items-center justify-between gap-3 cursor-pointer"
+                  className="w-full text-left px-4 py-3.5 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex flex-wrap items-center justify-between gap-3 cursor-pointer"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
-                      <span className="font-mono-num">{formatUtc3Time(item.kickoffIso)} UTC+3</span>
+                      <span className="font-mono-num">{formatUtc3Time(item.kickoffIso)}</span>
                       <span>·</span>
                       <span className="truncate">{item.competition}</span>
                     </div>
@@ -195,7 +208,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                       <div className="font-mono-num text-[11px] text-[var(--text-muted)]">
                         {item.actualHomeGoals != null && item.actualAwayGoals != null
                           ? `FT ${item.actualHomeGoals}–${item.actualAwayGoals}`
-                          : 'No score'}{' '}
+                          : 'Awaiting FT'}{' '}
                         · @ {item.decimalOdds.toFixed(2)}
                       </div>
                     </div>

@@ -51,7 +51,7 @@ export function formatUtc3DateTime(iso: string): string {
   const epoch = parseIsoEpochOrZero(iso);
   if (!epoch) return iso;
   try {
-    const formatted = new Intl.DateTimeFormat('en-GB', {
+    return new Intl.DateTimeFormat('en-GB', {
       timeZone: UTC3_TIMEZONE,
       month: 'short',
       day: '2-digit',
@@ -59,9 +59,8 @@ export function formatUtc3DateTime(iso: string): string {
       minute: '2-digit',
       hour12: false,
     }).format(new Date(epoch));
-    return `${formatted} UTC+3`;
   } catch {
-    return `${new Date(epoch + 3 * 3_600_000).toISOString().slice(0, 16).replace('T', ' ')} UTC+3`;
+    return new Date(epoch + 3 * 3_600_000).toISOString().slice(0, 16).replace('T', ' ');
   }
 }
 

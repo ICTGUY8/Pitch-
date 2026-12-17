@@ -86,14 +86,16 @@ export function generateCombinations(
       (p) =>
         p.verificationStatus === 'VERIFIED' &&
         p.settlementStatus === 'PENDING' &&
-        p.decimalOdds >= 1.1 &&
-        p.selectedProbability >= 0.45
+        p.decimalOdds >= 1.44 &&
+        p.decimalOdds <= 2.20 &&
+        p.selectedProbability >= 0.44
     )
     .sort(
       (a, b) =>
-        b.selectedProbability * 0.65 +
-        b.confidenceScore * 0.35 -
-        (a.selectedProbability * 0.65 + a.confidenceScore * 0.35)
+        b.selectedProbability * 0.55 +
+        Math.max(0, b.edgeValue) * 0.3 +
+        b.confidenceScore * 0.25 -
+        (a.selectedProbability * 0.55 + Math.max(0, a.edgeValue) * 0.3 + a.confidenceScore * 0.25)
     );
 
   if (eligible.length < 2) return [];

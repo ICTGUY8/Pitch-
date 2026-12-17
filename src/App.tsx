@@ -1,15 +1,24 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, CalendarDays, Flame, Layers, Repeat } from 'lucide-react';
 import type {
   MatchPrediction,
+  OddsCombination,
   PitchAccent,
   PitchTheme,
   PublicDashboardPayload,
 } from './types/pitch';
 import { fetchPublicDashboard } from './services/apiClient';
 import { loadPublicFirestoreDashboard, testFirestoreConnection } from './services/firebase';
+import { evaluatePerformance } from './engine/performanceEvaluator';
 import { ThemeAccentMenu } from './components/ThemeAccentMenu';
 import { MatchDetailSheet } from './components/MatchDetailSheet';
+import {
+  CouponTicketIcon,
+  GoalpostOverIcon,
+  MatchdayPitchIcon,
+  MutualStrikeBttsIcon,
+  PitchBrandCrest,
+  VerifiedLedgerIcon,
+} from './components/PitchIcons';
 import { PublicTodayScreen } from './screens/PublicTodayScreen';
 import { PublicMarketScreen } from './screens/PublicMarketScreen';
 import { OddsPickerScreen } from './screens/OddsPickerScreen';
@@ -23,15 +32,96 @@ const TABS: Array<{
   label: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
-  { id: 'today', label: 'Today', icon: CalendarDays },
-  { id: 'over25', label: 'Over 2.5', icon: Flame },
-  { id: 'btts', label: 'BTTS', icon: Repeat },
-  { id: 'odds', label: 'Odds Picker', icon: Layers },
-  { id: 'results', label: 'Results', icon: Activity },
+  { id: 'today', label: 'Today', icon: MatchdayPitchIcon },
+  { id: 'over25', label: 'Over 2.5', icon: GoalpostOverIcon },
+  { id: 'btts', label: 'BTTS', icon: MutualStrikeBttsIcon },
+  { id: 'odds', label: 'Odds Picker', icon: CouponTicketIcon },
+  { id: 'results', label: 'Results', icon: VerifiedLedgerIcon },
 ];
 
 const THEME_STORAGE_KEY = 'pitchiq_theme';
 const ACCENT_STORAGE_KEY = 'pitchiq_accent';
+const HISTORY_CACHE_KEY = 'pitchiq_history_cache_v1';
+
+interface CachedPublicHistory {
+  predictions: MatchPrediction[];
+  combinations: OddsCombination[];
+}
+
+function readCachedHistory(): CachedPublicHistory {
+  try {
+    const raw = localStorage.getItem(HISTORY_CACHE_KEY);
+    if (!raw) return { predictions: [], combinations: [] };
+    const parsed = JSON.parse(raw) as Partial<CachedPublicHistory>;
+    return {
+      predictions: Array.isArray(parsed.predictions) ? parsed.predictions : [],
+      combinations: Array.isArray(parsed.combinations) ? parsed.combinations : [],
+    };
+  } catch {
+    return { predictions: [], combinations: [] };
+  }
+}
+
+function savePublicHistoryCache(payload: PublicDashboardPayload) {
+  try {
+    const cached = readCachedHistory();
+    const predMap = new Map<string, MatchPrediction>(cached.predictions.map((p) => [p.id, p]));
+    for (const p of payload.predictions) {
+      if (p.verificationStatus === 'VERIFIED') {
+        predMap.set(p.id, p);
+      }
+    }
+    const comboMap = new Map<string, OddsCombination>(cached.combinations.map((c) => [c.id, c]));
+    for (const c of payload.combinations) {
+      if (c.settlementStatus !== 'PENDING') {
+        comboMap.set(c.id, c);
+      }
+    }
+    const predictions = Array.from(predMap.values())
+      .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
+      .slice(0, 120);
+    const combinations = Array.from(comboMap.values())
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, 50);
+    localStorage.setItem(HISTORY_CACHE_KEY, JSON.stringify({ predictions, combinations }));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function mergeWithCachedHistory(apiData: PublicDashboardPayload): PublicDashboardPayload {
+  const cached = readCachedHistory();
+  const predMap = new Map<string, MatchPrediction>();
+  for (const p of cached.predictions) {
+    if (p.verificationStatus === 'VERIFIED' && p.settlementStatus !== 'PENDING') {
+      predMap.set(p.id, p);
+    }
+  }
+  for (const p of apiData.predictions) {
+    predMap.set(p.id, p);
+  }
+  const mergedPredictions = Array.from(predMap.values()).sort((a, b) =>
+    b.kickoffIso.localeCompare(a.kickoffIso)
+  );
+
+  const comboMap = new Map<string, OddsCombination>();
+  for (const c of cached.combinations) {
+    if (c.settlementStatus !== 'PENDING') {
+      comboMap.set(c.id, c);
+    }
+  }
+  for (const c of apiData.combinations) {
+    comboMap.set(c.id, c);
+  }
+  const mergedCombinations = Array.from(comboMap.values());
+
+  return {
+    ...apiData,
+    predictions: mergedPredictions,
+    combinations: mergedCombinations,
+    performance: evaluatePerformance(mergedPredictions, mergedCombinations),
+  };
+}
 
 function readStoredTheme(): PitchTheme {
   try {
@@ -68,7 +158,6 @@ export const App: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [selectedPrediction, setSelectedPrediction] = useState<MatchPrediction | null>(null);
 
-  // Apply CSS variables & localStorage theme/accent immediately
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     document.documentElement.dataset.accent = accent;
@@ -80,7 +169,6 @@ export const App: React.FC = () => {
     }
   }, [theme, accent]);
 
-  // Listen to browser history navigation
   useEffect(() => {
     const onPop = () => {
       setIsHiddenAdminRoute(isOpsGatePath());
@@ -89,7 +177,6 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
-  // Load public predictions (Server API + Live Firestore read-only sync)
   useEffect(() => {
     if (isHiddenAdminRoute) return;
     let cancelled = false;
@@ -104,16 +191,18 @@ export const App: React.FC = () => {
 
         if (cancelled) return;
         if (apiData) {
+          let basePayload = apiData;
           if (fsData && apiData.predictions.length === 0 && (fsData.predictions?.length ?? 0) > 0) {
-            setDashboard({
+            basePayload = {
               ...apiData,
               fixtures: fsData.fixtures ?? apiData.fixtures,
               predictions: fsData.predictions ?? apiData.predictions,
               combinations: fsData.combinations ?? apiData.combinations,
-            });
-          } else {
-            setDashboard(apiData);
+            };
           }
+          const merged = mergeWithCachedHistory(basePayload);
+          savePublicHistoryCache(merged);
+          setDashboard(merged);
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -125,24 +214,41 @@ export const App: React.FC = () => {
     };
   }, [isHiddenAdminRoute]);
 
-  // Auto-poll while server pipeline is screening fixtures in the background
   const pipelineUpdating = Boolean(dashboard?.metadata?.pipelineUpdating);
   useEffect(() => {
-    if (isHiddenAdminRoute || !pipelineUpdating) return;
+    if (isHiddenAdminRoute) return;
     let cancelled = false;
-    const timer = window.setInterval(async () => {
+
+    const refreshPublic = async () => {
       try {
         const fresh = await fetchPublicDashboard();
         if (!cancelled && fresh) {
-          setDashboard(fresh);
+          const merged = mergeWithCachedHistory(fresh);
+          savePublicHistoryCache(merged);
+          setDashboard(merged);
         }
       } catch {
         // ignore transient poll error
       }
-    }, 3500);
+    };
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshPublic();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
+    const intervalMs = pipelineUpdating ? 3500 : 30_000;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshPublic();
+      }
+    }, intervalMs);
 
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', onVisible);
       window.clearInterval(timer);
     };
   }, [isHiddenAdminRoute, pipelineUpdating]);
@@ -172,8 +278,8 @@ export const App: React.FC = () => {
     : undefined;
 
   return (
-    <div className="min-h-screen flex flex-col pb-20 sm:pb-8">
-      {/* Top Navigation Bar */}
+    <div className="min-h-screen flex flex-col pb-24 sm:pb-8">
+      {/* Top Editorial Bar */}
       <header
         className="sticky top-0 z-30 border-b border-[var(--border-subtle)] backdrop-blur-xl"
         style={{ background: 'var(--bg-header)' }}
@@ -182,26 +288,24 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setActiveTab('today')}
-            className="flex items-center gap-2.5 text-left cursor-pointer shrink-0"
+            className="flex items-center gap-2.5 text-left cursor-pointer shrink-0 min-h-[44px]"
           >
-            <div
-              className="h-9 w-9 rounded-xl flex items-center justify-center font-display font-extrabold text-sm shadow-sm"
-              style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
-            >
-              PQ
-            </div>
+            <PitchBrandCrest className="w-9 h-9 shrink-0 drop-shadow-xs" />
             <div>
               <div className="font-display font-extrabold text-lg tracking-tight text-[var(--text-primary)] leading-none">
                 PitchIQ
               </div>
               <div className="text-[10px] font-mono-num font-semibold text-[var(--text-muted)] mt-0.5">
-                Over 2.5 · BTTS · UTC+3
+                Matchday Goal Intelligence
               </div>
             </div>
           </button>
 
           {/* Desktop Tabs */}
-          <nav className="hidden md:flex items-center gap-1 p-1 rounded-2xl border border-[var(--border-subtle)]" style={{ background: 'var(--surface-subtle)' }}>
+          <nav
+            className="hidden md:flex items-center gap-1 p-1 rounded-2xl border border-[var(--border-subtle)]"
+            style={{ background: 'var(--surface-subtle)' }}
+          >
             {TABS.map(({ id, label, icon: Icon }) => {
               const active = activeTab === id;
               return (
@@ -209,7 +313,7 @@ export const App: React.FC = () => {
                   key={id}
                   type="button"
                   onClick={() => setActiveTab(id)}
-                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 px-3.5 min-h-[40px] rounded-xl text-xs font-bold transition-all cursor-pointer ${
                     active ? 'shadow-xs' : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
                   style={
@@ -218,7 +322,7 @@ export const App: React.FC = () => {
                       : undefined
                   }
                 >
-                  <Icon className="w-3.5 h-3.5" />
+                  <Icon className="w-4 h-4" />
                   <span>{label}</span>
                 </button>
               );
@@ -270,17 +374,15 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {/* Public Responsible Notice Footer (Zero Admin Links) */}
+      {/* Clean Analytical Disclaimer Footer (Zero Admin Links, Zero Tier/Timezone Clutter) */}
       <footer className="max-w-6xl w-full mx-auto px-4 sm:px-6 pt-4 pb-6 border-t border-[var(--border-subtle)] text-center sm:text-left flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
         <p className="font-medium text-[var(--text-secondary)]">
-          Predictions are probabilities, not guarantees.
+          Statistical goal projections based on historical match data and market pricing.
         </p>
-        <p className="font-mono-num">
-          Free public football intelligence · Coverage limited to supported leagues · UTC+3
-        </p>
+        <p className="font-mono-num">Intended strictly for analytical reference</p>
       </footer>
 
-      {/* Phone-First Bottom Tab Navigation */}
+      {/* Mobile Bottom Navigation */}
       <nav
         className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[var(--border-subtle)] backdrop-blur-xl grid grid-cols-5"
         style={{ background: 'var(--bg-header)' }}
@@ -292,7 +394,7 @@ export const App: React.FC = () => {
               key={id}
               type="button"
               onClick={() => setActiveTab(id)}
-              className={`py-2.5 flex flex-col items-center justify-center gap-1 text-[10px] font-bold cursor-pointer ${
+              className={`min-h-[52px] py-2 flex flex-col items-center justify-center gap-1 text-[10px] font-bold cursor-pointer ${
                 active ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
               }`}
             >
@@ -303,7 +405,7 @@ export const App: React.FC = () => {
         })}
       </nav>
 
-      {/* Match Detail Bottom Sheet / Drawer */}
+      {/* Match Dossier Drawer */}
       <MatchDetailSheet
         prediction={selectedPrediction}
         fixture={selectedFixture}

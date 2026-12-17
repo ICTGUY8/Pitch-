@@ -1,8 +1,10 @@
 node_modules
 dist
-data
+/data
 .env
 .env.local
 .DS_Store
 *.log
 functions/lib
+firebase-applet-config.json
+firebase_applet_config.xml
