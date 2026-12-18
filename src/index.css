@@ -291,3 +291,120 @@
   background: rgba(148, 163, 184, 0.28);
   border-radius: 9999px;
 }
+
+/* Borderless Hero Surface (elevation & subtle luminance, zero outline stroke) */
+.pitch-hero-surface {
+  background: var(--card-bg);
+  box-shadow: var(--card-shadow);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+}
+
+/* Translucent iOS Squircle Glass Blur Bubbles */
+.pitch-ios-bubble {
+  position: relative;
+  border: 0;
+  border-radius: 24px;
+  backdrop-filter: blur(24px) saturate(185%);
+  -webkit-backdrop-filter: blur(24px) saturate(185%);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.42),
+    inset 0 -1px 0 0 rgba(255, 255, 255, 0.08),
+    0 12px 26px -14px rgba(15, 23, 42, 0.28);
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 200ms ease,
+    background 200ms ease;
+}
+
+[data-theme="midnight"] .pitch-ios-bubble,
+[data-theme="obsidian-gold"] .pitch-ios-bubble {
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 0 rgba(255, 255, 255, 0.04),
+    0 14px 30px -12px rgba(0, 0, 0, 0.65);
+}
+
+.pitch-ios-bubble:hover {
+  transform: translateY(-2px);
+}
+
+.pitch-ios-bubble:active {
+  transform: scale(0.97);
+}
+
+.pitch-ios-bubble-active {
+  box-shadow:
+    inset 0 1.5px 0 0 rgba(255, 255, 255, 0.58),
+    0 16px 34px -10px rgba(var(--accent-rgb), 0.45);
+}
+
+/* Motion Graphics Keyframes (SVG & CSS Compositor-Only) */
+@keyframes pitchFlowDash {
+  0% {
+    stroke-dashoffset: 180;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes pitchOrbitSlow {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pitchFloatGentle {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-5px);
+  }
+}
+
+@keyframes pitchBeacon {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 0.9;
+    transform: scale(1.08);
+  }
+}
+
+.pitch-anim-dash {
+  stroke-dasharray: 12 10;
+  animation: pitchFlowDash 3.6s linear infinite;
+}
+
+.pitch-anim-orbit {
+  transform-origin: center;
+  animation: pitchOrbitSlow 22s linear infinite;
+}
+
+.pitch-anim-float {
+  animation: pitchFloatGentle 4.8s ease-in-out infinite;
+}
+
+.pitch-anim-beacon {
+  transform-origin: center;
+  animation: pitchBeacon 2.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pitch-anim-dash,
+  .pitch-anim-orbit,
+  .pitch-anim-float,
+  .pitch-anim-beacon {
+    animation: none !important;
+  }
+}
+

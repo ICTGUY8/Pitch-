@@ -133,7 +133,7 @@ export const ScorelineHeatmapCard: React.FC<ScorelineHeatmapCardProps> = ({
             Under 2.5 Scorelines
           </span>
         </div>
-        <span className="font-mono-num">Bivariate Dixon-Coles Calibration</span>
+        <span className="font-mono-num">Scoreline Probability Matrix · 5×5 Grid</span>
       </div>
     </div>
   );

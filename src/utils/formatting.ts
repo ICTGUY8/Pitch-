@@ -35,24 +35,81 @@ export function formatUtc3Date(iso: string): string {
 }
 
 export function formatUtc3DateReadable(dateKey: string): string {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return dateKey;
-  const epoch = Date.parse(`${dateKey}T12:00:00Z`);
-  if (!Number.isFinite(epoch)) return dateKey;
-  return new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'UTC',
-    weekday: 'short',
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-  }).format(new Date(epoch));
+  return formatLocalDateReadable(dateKey);
 }
 
 export function formatUtc3DateTime(iso: string): string {
+  return formatLocalDateTime(iso);
+}
+
+export function getTodayDateUtc3(nowMs = Date.now()): string {
+  return formatUtc3Date(new Date(nowMs).toISOString());
+}
+
+/**
+ * Visitor browser local calendar & clock formatting
+ */
+export function getLocalDateKey(nowMs = Date.now()): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date(nowMs));
+  } catch {
+    return new Date(nowMs).toISOString().slice(0, 10);
+  }
+}
+
+export function formatLocalDate(iso: string): string {
+  const epoch = parseIsoEpochOrZero(iso);
+  if (!epoch) return /^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso : '';
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date(epoch));
+  } catch {
+    return new Date(epoch).toISOString().slice(0, 10);
+  }
+}
+
+export function formatLocalTime(iso: string): string {
+  const epoch = parseIsoEpochOrZero(iso);
+  if (!epoch) return '--:--';
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date(epoch));
+  } catch {
+    return new Date(epoch).toISOString().slice(11, 16);
+  }
+}
+
+export function formatLocalDateReadable(dateKey: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return dateKey;
+  const epoch = Date.parse(`${dateKey}T12:00:00`);
+  if (!Number.isFinite(epoch)) return dateKey;
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      weekday: 'short',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    }).format(new Date(epoch));
+  } catch {
+    return dateKey;
+  }
+}
+
+export function formatLocalDateTime(iso: string): string {
   const epoch = parseIsoEpochOrZero(iso);
   if (!epoch) return iso;
   try {
     return new Intl.DateTimeFormat('en-GB', {
-      timeZone: UTC3_TIMEZONE,
       month: 'short',
       day: '2-digit',
       hour: '2-digit',
@@ -60,23 +117,46 @@ export function formatUtc3DateTime(iso: string): string {
       hour12: false,
     }).format(new Date(epoch));
   } catch {
-    return new Date(epoch + 3 * 3_600_000).toISOString().slice(0, 16).replace('T', ' ');
+    return new Date(epoch).toISOString().slice(0, 16).replace('T', ' ');
   }
 }
 
-export function getTodayDateUtc3(nowMs = Date.now()): string {
-  return formatUtc3Date(new Date(nowMs).toISOString());
-}
-
+/**
+ * Strips proprietary mathematical model terms, internal formula symbols, and agent/critic
+ * references from all public-facing matchday copy while preserving crisp analytical detail.
+ */
 export function sanitizePublicCopy(raw: string): string {
   if (!raw) return '';
   return raw
+    .replace(/\bbivariate\s+dixon[\s-]+coles\b/gi, 'Matchday Goal Index')
+    .replace(/\bdixon[\s-]+coles\s+poisson\s+engine\b/gi, 'Matchday Goal Index')
+    .replace(/\bdixon[\s-]+coles\s+qa\s+check\b/gi, 'Market Quality Audit')
+    .replace(/\bdixon[\s-]+coles\s+calibration\b/gi, 'goal-tempo calibration')
+    .replace(/\bdixon[\s-]+coles\b/gi, 'scoring-tempo')
+    .replace(/\bpoisson\s+value\s+screening\b/gi, 'expected-value screening')
+    .replace(/\bpoisson\b/gi, 'goal-rate')
+    .replace(/\bbivariate\b/gi, 'joint-scoring')
+    .replace(/λH\s*=/gi, 'Home xG ')
+    .replace(/λA\s*=/gi, 'Away xG ')
+    .replace(/\bλH\b/gi, 'Home xG')
+    .replace(/\bλA\b/gi, 'Away xG')
+    .replace(/λ/g, 'xG')
+    .replace(/\b12\s+agents?\b/gi, 'multi-desk consensus')
+    .replace(/\b11\s+agents?\b/gi, 'senior analysts')
+    .replace(/\bagents\b/gi, 'analysts')
+    .replace(/\bagent\b/gi, 'analyst')
+    .replace(/\bcritics\b/gi, 'risk reviewers')
+    .replace(/\bcritic\b/gi, 'risk review')
+    .replace(/\(fair\s+model\)/gi, '')
+    .replace(/\bfootball-data\.org\b/gi, 'Matchday Data')
     .replace(/\bguarantees?\b/gi, 'probability')
     .replace(/\bguaranteed\b/gi, 'statistically favored')
     .replace(/\bsure\b/gi, 'high-confidence')
     .replace(/\bcertainty\b/gi, 'probability')
     .replace(/\bcertainly\b/gi, 'likely')
-    .replace(/\bcertain\b/gi, 'projected');
+    .replace(/\bcertain\b/gi, 'projected')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 
 export function teamInitials(name: string): string {

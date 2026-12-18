@@ -2786,7 +2786,7 @@ async function replayYesterdayAndSettle(
         verificationStatus: 'VERIFIED',
         rejectionReason: null,
         agentVerdictSummary: sanitizePublicCopy(
-          `Settled from ${dateStr} schedule using Dixon-Coles calibration (${(cand.selectedProbability * 100).toFixed(1)}%) against full-time result ${fx.homeGoals}-${fx.awayGoals}.`
+          `Settled from ${dateStr} schedule using goal-tempo calibration (${(cand.selectedProbability * 100).toFixed(1)}%) against full-time result ${fx.homeGoals}-${fx.awayGoals}.`
         ),
         updatedAt: nowIso,
       };
@@ -3021,7 +3021,7 @@ async function runDailyFunnel(
         `edge=${(cand.edgeValue * 100).toFixed(1)}%, context: ${h2hSummary}. Never say guaranteed or sure.`;
       const specRes = specAgent.enabled
         ? await runAgentWithFallback(specAgent, specPrompt, state, secrets)
-        : { text: '', modelUsed: 'Dixon-Coles Calibration', usedFallback: false };
+        : { text: '', modelUsed: 'Goal Tempo Index', usedFallback: false };
 
       if (specRes.text) {
         supportingClaims.push({
@@ -3115,9 +3115,9 @@ async function runDailyFunnel(
       const verdictText = sanitizePublicCopy(
         isVerified
           ? isValueRange
-            ? `Approved for publication after passing Poisson value screening (${(cand.selectedProbability * 100).toFixed(1)}% vs ${impliedPct}% implied) and ${criticPasses}/${criticTotal} independent risk reviews.`
-            : `Approved after clearing ${criticPasses}/${criticTotal} risk reviews and Dixon-Coles calibration (${(cand.selectedProbability * 100).toFixed(1)}%).`
-          : `Filtered out after ${criticPasses}/${criticTotal} risk reviews fell short of quantitative value standards.`
+            ? `Approved for publication after passing expected-value screening (${(cand.selectedProbability * 100).toFixed(1)}% vs ${impliedPct}% implied) and ${criticPasses}/${criticTotal} tactical risk checks.`
+            : `Approved after clearing ${criticPasses}/${criticTotal} tactical risk checks and goal-tempo calibration (${(cand.selectedProbability * 100).toFixed(1)}%).`
+          : `Filtered out after ${criticPasses}/${criticTotal} risk checks fell short of quantitative value standards.`
       );
 
       finalPredictionsForToday.push({
@@ -3441,6 +3441,74 @@ async function startServer() {
   };
 
   // ---------------- PUBLIC ENDPOINTS (Zero Auth, Zero Secrets) ----------------
+  const COMPETITION_EMBLEM_URLS: Record<string, string[]> = {
+    PL: ['https://media.api-sports.io/football/leagues/39.png', 'https://crests.football-data.org/PL.png'],
+    PD: ['https://media.api-sports.io/football/leagues/140.png', 'https://crests.football-data.org/PD.png'],
+    BL1: ['https://media.api-sports.io/football/leagues/78.png', 'https://crests.football-data.org/BL1.png'],
+    SA: ['https://media.api-sports.io/football/leagues/135.png', 'https://crests.football-data.org/SA.png'],
+    FL1: ['https://media.api-sports.io/football/leagues/61.png', 'https://crests.football-data.org/FL1.png'],
+    CL: ['https://media.api-sports.io/football/leagues/2.png', 'https://crests.football-data.org/CL.png'],
+    DED: ['https://media.api-sports.io/football/leagues/88.png', 'https://crests.football-data.org/ED.png'],
+    PPL: ['https://media.api-sports.io/football/leagues/94.png', 'https://crests.football-data.org/PPL.png'],
+    ELC: ['https://media.api-sports.io/football/leagues/40.png', 'https://crests.football-data.org/ELC.png'],
+    BSA: ['https://media.api-sports.io/football/leagues/71.png', 'https://crests.football-data.org/bsa.png'],
+    EC: ['https://media.api-sports.io/football/leagues/4.png', 'https://crests.football-data.org/ec.png'],
+    WC: ['https://media.api-sports.io/football/leagues/1.png', 'https://crests.football-data.org/qatar.png'],
+  };
+  const competitionEmblemMemoryCache = new Map<
+    string,
+    { contentType: string; buf: Buffer; fetchedAt: number }
+  >();
+
+  app.get('/api/public/competition-crest/:code', async (req, res) => {
+    const code = String(req.params.code || '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '');
+    const candidates = COMPETITION_EMBLEM_URLS[code];
+    if (!candidates) {
+      return res.status(404).end();
+    }
+
+    const cached = competitionEmblemMemoryCache.get(code);
+    if (cached && Date.now() - cached.fetchedAt < 24 * 3_600_000) {
+      res.setHeader('Content-Type', cached.contentType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      return res.send(cached.buf);
+    }
+
+    for (const url of candidates) {
+      try {
+        const resp = await fetch(url, { signal: AbortSignal.timeout(6_000) });
+        if (!resp.ok) continue;
+        const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+        if (!ctype.startsWith('image/')) continue;
+        const arrBuf = await resp.arrayBuffer();
+        const buf = Buffer.from(arrBuf);
+        if (buf.length < 100 || buf.length > 1_024_000) continue;
+        competitionEmblemMemoryCache.set(code, {
+          contentType: ctype.split(';')[0].trim(),
+          buf,
+          fetchedAt: Date.now(),
+        });
+        res.setHeader('Content-Type', ctype.split(';')[0].trim());
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        return res.send(buf);
+      } catch {
+        // try next CDN mirror
+      }
+    }
+
+    const fallbackSvg = Buffer.from(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128"><rect width="128" height="128" rx="28" fill="#0f172a"/><circle cx="64" cy="64" r="50" fill="none" stroke="#3b82f6" stroke-width="6"/><text x="64" y="72" font-family="sans-serif" font-weight="800" font-size="34" fill="#f8fafc" text-anchor="middle">${code}</text></svg>`,
+      'utf8'
+    );
+    res.setHeader('Content-Type', 'image/svg+xml');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    return res.send(fallbackSvg);
+  });
+
   app.get('/api/public/dashboard', (req, res) => {
     const clientIp = req.ip || 'unknown';
     if (!checkRateLimit(publicBurst, clientIp, 120, 60_000)) {
@@ -3476,6 +3544,14 @@ async function startServer() {
         agentVerdictSummary: sanitizePublicCopy(p.agentVerdictSummary),
         supportingEvidence: sanitizePublicCopy(p.supportingEvidence),
         contradictoryEvidence: sanitizePublicCopy(p.contradictoryEvidence),
+        supportingClaims: (p.supportingClaims ?? []).map((c) => ({
+          claim: sanitizePublicCopy(c.claim),
+          source: sanitizePublicCopy(c.source),
+        })),
+        contradictingClaims: (p.contradictingClaims ?? []).map((c) => ({
+          claim: sanitizePublicCopy(c.claim),
+          source: sanitizePublicCopy(c.source),
+        })),
       }));
 
     const verifiedFixtureIds = new Set(verifiedPredictions.map((p) => p.fixtureId));

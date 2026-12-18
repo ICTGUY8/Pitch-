@@ -1,7 +1,7 @@
 import React from 'react';
 import { ChevronRight } from 'lucide-react';
 import type { MatchPrediction } from '../types/pitch';
-import { formatUtc3Time, sanitizePublicCopy } from '../utils/formatting';
+import { formatLocalTime, sanitizePublicCopy } from '../utils/formatting';
 import { TeamCrestBadge } from './TeamCrestBadge';
 import { ConfidenceRing } from './ConfidenceRing';
 
@@ -58,7 +58,7 @@ export const MatchCard: React.FC<MatchCardProps> = ({ prediction, onSelect }) =>
       >
         <div className="flex items-center gap-2 min-w-0 font-mono-num text-[var(--text-muted)]">
           <span className="font-bold text-[var(--accent)] shrink-0">
-            {formatUtc3Time(prediction.kickoffIso)}
+            {formatLocalTime(prediction.kickoffIso)}
           </span>
           <span aria-hidden="true" className="opacity-35">·</span>
           <span className="truncate font-sans font-medium text-[var(--text-secondary)]">

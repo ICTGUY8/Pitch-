@@ -3,6 +3,8 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  Cloud,
+  CloudUpload,
   Cpu,
   Database,
   KeyRound,
@@ -16,6 +18,7 @@ import {
   Shield,
   Sliders,
 } from 'lucide-react';
+import type { User } from 'firebase/auth';
 import type { AdminDashboardPayload, ProviderConfig, ProviderType } from '../types/pitch';
 import {
   addAdminProviderApi,
@@ -24,6 +27,7 @@ import {
   clearProviderOverrideApi,
   discoverModelsForProviderApi,
   fetchAdminState,
+  fetchPublicDashboard,
   loginAdmin,
   logoutAdmin,
   saveProviderConfigApi,
@@ -35,7 +39,15 @@ import {
   updateAgentAssignmentApi,
   updatePipelineSettingsApi,
 } from '../services/apiClient';
-import { formatUtc3DateTime } from '../utils/formatting';
+import {
+  OWNER_EMAIL,
+  signInOwnerWithGoogle,
+  signOutOwner,
+  subscribeOwnerAuth,
+  syncPublicDashboardToFirestore,
+  type CloudSyncSummary,
+} from '../services/firebase';
+import { formatLocalDateTime } from '../utils/formatting';
 import { TacticalShieldIcon } from '../components/PitchIcons';
 
 const AI_PROVIDER_TYPES: Array<{ value: ProviderType; label: string; defaultEndpoint: string }> = [
@@ -78,12 +90,33 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
   const [over25Th, setOver25Th] = useState(0.52);
   const [bttsTh, setBttsTh] = useState(0.52);
 
+  // Owner Google Sign-In & Firestore Cloud Sync
+  const [ownerUser, setOwnerUser] = useState<User | null>(null);
+  const [cloudSyncSummary, setCloudSyncSummary] = useState<CloudSyncSummary | null>(null);
+
   const syncFromPayload = (payload: AdminDashboardPayload) => {
     setAdminData(payload);
     setOver25Th(payload.settings.over25Threshold);
     setBttsTh(payload.settings.bttsThreshold);
     setHasCustomPasscodeHint(Boolean(payload.hasCustomPasscode));
   };
+
+  const pushCurrentPublicToCloud = async (): Promise<CloudSyncSummary | null> => {
+    if (!ownerUser) return null;
+    try {
+      const publicPayload = await fetchPublicDashboard();
+      const summary = await syncPublicDashboardToFirestore(publicPayload);
+      setCloudSyncSummary(summary);
+      return summary;
+    } catch (err) {
+      console.warn('Auto Firestore sync skipped:', err);
+      return null;
+    }
+  };
+
+  useEffect(() => {
+    return subscribeOwnerAuth((u) => setOwnerUser(u));
+  }, []);
 
   useEffect(() => {
     (async () => {
@@ -333,10 +366,11 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               try {
                 const res = await triggerAdminRunNowApi();
                 syncFromPayload(res);
+                const cloudSynced = await pushCurrentPublicToCloud();
                 const s = res.runSummary;
                 setBanner(
                   s
-                    ? `Pipeline completed: ${s.fetchedFixtures} fetched, ${s.shortlistedCount} shortlisted, ${s.verifiedCount} verified, ${s.combinationsBuilt} slips built.`
+                    ? `Pipeline completed: ${s.fetchedFixtures} fetched, ${s.shortlistedCount} shortlisted, ${s.verifiedCount} verified, ${s.combinationsBuilt} slips built.${cloudSynced ? ` Synced ${cloudSynced.predictionsSynced} picks to Firestore.` : ''}`
                     : 'Pipeline run finished.'
                 );
               } catch (err: unknown) {
@@ -360,8 +394,9 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               try {
                 const res = await triggerAdminSettleNowApi();
                 syncFromPayload(res);
+                const cloudSynced = await pushCurrentPublicToCloud();
                 setBanner(
-                  `Settlement pass finished (${res.settlementResult?.settledCount ?? 0} updated).`
+                  `Settlement pass finished (${res.settlementResult?.settledCount ?? 0} updated).${cloudSynced ? ` Cloud ledger synced.` : ''}`
                 );
               } finally {
                 setBusyAction(null);
@@ -409,6 +444,102 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
         </div>
       )}
 
+      {/* Permanent Cloud Memory & Env Sync (Owner Google Sign-In -> Firestore) */}
+      <section className="pitch-glass-card rounded-3xl p-5 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 text-sm font-display font-bold text-[var(--text-primary)]">
+              <Cloud className="w-4 h-4 text-[var(--accent)]" />
+              Permanent Cloud Memory Sync (Preview &harr; Published)
+            </div>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              Sign in with <span className="font-mono-num">{OWNER_EMAIL}</span> so every run and Mon–Sun settlement syncs permanently to Firestore across container restarts and live deployments.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {ownerUser ? (
+              <>
+                <span
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--accent-border)] text-xs font-mono-num font-bold text-[var(--accent)]"
+                  style={{ background: 'var(--accent-soft)' }}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  {ownerUser.email}
+                </span>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={async () => {
+                    setBusyAction('cloud_sync');
+                    try {
+                      const pub = await fetchPublicDashboard();
+                      const summary = await syncPublicDashboardToFirestore(pub);
+                      setCloudSyncSummary(summary);
+                      setBanner(
+                        `Synced ${summary.predictionsSynced} picks, ${summary.combinationsSynced} coupons, and ${summary.fixturesSynced} fixtures permanently to Firestore.`
+                      );
+                    } catch (err: unknown) {
+                      setBanner(err instanceof Error ? err.message : 'Cloud sync failed');
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 min-h-[38px] rounded-xl text-xs font-bold cursor-pointer disabled:opacity-60"
+                  style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+                >
+                  <CloudUpload className="w-3.5 h-3.5" />
+                  {busyAction === 'cloud_sync' ? 'Syncing Cloud...' : 'Sync Cloud Now'}
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await signOutOwner();
+                    setBanner('Signed out of Google Cloud Sync.');
+                  }}
+                  className="px-3 min-h-[38px] rounded-xl border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  style={{ background: 'var(--surface-subtle)' }}
+                >
+                  Sign Out Google
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={async () => {
+                  setBusyAction('google_signin');
+                  try {
+                    const u = await signInOwnerWithGoogle();
+                    const pub = await fetchPublicDashboard();
+                    const summary = await syncPublicDashboardToFirestore(pub);
+                    setCloudSyncSummary(summary);
+                    setBanner(
+                      `Google Cloud Sync active for ${u.email}. Initial sync pushed ${summary.predictionsSynced} picks & ${summary.combinationsSynced} slips.`
+                    );
+                  } catch (err: unknown) {
+                    setBanner(err instanceof Error ? err.message : 'Google Sign-In failed');
+                  } finally {
+                    setBusyAction(null);
+                  }
+                }}
+                className="inline-flex items-center gap-2 px-4 min-h-[40px] rounded-xl text-xs font-bold cursor-pointer disabled:opacity-60"
+                style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+              >
+                <CloudUpload className="w-3.5 h-3.5" />
+                {busyAction === 'google_signin' ? 'Signing In...' : 'Sign In with Google & Sync Cloud'}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {cloudSyncSummary && (
+          <div className="text-[11px] font-mono-num text-[var(--text-muted)] pt-1 border-t border-[var(--border-subtle)]">
+            Last Firestore sync: {formatLocalDateTime(cloudSyncSummary.syncedAtIso)} · {cloudSyncSummary.predictionsSynced} picks · {cloudSyncSummary.combinationsSynced} coupons
+          </div>
+        )}
+      </section>
+
       {/* Owner Passcode & Session Security Card */}
       <section className="pitch-glass-card rounded-3xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -427,7 +558,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
             {adminData?.hasCustomPasscode
               ? `Custom scrypt passcode active${
                   adminData.passcodeUpdatedAt
-                    ? ` (${formatUtc3DateTime(adminData.passcodeUpdatedAt)})`
+                    ? ` (${formatLocalDateTime(adminData.passcodeUpdatedAt)})`
                     : ''
                 }`
               : 'Using AI Studio Secret (ADMIN_PASSCODE)'}
@@ -541,7 +672,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               <div className="text-[var(--text-muted)]">Last Run</div>
               <div className="font-mono-num font-bold text-[var(--text-primary)] mt-1">
                 {adminData?.settings.lastRunIso
-                  ? formatUtc3DateTime(adminData.settings.lastRunIso)
+                  ? formatLocalDateTime(adminData.settings.lastRunIso)
                   : 'Never run yet'}
               </div>
             </div>
@@ -552,7 +683,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               <div className="text-[var(--text-muted)]">Next Scheduled</div>
               <div className="font-mono-num font-bold text-[var(--accent)] mt-1">
                 {adminData?.settings.nextScheduledRunIso
-                  ? formatUtc3DateTime(adminData.settings.nextScheduledRunIso)
+                  ? formatLocalDateTime(adminData.settings.nextScheduledRunIso)
                   : '00:00'}
               </div>
             </div>

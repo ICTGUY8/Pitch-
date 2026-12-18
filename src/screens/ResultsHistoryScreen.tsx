@@ -2,9 +2,10 @@ import React, { useMemo } from 'react';
 import { Calendar } from 'lucide-react';
 import type { MatchPrediction, PublicDashboardPayload } from '../types/pitch';
 import {
-  formatUtc3Date,
-  formatUtc3DateReadable,
-  formatUtc3Time,
+  formatLocalDate,
+  formatLocalDateReadable,
+  formatLocalTime,
+  getLocalDateKey,
 } from '../utils/formatting';
 import { VerifiedLedgerIcon } from '../components/PitchIcons';
 
@@ -25,15 +26,13 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
     if (!data) return [];
     const settled = data.predictions
       .filter(
-        (p) =>
-          p.verificationStatus === 'VERIFIED' &&
-          p.settlementStatus !== 'PENDING'
+        (p) => p.verificationStatus === 'VERIFIED' && p.settlementStatus !== 'PENDING'
       )
       .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
 
     const map = new Map<string, MatchPrediction[]>();
     for (const pred of settled) {
-      const dateKey = pred.matchDateUtc3 || formatUtc3Date(pred.kickoffIso);
+      const dateKey = formatLocalDate(pred.kickoffIso) || pred.matchDateUtc3;
       const list = map.get(dateKey) ?? [];
       list.push(pred);
       map.set(dateKey, list);
@@ -42,25 +41,29 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
   }, [data]);
 
   const weeklyMonSun = useMemo(() => {
-    const nowUtc3Ms = Date.now() + 3 * 3_600_000;
-    const nowUtc3Date = new Date(nowUtc3Ms);
-    const dow = nowUtc3Date.getUTCDay(); // 0=Sun, 1=Mon..6=Sat
+    const now = new Date();
+    const dow = now.getDay();
     const diffToMon = dow === 0 ? 6 : dow - 1;
-    const mondayMs = nowUtc3Ms - diffToMon * 86_400_000;
+    const mondayDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - diffToMon);
     const labels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-    const todayKey = nowUtc3Date.toISOString().slice(0, 10);
+    const todayKey = getLocalDateKey();
 
     const byDate = new Map<string, MatchPrediction[]>();
     for (const p of data?.predictions ?? []) {
       if (p.verificationStatus !== 'VERIFIED') continue;
-      const d = p.matchDateUtc3 || formatUtc3Date(p.kickoffIso);
+      const d = formatLocalDate(p.kickoffIso) || predFallbackDate(p);
       const list = byDate.get(d) ?? [];
       list.push(p);
       byDate.set(d, list);
     }
 
     return labels.map((label, idx) => {
-      const dateIso = new Date(mondayMs + idx * 86_400_000).toISOString().slice(0, 10);
+      const d = new Date(
+        mondayDate.getFullYear(),
+        mondayDate.getMonth(),
+        mondayDate.getDate() + idx
+      );
+      const dateIso = getLocalDateKey(d.getTime());
       const list = byDate.get(dateIso) ?? [];
       const won = list.filter((p) => p.settlementStatus === 'WON').length;
       const lost = list.filter((p) => p.settlementStatus === 'LOST').length;
@@ -77,6 +80,10 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
       };
     });
   }, [data]);
+
+  function predFallbackDate(p: MatchPrediction): string {
+    return p.matchDateUtc3;
+  }
 
   const statusStyle = (status: MatchPrediction['settlementStatus']) => {
     if (status === 'WON') {
@@ -100,113 +107,319 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
     };
   };
 
+  // Compute SVG Circular Dial & Flowing ROI Curve Geometry
+  const hitRatePct = perf && perf.settledCount > 0 ? Math.min(100, Math.max(0, perf.hitRatePercent)) : 0;
+  const dialRadius = 58;
+  const dialCircumference = 2 * Math.PI * dialRadius;
+  const dialDashOffset = dialCircumference * (1 - hitRatePct / 100);
+
+  const maxWeeklyVolume = Math.max(
+    1,
+    ...weeklyMonSun.map((d) => d.won + d.lost + d.pending)
+  );
+
+  // Build dynamic SVG spline path points across Monday -> Sunday
+  const curvePoints = useMemo(() => {
+    const startX = 12;
+    const width = 276;
+    return weeklyMonSun.map((day, idx) => {
+      const x = startX + (idx / 6) * width;
+      const settledTotal = day.won + day.lost;
+      const ratio =
+        settledTotal > 0
+          ? day.won / settledTotal
+          : perf && perf.settledCount > 0
+            ? perf.hitRatePercent / 100
+            : 0.56;
+      const y = 78 - ratio * 52;
+      return { x, y, active: settledTotal > 0 || day.pending > 0 };
+    });
+  }, [weeklyMonSun, perf]);
+
+  const splinePath = useMemo(() => {
+    if (curvePoints.length === 0) return 'M12,50 L288,50';
+    let d = `M ${curvePoints[0].x.toFixed(1)},${curvePoints[0].y.toFixed(1)}`;
+    for (let i = 0; i < curvePoints.length - 1; i++) {
+      const p0 = curvePoints[i];
+      const p1 = curvePoints[i + 1];
+      const midX = ((p0.x + p1.x) / 2).toFixed(1);
+      d += ` C ${midX},${p0.y.toFixed(1)} ${midX},${p1.y.toFixed(1)} ${p1.x.toFixed(1)},${p1.y.toFixed(1)}`;
+    }
+    return d;
+  }, [curvePoints]);
+
+  const areaPath = `${splinePath} L 288,92 L 12,92 Z`;
+
   return (
     <div className="space-y-6">
-      {/* Broadcast Verified Performance Ledger Header */}
-      <section className="pitch-glass-card pitch-tactical-grid rounded-3xl p-5 sm:p-6 space-y-5">
-        <div className="space-y-1.5">
-          <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--accent)]">
-            <VerifiedLedgerIcon className="w-4 h-4" />
-            <span>Audited Settlement Ledger</span>
+      {/* Borderless Motion-Driven Settlement Showcase Hero */}
+      <section className="pitch-hero-surface pitch-tactical-grid rounded-3xl p-5 sm:p-8 space-y-7 overflow-hidden relative">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+          {/* Left Editorial Lead & Borderless Metric Strip */}
+          <div className="lg:col-span-5 space-y-5">
+            <div className="space-y-2">
+              <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--accent)]">
+                <VerifiedLedgerIcon className="w-4 h-4 shrink-0" />
+                <span>Audited Settlement Ledger</span>
+              </div>
+              <h1 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-[var(--text-primary)] leading-[1.08]">
+                Performance Motion Ledger
+              </h1>
+              <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
+                Every verified Monday–Sunday pick graded automatically against official full-time
+                scores.
+              </p>
+            </div>
+
+            {/* Borderless Sub-Metrics */}
+            <div className="grid grid-cols-3 gap-2.5">
+              <div
+                className="rounded-2xl px-3.5 py-3 shadow-xs"
+                style={{ background: 'var(--surface-subtle)' }}
+              >
+                <div className="text-[11px] font-semibold text-[var(--text-muted)]">Over 2.5</div>
+                <div className="font-mono-num text-xl font-extrabold text-[var(--text-primary)] mt-0.5">
+                  {perf && perf.settledCount > 0 ? `${perf.over25HitRate}%` : '—'}
+                </div>
+              </div>
+
+              <div
+                className="rounded-2xl px-3.5 py-3 shadow-xs"
+                style={{ background: 'var(--surface-subtle)' }}
+              >
+                <div className="text-[11px] font-semibold text-[var(--text-muted)]">BTTS Yes</div>
+                <div className="font-mono-num text-xl font-extrabold text-[var(--text-primary)] mt-0.5">
+                  {perf && perf.settledCount > 0 ? `${perf.bttsHitRate}%` : '—'}
+                </div>
+              </div>
+
+              <div
+                className="rounded-2xl px-3.5 py-3 shadow-xs"
+                style={{ background: 'var(--accent-soft)' }}
+              >
+                <div className="text-[11px] font-semibold text-[var(--accent)]">Flat ROI</div>
+                <div className="font-mono-num text-xl font-extrabold text-[var(--text-primary)] mt-0.5">
+                  {perf && perf.settledCount > 0
+                    ? `${perf.roiPercent >= 0 ? '+' : ''}${perf.roiPercent.toFixed(1)}%`
+                    : '—'}
+                </div>
+              </div>
+            </div>
           </div>
-          <h1 className="font-display font-extrabold text-2xl text-[var(--text-primary)]">
-            Performance &amp; Calibration History
-          </h1>
-          <p className="text-sm text-[var(--text-secondary)] max-w-2xl">
-            Every published matchday selection from Monday through Sunday is graded against official
-            full-time scores as Won, Lost, Void, or Postponed — immutable once settled.
-          </p>
+
+          {/* Right Animated Circular Hit-Rate Dial + Flowing ROI Curve Motion Stage */}
+          <div
+            className="lg:col-span-7 rounded-3xl p-5 sm:p-6 flex flex-col sm:flex-row items-center gap-6 shadow-md relative overflow-hidden"
+            style={{ background: 'var(--surface-inset)' }}
+          >
+            {/* Animated Hit-Rate Gauge Dial */}
+            <div className="relative w-[156px] h-[156px] shrink-0 flex items-center justify-center">
+              <svg viewBox="0 0 160 160" className="w-full h-full" aria-hidden="true">
+                <defs>
+                  <linearGradient id="resultsDialGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                    <stop offset="0%" stopColor="var(--accent-bright)" />
+                    <stop offset="100%" stopColor="var(--accent)" />
+                  </linearGradient>
+                </defs>
+
+                {/* Rotating subtle outer dashed telemetry ring */}
+                <circle
+                  cx="80"
+                  cy="80"
+                  r="72"
+                  fill="none"
+                  stroke="var(--accent)"
+                  strokeOpacity="0.24"
+                  strokeWidth="1.5"
+                  strokeDasharray="6 8"
+                  className="pitch-anim-orbit"
+                />
+
+                {/* Static Track Ring */}
+                <circle
+                  cx="80"
+                  cy="80"
+                  r={dialRadius}
+                  fill="none"
+                  stroke="var(--ring-track)"
+                  strokeWidth="10"
+                />
+
+                {/* Animated Hit-Rate Sweep Arc */}
+                <circle
+                  cx="80"
+                  cy="80"
+                  r={dialRadius}
+                  fill="none"
+                  stroke="url(#resultsDialGrad)"
+                  strokeWidth="10"
+                  strokeLinecap="round"
+                  strokeDasharray={dialCircumference}
+                  strokeDashoffset={perf && perf.settledCount > 0 ? dialDashOffset : dialCircumference * 0.4}
+                  transform="rotate(-90 80 80)"
+                  style={{ transition: 'stroke-dashoffset 800ms cubic-bezier(0.22, 1, 0.36, 1)' }}
+                />
+              </svg>
+
+              <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none">
+                <span className="text-[10px] font-bold uppercase tracking-widest text-[var(--accent)]">
+                  Hit Rate
+                </span>
+                <span className="font-mono-num text-3xl font-extrabold text-[var(--text-primary)] leading-none mt-1">
+                  {perf && perf.settledCount > 0 ? `${perf.hitRatePercent}%` : '—'}
+                </span>
+                <span className="font-mono-num text-[10px] text-[var(--text-muted)] mt-1">
+                  {perf ? `${perf.wonCount}W / ${perf.lostCount}L` : '0 settled'}
+                </span>
+              </div>
+            </div>
+
+            {/* Flowing Code-Driven ROI & Calibration Trajectory Wave */}
+            <div className="flex-1 w-full min-w-0 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-display font-bold text-[var(--text-primary)]">
+                  7-Day Calibration Flow
+                </span>
+                <span className="font-mono-num text-[11px] font-bold text-[var(--accent)]">
+                  {perf && perf.settledCount > 0 ? `Brier ${perf.brierScore.toFixed(3)}` : 'Live tracking'}
+                </span>
+              </div>
+
+              <svg
+                viewBox="0 0 300 98"
+                className="w-full h-24 overflow-visible"
+                aria-hidden="true"
+              >
+                <defs>
+                  <linearGradient id="roiWaveFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.34" />
+                    <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.01" />
+                  </linearGradient>
+                </defs>
+
+                {/* Subtle horizontal baseline grid */}
+                <line x1="12" y1="26" x2="288" y2="26" stroke="var(--ring-track)" strokeDasharray="3 4" />
+                <line x1="12" y1="54" x2="288" y2="54" stroke="var(--ring-track)" strokeDasharray="3 4" />
+                <line x1="12" y1="82" x2="288" y2="82" stroke="var(--ring-track)" />
+
+                <path d={areaPath} fill="url(#roiWaveFill)" />
+                <path
+                  d={splinePath}
+                  fill="none"
+                  stroke="var(--accent)"
+                  strokeWidth="2.5"
+                  strokeLinecap="round"
+                  strokeOpacity="0.4"
+                />
+                <path
+                  d={splinePath}
+                  fill="none"
+                  stroke="var(--accent-bright)"
+                  strokeWidth="3"
+                  strokeLinecap="round"
+                  className="pitch-anim-dash"
+                />
+
+                {curvePoints.map((pt, idx) => (
+                  <g key={idx}>
+                    {pt.active && (
+                      <circle
+                        cx={pt.x}
+                        cy={pt.y}
+                        r="7"
+                        fill="var(--accent)"
+                        fillOpacity="0.22"
+                        className="pitch-anim-beacon"
+                      />
+                    )}
+                    <circle
+                      cx={pt.x}
+                      cy={pt.y}
+                      r={pt.active ? '3.8' : '2.6'}
+                      fill={pt.active ? 'var(--accent-bright)' : 'var(--text-muted)'}
+                    />
+                  </g>
+                ))}
+              </svg>
+
+              <div className="flex items-center justify-between text-[10px] font-mono-num text-[var(--text-muted)]">
+                <span>Mon</span>
+                <span>Tue</span>
+                <span>Wed</span>
+                <span>Thu</span>
+                <span>Fri</span>
+                <span>Sat</span>
+                <span>Sun</span>
+              </div>
+            </div>
+          </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <div
-            className="rounded-2xl p-4 border border-[var(--accent-border)]"
-            style={{ background: 'var(--accent-soft)' }}
-          >
-            <div className="text-[11px] font-semibold text-[var(--accent)]">Overall Hit Rate</div>
-            <div className="font-mono-num text-2xl font-extrabold text-[var(--text-primary)] mt-1">
-              {perf && perf.settledCount > 0 ? `${perf.hitRatePercent}%` : '—'}
-            </div>
-            <div className="text-[11px] font-mono-num text-[var(--text-muted)] mt-0.5">
-              {perf ? `${perf.wonCount}W / ${perf.lostCount}L (${perf.voidCount} Void)` : '0 settled'}
-            </div>
-          </div>
-
-          <div
-            className="rounded-2xl p-4 border border-[var(--border-subtle)]"
-            style={{ background: 'var(--surface-subtle)' }}
-          >
-            <div className="text-[11px] font-semibold text-[var(--text-muted)]">Over 2.5 Hit Rate</div>
-            <div className="font-mono-num text-2xl font-extrabold text-[var(--text-primary)] mt-1">
-              {perf && perf.settledCount > 0 ? `${perf.over25HitRate}%` : '—'}
-            </div>
-            <div className="text-[11px] text-[var(--text-muted)] mt-0.5">Total goals market</div>
-          </div>
-
-          <div
-            className="rounded-2xl p-4 border border-[var(--border-subtle)]"
-            style={{ background: 'var(--surface-subtle)' }}
-          >
-            <div className="text-[11px] font-semibold text-[var(--text-muted)]">BTTS Yes Hit Rate</div>
-            <div className="font-mono-num text-2xl font-extrabold text-[var(--text-primary)] mt-1">
-              {perf && perf.settledCount > 0 ? `${perf.bttsHitRate}%` : '—'}
-            </div>
-            <div className="text-[11px] text-[var(--text-muted)] mt-0.5">Both teams score</div>
-          </div>
-
-          <div
-            className="rounded-2xl p-4 border border-[var(--border-subtle)]"
-            style={{ background: 'var(--surface-subtle)' }}
-          >
-            <div className="text-[11px] font-semibold text-[var(--text-muted)]">Flat ROI / Brier</div>
-            <div className="font-mono-num text-2xl font-extrabold text-[var(--text-primary)] mt-1">
-              {perf && perf.settledCount > 0
-                ? `${perf.roiPercent >= 0 ? '+' : ''}${perf.roiPercent.toFixed(1)}%`
-                : '—'}
-            </div>
-            <div className="text-[11px] font-mono-num text-[var(--text-muted)] mt-0.5">
-              Brier: {perf && perf.settledCount > 0 ? perf.brierScore.toFixed(3) : '—'}
-            </div>
-          </div>
-        </div>
-
-        {/* Mon - Sun Weekly Ledger Strip */}
-        <div className="space-y-2 pt-1">
+        {/* Kinetic Mon - Sun Momentum Wave Strip (Completely Borderless) */}
+        <div className="space-y-3 pt-1">
           <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            <span>Weekly Schedule (Mon – Sun)</span>
+            <span>Weekly Momentum Wave (Mon – Sun)</span>
             <span className="font-mono-num">
               {weeklyMonSun.reduce((s, d) => s + d.won, 0)}W ·{' '}
               {weeklyMonSun.reduce((s, d) => s + d.lost, 0)}L
             </span>
           </div>
-          <div className="grid grid-cols-7 gap-1.5 sm:gap-2">
+
+          <div className="grid grid-cols-7 gap-2 items-end">
             {weeklyMonSun.map((day) => {
               const hasSettled = day.won + day.lost > 0;
+              const volume = day.won + day.lost + day.pending;
+              const barPct = Math.max(18, Math.round((volume / maxWeeklyVolume) * 100));
+
               return (
                 <div
                   key={day.dateIso}
-                  className="rounded-xl p-2 border text-center transition-colors"
+                  className="rounded-2xl p-2.5 text-center transition-transform hover:-translate-y-0.5 flex flex-col items-center gap-1.5"
                   style={{
                     background: day.isToday ? 'var(--accent-soft)' : 'var(--surface-subtle)',
-                    borderColor: day.isToday ? 'var(--accent-border)' : 'var(--border-subtle)',
                   }}
                 >
-                  <div className="text-[10px] font-bold uppercase text-[var(--text-muted)]">
-                    {day.label}
-                  </div>
-                  <div className="font-mono-num text-xs font-extrabold text-[var(--text-primary)] mt-0.5">
-                    {day.dayNum}
-                  </div>
-                  <div className="font-mono-num text-[10px] font-bold mt-1">
-                    {hasSettled ? (
-                      <span className="text-[var(--accent)]">
-                        {day.won}W/{day.lost}L
-                      </span>
-                    ) : day.pending > 0 ? (
-                      <span className="text-[var(--text-secondary)]">{day.pending} live</span>
-                    ) : (
-                      <span className="text-[var(--text-muted)]">—</span>
+                  {/* Floating Telemetry Ring on Today */}
+                  <div className="relative h-12 w-full flex items-end justify-center">
+                    <div
+                      className="w-3.5 sm:w-4 rounded-full transition-all duration-500"
+                      style={{
+                        height: `${barPct}%`,
+                        background: hasSettled
+                          ? 'linear-gradient(to top, var(--accent), var(--accent-bright))'
+                          : day.pending > 0
+                            ? 'var(--accent)'
+                            : 'var(--ring-track)',
+                        opacity: hasSettled || day.pending > 0 ? 0.95 : 0.45,
+                      }}
+                    />
+                    {day.isToday && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute -top-0.5 w-3 h-3 rounded-full pitch-anim-beacon"
+                        style={{ background: 'var(--accent-bright)' }}
+                      />
                     )}
+                  </div>
+
+                  <div>
+                    <div className="text-[10px] font-bold uppercase text-[var(--text-muted)]">
+                      {day.label}
+                    </div>
+                    <div className="font-mono-num text-xs font-extrabold text-[var(--text-primary)]">
+                      {day.dayNum}
+                    </div>
+                    <div className="font-mono-num text-[10px] font-bold mt-0.5">
+                      {hasSettled ? (
+                        <span className="text-[var(--accent)]">
+                          {day.won}W/{day.lost}L
+                        </span>
+                      ) : day.pending > 0 ? (
+                        <span className="text-[var(--text-secondary)]">{day.pending} live</span>
+                      ) : (
+                        <span className="text-[var(--text-muted)]">—</span>
+                      )}
+                    </div>
                   </div>
                 </div>
               );
@@ -229,11 +442,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
             className="w-11 h-11 rounded-2xl mx-auto flex items-center justify-center border border-[var(--accent-border)]"
             style={{ background: 'var(--accent-soft)' }}
           >
-            <VerifiedLedgerIcon
-              className={`w-5 h-5 text-[var(--accent)] ${
-                data?.metadata?.pipelineUpdating ? 'animate-pulse' : ''
-              }`}
-            />
+            <VerifiedLedgerIcon className="w-5 h-5 text-[var(--accent)]" />
           </div>
           <h2 className="font-display font-bold text-lg text-[var(--text-primary)]">
             {data?.metadata?.pipelineUpdating
@@ -254,7 +463,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
             <div className="flex items-center justify-between px-1">
               <h2 className="font-display font-bold text-base text-[var(--text-primary)] flex items-center gap-2">
                 <Calendar className="w-4 h-4 text-[var(--accent)]" />
-                {formatUtc3DateReadable(dateKey)}
+                {formatLocalDateReadable(dateKey)}
               </h2>
               <span className="font-mono-num text-xs font-semibold text-[var(--text-muted)]">
                 {items.filter((i) => i.settlementStatus === 'WON').length}W ·{' '}
@@ -272,7 +481,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
-                      <span className="font-mono-num">{formatUtc3Time(item.kickoffIso)}</span>
+                      <span className="font-mono-num">{formatLocalTime(item.kickoffIso)}</span>
                       <span>·</span>
                       <span className="truncate">{item.competition}</span>
                     </div>

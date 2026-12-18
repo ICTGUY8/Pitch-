@@ -2,138 +2,243 @@
   "entities": {
     "PublicFixture": {
       "title": "PublicFixture",
-      "description": "Public read-only football match fixture with UTC+3 kickoff, team stats, H2H, and form.",
+      "description": "Public upcoming or recently completed football fixture synced by the owner.",
       "type": "object",
       "properties": {
-        "source": { "type": "string", "maxLength": 80 },
+        "id": { "type": "string", "maxLength": 128 },
+        "source": { "type": "string", "maxLength": 128 },
         "externalMatchId": { "type": "string", "maxLength": 128 },
-        "competition": { "type": "string", "maxLength": 120 },
-        "homeTeam": { "type": "string", "maxLength": 100 },
-        "awayTeam": { "type": "string", "maxLength": 100 },
+        "competition": { "type": "string", "maxLength": 128 },
+        "homeTeam": { "type": "string", "maxLength": 128 },
+        "awayTeam": { "type": "string", "maxLength": 128 },
         "kickoffIso": { "type": "string", "maxLength": 64 },
-        "kickoffEpochMs": { "type": "integer" },
-        "matchStatus": { "type": "string", "enum": ["SCHEDULED", "LIVE", "FINISHED", "POSTPONED", "CANCELLED", "RESCHEDULED"] },
-        "homeGoals": { "type": "integer" },
-        "awayGoals": { "type": "integer" },
+        "kickoffEpochMs": { "type": "number" },
+        "retrievedAtIso": { "type": "string", "maxLength": 64 },
+        "freshnessMinutes": { "type": "number" },
+        "matchStatus": {
+          "type": "string",
+          "enum": ["SCHEDULED", "LIVE", "FINISHED", "POSTPONED", "CANCELLED", "RESCHEDULED"]
+        },
+        "homeGoals": { "type": "number" },
+        "awayGoals": { "type": "number" },
         "homeAvgGoalsScored": { "type": "number" },
         "homeAvgGoalsConceded": { "type": "number" },
         "awayAvgGoalsScored": { "type": "number" },
         "awayAvgGoalsConceded": { "type": "number" },
         "leagueAvgGoals": { "type": "number" },
-        "homeForm": { "type": "string", "maxLength": 40 },
-        "awayForm": { "type": "string", "maxLength": 40 },
-        "h2hSummary": { "type": "string", "maxLength": 400 },
+        "homeForm": { "type": "string", "maxLength": 32 },
+        "awayForm": { "type": "string", "maxLength": 32 },
+        "h2hSummary": { "type": "string", "maxLength": 600 },
         "over25Odds": { "type": "number" },
         "bttsYesOdds": { "type": "number" },
-        "updatedAt": { "type": "string", "format": "date-time" }
+        "oddsSource": { "type": "string", "maxLength": 128 },
+        "oddsAgeMinutes": { "type": "number" },
+        "sampleSizeMatches": { "type": "number" },
+        "homeCrestUrl": { "type": "string", "maxLength": 512 },
+        "awayCrestUrl": { "type": "string", "maxLength": 512 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "syncedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
       },
-      "required": ["source", "externalMatchId", "competition", "homeTeam", "awayTeam", "kickoffIso", "kickoffEpochMs", "matchStatus", "updatedAt"]
+      "required": [
+        "id",
+        "competition",
+        "homeTeam",
+        "awayTeam",
+        "kickoffIso",
+        "matchStatus",
+        "ownerUid",
+        "syncedAt",
+        "updatedAt"
+      ]
     },
     "PublicPrediction": {
       "title": "PublicPrediction",
-      "description": "Verified Over 2.5 or BTTS Yes prediction with probability, confidence, sourced evidence, agent verdict, and settlement result.",
+      "description": "Verified matchday Over 2.5 or BTTS Yes prediction and settlement record synced by the owner.",
       "type": "object",
       "properties": {
+        "id": { "type": "string", "maxLength": 128 },
         "fixtureId": { "type": "string", "maxLength": 128 },
-        "homeTeam": { "type": "string", "maxLength": 100 },
-        "awayTeam": { "type": "string", "maxLength": 100 },
-        "competition": { "type": "string", "maxLength": 120 },
+        "homeTeam": { "type": "string", "maxLength": 128 },
+        "awayTeam": { "type": "string", "maxLength": 128 },
+        "competition": { "type": "string", "maxLength": 128 },
         "kickoffIso": { "type": "string", "maxLength": 64 },
-        "matchDateUtc3": { "type": "string", "maxLength": 16 },
+        "matchDateUtc3": { "type": "string", "maxLength": 32 },
         "market": { "type": "string", "enum": ["OVER_2_5", "BTTS_YES"] },
         "over25Probability": { "type": "number" },
         "bttsProbability": { "type": "number" },
         "selectedProbability": { "type": "number" },
-        "confidenceScore": { "type": "number" },
         "expectedHomeGoals": { "type": "number" },
         "expectedAwayGoals": { "type": "number" },
+        "expectedTotalGoals": { "type": "number" },
         "decimalOdds": { "type": "number" },
-        "shortReason": { "type": "string", "maxLength": 240 },
-        "h2hSummary": { "type": "string", "maxLength": 400 },
-        "homeForm": { "type": "string", "maxLength": 40 },
-        "awayForm": { "type": "string", "maxLength": 40 },
+        "hasLiveBookmakerOdds": { "type": "boolean" },
+        "edgeValue": { "type": "number" },
+        "confidenceScore": { "type": "number" },
+        "modelVersion": { "type": "string", "maxLength": 64 },
+        "dataSource": { "type": "string", "maxLength": 128 },
+        "shortReason": { "type": "string", "maxLength": 600 },
+        "h2hSummary": { "type": "string", "maxLength": 600 },
+        "homeForm": { "type": "string", "maxLength": 32 },
+        "awayForm": { "type": "string", "maxLength": 32 },
         "agentVerdictSummary": { "type": "string", "maxLength": 600 },
         "supportingEvidence": { "type": "string", "maxLength": 1200 },
-        "contradictingEvidence": { "type": "string", "maxLength": 1200 },
-        "verificationStatus": { "type": "string", "enum": ["VERIFIED", "REJECTED"] },
-        "settlementStatus": { "type": "string", "enum": ["PENDING", "WON", "LOST", "VOID", "POSTPONED", "UNVERIFIED"] },
-        "actualHomeGoals": { "type": "integer" },
-        "actualAwayGoals": { "type": "integer" },
-        "updatedAt": { "type": "string", "format": "date-time" }
+        "contradictoryEvidence": { "type": "string", "maxLength": 1200 },
+        "criticPasses": { "type": "number" },
+        "criticCount": { "type": "number" },
+        "verificationStatus": { "type": "string", "enum": ["PENDING_REVIEW", "VERIFIED", "REJECTED"] },
+        "settlementStatus": {
+          "type": "string",
+          "enum": ["PENDING", "WON", "LOST", "VOID", "POSTPONED", "UNVERIFIED"]
+        },
+        "actualHomeGoals": { "type": "number" },
+        "actualAwayGoals": { "type": "number" },
+        "homeCrestUrl": { "type": "string", "maxLength": 512 },
+        "awayCrestUrl": { "type": "string", "maxLength": 512 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "syncedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
       },
-      "required": ["fixtureId", "homeTeam", "awayTeam", "competition", "kickoffIso", "market", "selectedProbability", "confidenceScore", "decimalOdds", "verificationStatus", "settlementStatus", "updatedAt"]
+      "required": [
+        "id",
+        "fixtureId",
+        "homeTeam",
+        "awayTeam",
+        "competition",
+        "kickoffIso",
+        "market",
+        "decimalOdds",
+        "verificationStatus",
+        "settlementStatus",
+        "ownerUid",
+        "syncedAt",
+        "updatedAt"
+      ]
     },
     "PublicCombination": {
       "title": "PublicCombination",
-      "description": "Target odds combination (3, 5, 10, or 20) built from verified daily picks.",
+      "description": "Structured multi-leg accumulator slip across 3x, 5x, 10x, and 20x targets.",
       "type": "object",
       "properties": {
+        "id": { "type": "string", "maxLength": 128 },
         "targetGroup": { "type": "string", "maxLength": 16 },
-        "rangeGroup": { "type": "string", "maxLength": 32 },
+        "rangeGroup": { "type": "string", "maxLength": 64 },
         "combinedOdds": { "type": "number" },
         "jointProbability": { "type": "number" },
         "riskRating": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH", "ELEVATED"] },
-        "settlementStatus": { "type": "string", "enum": ["PENDING", "WON", "LOST", "VOID", "POSTPONED", "UNVERIFIED"] },
-        "selectionCount": { "type": "integer" },
+        "verificationStatus": { "type": "string", "enum": ["VERIFIED", "PENDING", "REJECTED"] },
+        "settlementStatus": {
+          "type": "string",
+          "enum": ["PENDING", "WON", "LOST", "VOID", "POSTPONED", "UNVERIFIED"]
+        },
+        "selectionCount": { "type": "number" },
         "selections": { "type": "array" },
-        "updatedAt": { "type": "string", "format": "date-time" }
+        "bookmakerSource": { "type": "string", "maxLength": 128 },
+        "oddsTimestampIso": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "syncedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
       },
-      "required": ["targetGroup", "combinedOdds", "jointProbability", "riskRating", "settlementStatus", "selectionCount", "selections", "updatedAt"]
+      "required": [
+        "id",
+        "targetGroup",
+        "combinedOdds",
+        "verificationStatus",
+        "settlementStatus",
+        "selectionCount",
+        "selections",
+        "ownerUid",
+        "syncedAt",
+        "updatedAt"
+      ]
     },
     "PublicMetadata": {
       "title": "PublicMetadata",
-      "description": "Public pipeline run timestamp, coverage disclosures, and running historical hit-rate summary.",
+      "description": "Public cloud sync metadata and coverage note.",
       "type": "object",
       "properties": {
         "lastRunIso": { "type": "string", "maxLength": 64 },
         "nextRunUtc3": { "type": "string", "maxLength": 64 },
-        "coverageNote": { "type": "string", "maxLength": 400 },
-        "wonCount": { "type": "integer" },
-        "lostCount": { "type": "integer" },
-        "voidCount": { "type": "integer" },
-        "hitRatePercent": { "type": "number" },
-        "updatedAt": { "type": "string", "format": "date-time" }
+        "scheduleTimeUtc3": { "type": "string", "maxLength": 64 },
+        "coverageNote": { "type": "string", "maxLength": 512 },
+        "activeModelVersion": { "type": "string", "maxLength": 64 },
+        "syncedAtIso": { "type": "string", "maxLength": 64 },
+        "predictionsCount": { "type": "number" },
+        "settledCount": { "type": "number" },
+        "combinationsCount": { "type": "number" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "syncedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["lastRunIso", "nextRunUtc3", "coverageNote", "updatedAt"]
+      "required": ["coverageNote", "syncedAtIso", "ownerUid", "syncedAt"]
     },
-    "AdminPrivateState": {
-      "title": "AdminPrivateState",
-      "description": "Server-only private registry of providers, discovered models, 12-agent assignments, and free-tier quota meters.",
+    "ConnectionPing": {
+      "title": "ConnectionPing",
+      "description": "Read-only connection ping document.",
       "type": "object",
       "properties": {
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["updatedAt"]
+        "ok": { "type": "boolean" }
+      }
+    },
+    "AdminSettings": {
+      "title": "AdminSettings",
+      "description": "Server-only private admin settings.",
+      "type": "object",
+      "properties": {
+        "locked": { "type": "boolean" }
+      }
+    },
+    "AdminProvider": {
+      "title": "AdminProvider",
+      "description": "Server-only private API provider records.",
+      "type": "object",
+      "properties": {
+        "locked": { "type": "boolean" }
+      }
+    },
+    "AdminQuota": {
+      "title": "AdminQuota",
+      "description": "Server-only private API quota telemetry.",
+      "type": "object",
+      "properties": {
+        "locked": { "type": "boolean" }
+      }
     }
   },
   "firestore": {
     "/public_fixtures/{fixtureId}": {
       "schema": { "$ref": "#/entities/PublicFixture" },
-      "description": "Public read-only verified fixtures; no public writes permitted."
+      "description": "Public fixtures snapshot synced by owner Google sign-in."
     },
     "/public_predictions/{predictionId}": {
       "schema": { "$ref": "#/entities/PublicPrediction" },
-      "description": "Public read-only verified Over 2.5 and BTTS Yes picks and settled history; no public writes permitted."
+      "description": "Public verified matchday predictions and settled history."
     },
     "/public_combinations/{combinationId}": {
       "schema": { "$ref": "#/entities/PublicCombination" },
-      "description": "Public read-only odds combinations for targets 3, 5, 10, and 20; no public writes permitted."
+      "description": "Public accumulator slips (3x, 5x, 10x, 20x)."
     },
     "/public_metadata/{docId}": {
       "schema": { "$ref": "#/entities/PublicMetadata" },
-      "description": "Public read-only operational summary and supported league coverage metadata."
+      "description": "Public desk metadata and last cloud sync marker."
+    },
+    "/test/{docId}": {
+      "schema": { "$ref": "#/entities/ConnectionPing" },
+      "description": "Connection health-check ping."
     },
     "/admin_settings/{docId}": {
-      "schema": { "$ref": "#/entities/AdminPrivateState" },
-      "description": "Strictly private owner configuration; blocked from all client reads/writes."
+      "schema": { "$ref": "#/entities/AdminSettings" },
+      "description": "Server-only private settings (client denied)."
     },
     "/admin_providers/{providerId}": {
-      "schema": { "$ref": "#/entities/AdminPrivateState" },
-      "description": "Strictly private provider registry; blocked from all client reads/writes."
+      "schema": { "$ref": "#/entities/AdminProvider" },
+      "description": "Server-only provider vault metadata (client denied)."
     },
     "/admin_quotas/{quotaId}": {
-      "schema": { "$ref": "#/entities/AdminPrivateState" },
-      "description": "Strictly private daily/monthly API quota meters; blocked from all client reads/writes."
+      "schema": { "$ref": "#/entities/AdminQuota" },
+      "description": "Server-only quota counters (client denied)."
     }
   }
 }

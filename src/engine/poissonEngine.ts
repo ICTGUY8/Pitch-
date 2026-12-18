@@ -124,8 +124,8 @@ export function analyzeFixture(fixture: FootballFixture): PoissonCalculationResu
   const statSource = `${fixture.source} standings (${fixture.sampleSizeMatches} matches)`;
   const supportingClaims: SourcedClaim[] = [
     {
-      claim: `Dixon-Coles projection λH=${lambdaHome.toFixed(2)}, λA=${lambdaAway.toFixed(2)} (total ${expectedTotalGoals.toFixed(2)} xG).`,
-      source: 'Dixon-Coles Poisson Engine',
+      claim: `Goal tempo projection: Home xG ${lambdaHome.toFixed(2)}, Away xG ${lambdaAway.toFixed(2)} (total ${expectedTotalGoals.toFixed(2)} xG).`,
+      source: 'Matchday Goal Index',
     },
     {
       claim: `${fixture.homeTeam} averages ${fixture.homeAvgGoalsScored.toFixed(2)} GF / ${fixture.homeAvgGoalsConceded.toFixed(2)} GA at home.`,
@@ -159,7 +159,7 @@ export function analyzeFixture(fixture: FootballFixture): PoissonCalculationResu
   if (contradictingClaims.length === 0) {
     contradictingClaims.push({
       claim: `No major statistical contradictions above threshold.`,
-      source: 'Dixon-Coles QA Check',
+      source: 'Market Quality Audit',
     });
   }
 
@@ -262,7 +262,7 @@ export function buildCandidatePredictions(
       h2hSummary: defaultH2h,
       homeForm,
       awayForm,
-      agentVerdictSummary: 'Under independent analyst & risk verification.',
+      agentVerdictSummary: 'Under independent tactical & market risk verification.',
       supportingEvidence: calc.supportingEvidence,
       contradictoryEvidence: calc.contradictoryEvidence,
       supportingClaims: calc.supportingClaims,

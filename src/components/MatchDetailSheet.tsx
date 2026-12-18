@@ -1,7 +1,7 @@
 import React, { useEffect } from 'react';
 import { AlertTriangle, CheckCircle2, Clock, TrendingUp, X } from 'lucide-react';
 import type { FootballFixture, MatchPrediction } from '../types/pitch';
-import { formatUtc3DateTime, sanitizePublicCopy } from '../utils/formatting';
+import { formatLocalDateTime, sanitizePublicCopy } from '../utils/formatting';
 import { TeamCrestBadge } from './TeamCrestBadge';
 import { ConfidenceRing } from './ConfidenceRing';
 import { ScorelineHeatmapCard } from './ScorelineHeatmapCard';
@@ -108,7 +108,7 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
             </div>
             <div className="flex items-center gap-1.5 text-xs font-mono-num text-[var(--text-muted)] mt-0.5">
               <Clock className="w-3.5 h-3.5" />
-              <span>{formatUtc3DateTime(prediction.kickoffIso)}</span>
+              <span>{formatLocalDateTime(prediction.kickoffIso)}</span>
             </div>
           </div>
 
@@ -193,7 +193,7 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
               <div className="text-xs font-mono-num text-[var(--text-muted)] pt-1">
                 {fixture && fixture.sampleSizeMatches > 0
                   ? `${fixture.homeAvgGoalsScored.toFixed(2)} scored · ${fixture.homeAvgGoalsConceded.toFixed(2)} conceded (${fixture.sampleSizeMatches} games)`
-                  : `Projected λH: ${prediction.expectedHomeGoals.toFixed(2)} goals`}
+                  : `Home Tempo Projection: ${prediction.expectedHomeGoals.toFixed(2)} goals`}
               </div>
             </div>
 
@@ -208,7 +208,7 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
               <div className="text-xs font-mono-num text-[var(--text-muted)] pt-1">
                 {fixture && fixture.sampleSizeMatches > 0
                   ? `${fixture.awayAvgGoalsScored.toFixed(2)} scored · ${fixture.awayAvgGoalsConceded.toFixed(2)} conceded (${fixture.sampleSizeMatches} games)`
-                  : `Projected λA: ${prediction.expectedAwayGoals.toFixed(2)} goals`}
+                  : `Away Tempo Projection: ${prediction.expectedAwayGoals.toFixed(2)} goals`}
               </div>
             </div>
           </div>
@@ -247,11 +247,8 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
               </div>
               <ul className="space-y-2">
                 {supportingClaims.map((item, i) => (
-                  <li key={i} className="text-xs text-[var(--text-secondary)] space-y-0.5">
+                  <li key={i} className="text-xs text-[var(--text-secondary)]">
                     <p className="leading-relaxed">{sanitizePublicCopy(item.claim)}</p>
-                    <span className="inline-block text-[10px] font-mono-num text-[var(--text-muted)]">
-                      {item.source}
-                    </span>
                   </li>
                 ))}
               </ul>
@@ -267,11 +264,8 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
               </div>
               <ul className="space-y-2">
                 {contradictingClaims.map((item, i) => (
-                  <li key={i} className="text-xs text-[var(--text-secondary)] space-y-0.5">
+                  <li key={i} className="text-xs text-[var(--text-secondary)]">
                     <p className="leading-relaxed">{sanitizePublicCopy(item.claim)}</p>
-                    <span className="inline-block text-[10px] font-mono-num text-[var(--text-muted)]">
-                      {item.source}
-                    </span>
                   </li>
                 ))}
               </ul>
@@ -294,7 +288,7 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
               {typeof prediction.criticPasses === 'number' &&
                 typeof prediction.criticCount === 'number' && (
                   <span className="font-mono-num text-[11px] font-bold text-[var(--text-primary)]">
-                    {prediction.criticPasses}/{prediction.criticCount} Risk Reviews Cleared
+                    {prediction.criticPasses}/{prediction.criticCount} Risk Checks Passed
                   </span>
                 )}
             </div>

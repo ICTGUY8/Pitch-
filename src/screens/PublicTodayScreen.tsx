@@ -1,13 +1,24 @@
-import React, { useMemo } from 'react';
-import { ChevronDown, Clock, Info, Loader2 } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { Clock, FilterX, Loader2 } from 'lucide-react';
 import type { MatchPrediction, PublicDashboardPayload } from '../types/pitch';
-import { formatUtc3DateReadable, formatUtc3DateTime, getTodayDateUtc3 } from '../utils/formatting';
+import {
+  formatLocalDate,
+  formatLocalDateReadable,
+  formatLocalDateTime,
+  getLocalDateKey,
+  sanitizePublicCopy,
+} from '../utils/formatting';
 import { MatchCard, MatchCardSkeleton } from '../components/MatchCard';
 import {
   CouponTicketIcon,
   MatchdayPitchIcon,
   TacticalShieldIcon,
 } from '../components/PitchIcons';
+import { ThreeCompetitionOrbitHero } from '../components/ThreeCompetitionOrbitHero';
+import {
+  matchesCompetitionFilter,
+  parseTrackedCompetitions,
+} from '../data/competitionCatalog';
 
 interface PublicTodayScreenProps {
   data: PublicDashboardPayload | null;
@@ -22,140 +33,185 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
   onSelectPrediction,
   onNavigateTab,
 }) => {
-  const [showCoverage, setShowCoverage] = React.useState(false);
-  const todayDateStr = useMemo(() => getTodayDateUtc3(), []);
+  const [selectedCompetitionCode, setSelectedCompetitionCode] = useState<string | null>(null);
+  const todayLocalStr = useMemo(() => getLocalDateKey(), []);
 
-  const activePredictions = useMemo(() => {
+  // Strict browser-local calendar date filtering so tomorrow's UTC+3 games stay separated
+  const todayPredictions = useMemo(() => {
     if (!data) return [];
     const minKickoffMs = Date.now() - 3 * 3_600_000;
     return data.predictions
       .filter((p) => {
         if (p.verificationStatus !== 'VERIFIED' || p.settlementStatus !== 'PENDING') return false;
+        const localDay = formatLocalDate(p.kickoffIso);
+        if (localDay !== todayLocalStr) return false;
         const koMs = Date.parse(p.kickoffIso);
-        return p.matchDateUtc3 >= todayDateStr || (Number.isFinite(koMs) && koMs >= minKickoffMs);
+        return Number.isFinite(koMs) ? koMs >= minKickoffMs : true;
       })
       .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
-  }, [data, todayDateStr]);
+  }, [data, todayLocalStr]);
+
+  const parsedCompetitions = useMemo(
+    () => parseTrackedCompetitions(data?.metadata?.supportedLeagues),
+    [data?.metadata?.supportedLeagues]
+  );
+
+  const matchCountByCode = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const comp of parsedCompetitions) {
+      counts[comp.code] = todayPredictions.filter((p) =>
+        matchesCompetitionFilter(p.competition, comp)
+      ).length;
+    }
+    return counts;
+  }, [parsedCompetitions, todayPredictions]);
+
+  const activeFilterMeta = useMemo(
+    () =>
+      selectedCompetitionCode
+        ? parsedCompetitions.find((c) => c.code === selectedCompetitionCode) ?? null
+        : null,
+    [parsedCompetitions, selectedCompetitionCode]
+  );
+
+  const visiblePredictions = useMemo(() => {
+    if (!activeFilterMeta) return todayPredictions;
+    return todayPredictions.filter((p) => matchesCompetitionFilter(p.competition, activeFilterMeta));
+  }, [todayPredictions, activeFilterMeta]);
 
   const leagueGroups = useMemo(() => {
     const map = new Map<string, MatchPrediction[]>();
-    for (const pred of activePredictions) {
+    for (const pred of visiblePredictions) {
       const comp = pred.competition || 'Major Competitions';
       const arr = map.get(comp) ?? [];
       arr.push(pred);
       map.set(comp, arr);
     }
     return Array.from(map.entries());
-  }, [activePredictions]);
+  }, [visiblePredictions]);
 
   return (
     <div className="space-y-6">
-      {/* Atmospheric Tactical Matchday Header */}
-      <section className="pitch-glass-card pitch-tactical-grid rounded-3xl p-5 sm:p-7 overflow-hidden relative">
-        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
-          <div className="space-y-2.5 max-w-2xl">
-            <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--accent)]">
-              <TacticalShieldIcon className="w-4 h-4" />
-              <span>{formatUtc3DateReadable(todayDateStr)} · Value Odds 1.44 – 2.20</span>
+      {/* Borderless Matchday Editorial Hero + Three.js 3D Competition Orbit */}
+      <section className="pitch-hero-surface pitch-tactical-grid rounded-3xl p-5 sm:p-7 overflow-hidden relative">
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-center">
+          {/* Editorial Lead & KPI Readout */}
+          <div className="xl:col-span-6 space-y-5">
+            <div className="space-y-3">
+              <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--accent)]">
+                <TacticalShieldIcon className="w-4 h-4 shrink-0" />
+                <span>{formatLocalDateReadable(todayLocalStr)} · Corridor 1.44 – 2.20</span>
+              </div>
+
+              <h1 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-[var(--text-primary)] leading-[1.08]">
+                Matchday Goal Intelligence
+              </h1>
+
+              <p className="text-sm sm:text-[15px] text-[var(--text-secondary)] leading-relaxed max-w-xl">
+                Curated Over 2.5 and Both Teams To Score fixtures across Europe and global tiers.
+                Every card unites expected-goals tempo profiling, live market odds, and tactical
+                availability screening.
+              </p>
             </div>
-            <h1 className="font-display font-extrabold text-2xl sm:text-3xl tracking-tight text-[var(--text-primary)]">
-              Today&apos;s Matchday Goal Slate
-            </h1>
-            <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
-              Every listed fixture is screened through bivariate Dixon-Coles goal modelling, live
-              market pricing within the 1.44–2.20 value corridor, and independent tactical risk review.
-            </p>
+
+            {/* Key Desk Metrics (Borderless) */}
+            <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
+              <div
+                className="rounded-2xl px-3.5 py-3 shadow-xs"
+                style={{ background: 'var(--surface-subtle)' }}
+              >
+                <div className="text-[11px] font-semibold text-[var(--text-muted)]">
+                  Today&apos;s Picks
+                </div>
+                <div className="font-mono-num text-xl sm:text-2xl font-extrabold text-[var(--text-primary)] mt-0.5">
+                  {loading ? '—' : todayPredictions.length}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => onNavigateTab('results')}
+                className="rounded-2xl px-3.5 py-3 min-h-[44px] shadow-xs text-left hover:opacity-90 transition-opacity cursor-pointer"
+                style={{ background: 'var(--surface-subtle)' }}
+              >
+                <div className="text-[11px] font-semibold text-[var(--text-muted)]">Hit Rate</div>
+                <div className="font-mono-num text-xl sm:text-2xl font-extrabold text-[var(--accent)] mt-0.5">
+                  {data && data.performance.settledCount > 0
+                    ? `${data.performance.hitRatePercent}%`
+                    : 'Ledger'}
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onNavigateTab('odds')}
+                className="rounded-2xl px-3.5 py-3 min-h-[44px] shadow-xs text-left transition-transform hover:-translate-y-0.5 cursor-pointer"
+                style={{ background: 'var(--accent-soft)' }}
+              >
+                <div className="text-[11px] font-bold text-[var(--accent)] flex items-center gap-1">
+                  <CouponTicketIcon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Coupons</span>
+                </div>
+                <div className="font-mono-num text-xs sm:text-sm font-extrabold text-[var(--text-primary)] mt-1.5">
+                  3x · 5x · 10x · 20x
+                </div>
+              </button>
+            </div>
+
+            {/* Schedule & Local Clock Metadata (Borderless) */}
+            <div className="pt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[var(--text-muted)]">
+              <span className="inline-flex items-center gap-1.5 font-mono-num">
+                <Clock className="w-3.5 h-3.5 text-[var(--accent)]" />
+                Local matchday clock synced
+              </span>
+              {data?.metadata.lastRunIso && (
+                <span className="font-mono-num">
+                  Updated {formatLocalDateTime(data.metadata.lastRunIso)}
+                </span>
+              )}
+              {data?.metadata.coverageNote && (
+                <span className="text-[11px] text-[var(--text-muted)] w-full leading-relaxed">
+                  {sanitizePublicCopy(data.metadata.coverageNote)}
+                </span>
+              )}
+            </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 shrink-0">
-            <div
-              className="rounded-2xl px-4 py-3 border border-[var(--border-subtle)]"
-              style={{ background: 'var(--surface-subtle)' }}
-            >
-              <div className="text-[11px] font-semibold text-[var(--text-muted)]">Active Slate</div>
-              <div className="font-mono-num text-2xl font-extrabold text-[var(--text-primary)] mt-0.5">
-                {loading ? '—' : activePredictions.length}
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => onNavigateTab('results')}
-              className="rounded-2xl px-4 py-3 min-h-[44px] border border-[var(--border-subtle)] text-left hover:border-[var(--accent-border)] transition-colors cursor-pointer"
-              style={{ background: 'var(--surface-subtle)' }}
-            >
-              <div className="text-[11px] font-semibold text-[var(--text-muted)]">Verified Hit Rate</div>
-              <div className="font-mono-num text-2xl font-extrabold text-[var(--accent)] mt-0.5">
-                {data && data.performance.settledCount > 0
-                  ? `${data.performance.hitRatePercent}%`
-                  : 'Ledger'}
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onNavigateTab('odds')}
-              className="col-span-2 sm:col-span-1 rounded-2xl px-4 py-3 min-h-[44px] border border-[var(--accent-border)] text-left transition-transform hover:-translate-y-0.5 cursor-pointer"
-              style={{ background: 'var(--accent-soft)' }}
-            >
-              <div className="text-[11px] font-bold text-[var(--accent)] flex items-center gap-1.5">
-                <CouponTicketIcon className="w-3.5 h-3.5" />
-                Odds Coupons
-              </div>
-              <div className="font-mono-num text-sm font-extrabold text-[var(--text-primary)] mt-1">
-                3x · 5x · 10x · 20x
-              </div>
-            </button>
+          {/* Interactive 3D Three.js Competition Orbit */}
+          <div className="xl:col-span-6">
+            <ThreeCompetitionOrbitHero
+              supportedLeagues={data?.metadata?.supportedLeagues}
+              matchCountByCode={matchCountByCode}
+              selectedCompetitionCode={selectedCompetitionCode}
+              onSelectCompetition={setSelectedCompetitionCode}
+            />
           </div>
         </div>
+      </section>
 
-        {/* Clean Desk Status & Competition Roster Strip */}
-        <div className="mt-5 pt-4 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-muted)]">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-            <span className="inline-flex items-center gap-1.5 font-mono-num">
-              <Clock className="w-3.5 h-3.5 text-[var(--accent)]" />
-              Daily refresh: Midnight schedule
+      {/* Active League Filter Indicator */}
+      {activeFilterMeta && (
+        <div
+          className="rounded-2xl px-4 py-3 border border-[var(--accent-border)] flex flex-wrap items-center justify-between gap-3"
+          style={{ background: 'var(--accent-soft)' }}
+        >
+          <div className="text-xs font-semibold text-[var(--text-primary)]">
+            Showing fixtures for{' '}
+            <span className="font-display font-extrabold text-[var(--accent)]">
+              {activeFilterMeta.shortName} ({activeFilterMeta.code})
             </span>
-            {data?.metadata.lastRunIso && (
-              <span className="font-mono-num">
-                Last desk update: {formatUtc3DateTime(data.metadata.lastRunIso)}
-              </span>
-            )}
           </div>
-
           <button
             type="button"
-            onClick={() => setShowCoverage((v) => !v)}
-            className="inline-flex items-center gap-1.5 min-h-[44px] px-2 text-xs font-semibold text-[var(--accent)] hover:underline cursor-pointer"
+            onClick={() => setSelectedCompetitionCode(null)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border border-[var(--accent-border)] text-[var(--accent)] hover:opacity-85 cursor-pointer"
+            style={{ background: 'var(--card-bg)' }}
           >
-            <Info className="w-3.5 h-3.5" />
-            <span>Tracked Competitions</span>
-            <ChevronDown
-              className={`w-3.5 h-3.5 transition-transform ${showCoverage ? 'rotate-180' : ''}`}
-            />
+            <FilterX className="w-3.5 h-3.5" />
+            Clear League Filter
           </button>
         </div>
-
-        {showCoverage && data?.metadata && (
-          <div
-            className="mt-3 rounded-2xl p-3.5 border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] space-y-2.5"
-            style={{ background: 'var(--surface-subtle)' }}
-          >
-            <p className="leading-relaxed">{data.metadata.coverageNote}</p>
-            <div className="flex flex-wrap gap-1.5">
-              {data.metadata.supportedLeagues.map((lg) => (
-                <span
-                  key={lg}
-                  className="px-2.5 py-1 rounded-md border border-[var(--border-subtle)] text-[11px] font-semibold"
-                  style={{ background: 'var(--card-bg)' }}
-                >
-                  {lg}
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
-      </section>
+      )}
 
       {/* Loading Skeletons */}
       {loading && (
@@ -194,7 +250,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
         </div>
       )}
 
-      {/* Clean Professional Empty State (Zero leaked backend/credential errors) */}
+      {/* Clean Professional Empty State */}
       {!loading && leagueGroups.length === 0 && !data?.metadata?.pipelineUpdating && (
         <div className="pitch-glass-card rounded-3xl p-8 sm:p-12 text-center space-y-3">
           <div
@@ -204,14 +260,27 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
             <MatchdayPitchIcon className="w-6 h-6 text-[var(--accent)]" />
           </div>
           <h2 className="font-display font-bold text-lg text-[var(--text-primary)]">
-            Awaiting Qualifying Matchday Value
+            {activeFilterMeta
+              ? `No Active Qualifying Picks in ${activeFilterMeta.shortName} Today`
+              : 'Awaiting Qualifying Matchday Value'}
           </h2>
           <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto leading-relaxed">
-            Selections are published automatically once fixtures clear quantitative goal projections,
-            1.44–2.20 pricing criteria, and multi-desk tactical review.
+            {activeFilterMeta
+              ? 'Switch back to all competitions or inspect settled outcomes in the ledger while new fixtures clear the 1.44–2.20 pricing corridor.'
+              : 'Selections publish automatically once fixtures on your local matchday clear quantitative goal-tempo projections, 1.44–2.20 value odds, and tactical risk verification.'}
           </p>
-          {data && data.performance.settledCount > 0 && (
-            <div className="pt-2">
+          <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
+            {activeFilterMeta && (
+              <button
+                type="button"
+                onClick={() => setSelectedCompetitionCode(null)}
+                className="inline-flex items-center gap-2 px-5 min-h-[44px] rounded-xl text-xs font-bold border border-[var(--accent-border)] text-[var(--accent)] cursor-pointer"
+                style={{ background: 'var(--accent-soft)' }}
+              >
+                View All 12 Competitions
+              </button>
+            )}
+            {data && data.performance.settledCount > 0 && (
               <button
                 type="button"
                 onClick={() => onNavigateTab('results')}
@@ -220,8 +289,8 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
               >
                 Inspect Settled Ledger ({data.performance.settledCount} matches)
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       )}
 
