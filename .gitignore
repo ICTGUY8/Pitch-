@@ -8,3 +8,5 @@ dist
 functions/lib
 firebase-applet-config.json
 firebase_applet_config.xml
+
+/ledger/

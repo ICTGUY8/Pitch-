@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import type {
   FootballFixture,
   MatchPrediction,
@@ -28,7 +28,7 @@ import { PublicTodayScreen } from './screens/PublicTodayScreen';
 import { PublicMarketScreen } from './screens/PublicMarketScreen';
 import { OddsPickerScreen } from './screens/OddsPickerScreen';
 import { ResultsHistoryScreen } from './screens/ResultsHistoryScreen';
-import { HiddenAdminScreen } from './screens/HiddenAdminScreen';
+const HiddenAdminScreen = lazy(() => import('./screens/HiddenAdminScreen').then((module) => ({ default: module.HiddenAdminScreen }))); 
 
 type PublicTab = 'today' | 'over25' | 'btts' | 'odds' | 'results';
 
@@ -315,7 +315,6 @@ export const App: React.FC = () => {
     let cancelled = false;
 
     (async () => {
-      if (!dashboard) setLoading(true);
       try {
         const merged = await refreshMergedDashboard(true);
         if (!cancelled && merged) {
@@ -392,12 +391,12 @@ export const App: React.FC = () => {
 
   if (isHiddenAdminRoute) {
     return (
-      <HiddenAdminScreen
+      <Suspense fallback={<div className="pitch-loading">Loading console…</div>}><HiddenAdminScreen
         onExitPublic={() => {
           window.history.pushState({}, '', '/');
           setIsHiddenAdminRoute(false);
         }}
-      />
+      /></Suspense>
     );
   }
 
@@ -407,6 +406,7 @@ export const App: React.FC = () => {
 
   return (
     <div className="min-h-screen flex flex-col pb-24 sm:pb-8">
+      <a href="#main-content" className="skip-link">Skip to content</a>
       {/* Top Editorial Bar */}
       <header
         className="sticky top-0 z-30 border-b border-[var(--border-subtle)] backdrop-blur-xl"
@@ -431,6 +431,7 @@ export const App: React.FC = () => {
 
           {/* Desktop Tabs */}
           <nav
+            aria-label="Main navigation"
             className="hidden md:flex items-center gap-1 p-1 rounded-2xl border border-[var(--border-subtle)]"
             style={{ background: 'var(--surface-subtle)' }}
           >
@@ -441,6 +442,7 @@ export const App: React.FC = () => {
                   key={id}
                   type="button"
                   onClick={() => setActiveTab(id)}
+                  aria-current={active ? 'page' : undefined}
                   className={`inline-flex items-center gap-1.5 px-3.5 min-h-[40px] rounded-xl text-xs font-bold transition-all cursor-pointer ${
                     active ? 'shadow-xs' : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
@@ -467,7 +469,7 @@ export const App: React.FC = () => {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6">
+      <main id="main-content" tabIndex={-1} className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6">
         {activeTab === 'today' && (
           <PublicTodayScreen
             data={dashboard}
@@ -507,12 +509,13 @@ export const App: React.FC = () => {
         <p className="font-medium text-[var(--text-secondary)]">
           Matchday goal projections based on historical match data and live market pricing.
         </p>
-        <p className="font-mono-num">Intended strictly for analytical reference</p>
+        <p className="font-mono-num">For analytical reference only · Predictions are not guarantees</p>
       </footer>
 
       {/* Mobile Bottom Navigation */}
       <nav
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[var(--border-subtle)] backdrop-blur-xl grid grid-cols-5"
+        aria-label="Mobile navigation"
+        className="mobile-nav md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[var(--border-subtle)] backdrop-blur-xl grid grid-cols-5"
         style={{ background: 'var(--bg-header)' }}
       >
         {TABS.map(({ id, label, icon: Icon }) => {
@@ -522,6 +525,7 @@ export const App: React.FC = () => {
               key={id}
               type="button"
               onClick={() => setActiveTab(id)}
+              aria-current={active ? 'page' : undefined}
               className={`min-h-[52px] py-2 flex flex-col items-center justify-center gap-1 text-[10px] font-bold cursor-pointer ${
                 active ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
               }`}

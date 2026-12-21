@@ -4372,7 +4372,7 @@ async function startServer() {
   // ---------------- VITE / STATIC SERVING ----------------
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, allowedHosts: ['.e2b.app'] },
       appType: 'spa',
     });
     app.use(vite.middlewares);
