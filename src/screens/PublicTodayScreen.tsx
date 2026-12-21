@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { Clock, FilterX, Loader2 } from 'lucide-react';
 import type { MatchPrediction, PublicDashboardPayload } from '../types/pitch';
 import {
@@ -14,7 +14,7 @@ import {
   MatchdayPitchIcon,
   TacticalShieldIcon,
 } from '../components/PitchIcons';
-import { ThreeCompetitionOrbitHero } from '../components/ThreeCompetitionOrbitHero';
+const ThreeCompetitionOrbitHero = lazy(() => import('../components/ThreeCompetitionOrbitHero').then((module) => ({ default: module.ThreeCompetitionOrbitHero }))); 
 import {
   matchesCompetitionFilter,
   parseTrackedCompetitions,
@@ -34,7 +34,13 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
   onNavigateTab,
 }) => {
   const [selectedCompetitionCode, setSelectedCompetitionCode] = useState<string | null>(null);
-  const todayLocalStr = useMemo(() => getLocalDateKey(), []);
+  const [todayLocalStr, setTodayLocalStr] = useState(getLocalDateKey);
+  useEffect(() => {
+    const updateDate = () => setTodayLocalStr(getLocalDateKey());
+    const timer = window.setInterval(updateDate, 60_000);
+    document.addEventListener('visibilitychange', updateDate);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', updateDate); };
+  }, []);
 
   // Strict browser-local calendar date filtering so tomorrow's UTC+3 games stay separated
   const todayPredictions = useMemo(() => {
@@ -93,7 +99,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
   return (
     <div className="space-y-6">
       {/* Borderless Matchday Editorial Hero + Three.js 3D Competition Orbit */}
-      <section className="pitch-hero-surface pitch-tactical-grid rounded-3xl p-5 sm:p-7 overflow-hidden relative">
+      <section className="pitch-hero-surface pitch-tactical-grid matchday-hero rounded-3xl p-5 sm:p-7 overflow-hidden relative">
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-center">
           {/* Editorial Lead & KPI Readout */}
           <div className="xl:col-span-6 space-y-5">
@@ -104,13 +110,12 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
               </div>
 
               <h1 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-[var(--text-primary)] leading-[1.08]">
-                Matchday Goal Intelligence
+                A clearer view of
+                <span className="hero-accent"> the game.</span>
               </h1>
 
               <p className="text-sm sm:text-[15px] text-[var(--text-secondary)] leading-relaxed max-w-xl">
-                Curated Over 2.5 and Both Teams To Score fixtures across Europe and global tiers.
-                Every card unites expected-goals tempo profiling, live market odds, and tactical
-                availability screening.
+                Thoughtful football insights for matchday. Explore goal projections, market context and verified picks, all in one place.
               </p>
             </div>
 
@@ -162,7 +167,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
             <div className="pt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[var(--text-muted)]">
               <span className="inline-flex items-center gap-1.5 font-mono-num">
                 <Clock className="w-3.5 h-3.5 text-[var(--accent)]" />
-                Local matchday clock synced
+                Times shown in your local timezone
               </span>
               {data?.metadata.lastRunIso && (
                 <span className="font-mono-num">
@@ -179,15 +184,20 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
 
           {/* Interactive 3D Three.js Competition Orbit */}
           <div className="xl:col-span-6">
-            <ThreeCompetitionOrbitHero
+            <Suspense fallback={<div className="pitch-skeleton rounded-3xl min-h-[280px]" aria-label="Loading competitions" />}><ThreeCompetitionOrbitHero
               supportedLeagues={data?.metadata?.supportedLeagues}
               matchCountByCode={matchCountByCode}
               selectedCompetitionCode={selectedCompetitionCode}
               onSelectCompetition={setSelectedCompetitionCode}
-            />
+            /></Suspense>
           </div>
         </div>
       </section>
+
+      <div className="matchday-section-heading">
+        <div><span className="section-eyebrow">THE MATCHDAY DESK</span><h2>Today’s selections</h2><p>Explore the fixtures that made the shortlist.</p></div>
+        <span className="section-count">{loading ? 'Updating' : `${visiblePredictions.length} ${visiblePredictions.length === 1 ? 'selection' : 'selections'}`}</span>
+      </div>
 
       {/* Active League Filter Indicator */}
       {activeFilterMeta && (
@@ -262,12 +272,12 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
           <h2 className="font-display font-bold text-lg text-[var(--text-primary)]">
             {activeFilterMeta
               ? `No Active Qualifying Picks in ${activeFilterMeta.shortName} Today`
-              : 'Awaiting Qualifying Matchday Value'}
+              : !data ? 'Matchday data is unavailable' : 'No qualifying selections yet'}
           </h2>
           <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto leading-relaxed">
             {activeFilterMeta
               ? 'Switch back to all competitions or inspect settled outcomes in the ledger while new fixtures clear the 1.44–2.20 pricing corridor.'
-              : 'Selections publish automatically once fixtures on your local matchday clear quantitative goal-tempo projections, 1.44–2.20 value odds, and tactical risk verification.'}
+              : !data ? 'We couldn’t load the matchday desk right now. Please check your connection and try again shortly.' : 'Selections will appear here when today’s fixtures meet the model and verification criteria. Check back later or explore another market.'}
           </p>
           <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
             {activeFilterMeta && (
