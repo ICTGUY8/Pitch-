@@ -1,32 +1,47 @@
 import React, { useMemo } from 'react';
 import { Calendar } from 'lucide-react';
-import type { MatchPrediction, PublicDashboardPayload } from '../types/pitch';
+import type { MatchPrediction, PlayerCardPrediction, PublicDashboardPayload } from '../types/pitch';
 import {
   formatLocalDate,
   formatLocalDateReadable,
   formatLocalTime,
   getLocalDateKey,
 } from '../utils/formatting';
-import { VerifiedLedgerIcon } from '../components/PitchIcons';
+import { PlayerCardIcon, VerifiedLedgerIcon } from '../components/PitchIcons';
 
 interface ResultsHistoryScreenProps {
   data: PublicDashboardPayload | null;
   loading: boolean;
   onSelectPrediction: (pred: MatchPrediction) => void;
+  onSelectCard?: (card: PlayerCardPrediction) => void;
 }
 
 export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
   data,
   loading,
   onSelectPrediction,
+  onSelectCard,
 }) => {
   const perf = data?.performance;
+
+  const isGenuinePreKickoff = (p: MatchPrediction) =>
+    p.wasRetroactiveReplay !== true &&
+    p.publishedBeforeKickoff !== false &&
+    !(typeof p.agentVerdictSummary === 'string' && p.agentVerdictSummary.startsWith('Settled from '));
+
+  const isCardPreKickoff = (c: PlayerCardPrediction) =>
+    c.verificationStatus === 'VERIFIED' &&
+    c.confirmedStarter === true &&
+    c.publishedBeforeKickoff !== false;
 
   const settledByDate = useMemo(() => {
     if (!data) return [];
     const settled = data.predictions
       .filter(
-        (p) => p.verificationStatus === 'VERIFIED' && p.settlementStatus !== 'PENDING'
+        (p) =>
+          p.verificationStatus === 'VERIFIED' &&
+          p.settlementStatus !== 'PENDING' &&
+          isGenuinePreKickoff(p)
       )
       .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
 
@@ -40,6 +55,14 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
     return Array.from(map.entries());
   }, [data]);
 
+  const settledCards = useMemo(
+    () =>
+      (data?.cardPredictions ?? [])
+        .filter((c) => isCardPreKickoff(c) && c.settlementStatus !== 'PENDING')
+        .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso)),
+    [data?.cardPredictions]
+  );
+
   const weeklyMonSun = useMemo(() => {
     const now = new Date();
     const dow = now.getDay();
@@ -48,12 +71,19 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
     const labels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
     const todayKey = getLocalDateKey();
 
-    const byDate = new Map<string, MatchPrediction[]>();
+    const byDate = new Map<string, Array<{ settlementStatus: string }>>();
     for (const p of data?.predictions ?? []) {
-      if (p.verificationStatus !== 'VERIFIED') continue;
-      const d = formatLocalDate(p.kickoffIso) || predFallbackDate(p);
+      if (p.verificationStatus !== 'VERIFIED' || !isGenuinePreKickoff(p)) continue;
+      const d = formatLocalDate(p.kickoffIso) || p.matchDateUtc3;
       const list = byDate.get(d) ?? [];
       list.push(p);
+      byDate.set(d, list);
+    }
+    for (const c of data?.cardPredictions ?? []) {
+      if (!isCardPreKickoff(c)) continue;
+      const d = formatLocalDate(c.kickoffIso) || c.matchDateUtc3;
+      const list = byDate.get(d) ?? [];
+      list.push(c);
       byDate.set(d, list);
     }
 
@@ -81,34 +111,18 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
     });
   }, [data]);
 
-  function predFallbackDate(p: MatchPrediction): string {
-    return p.matchDateUtc3;
-  }
-
   const statusStyle = (status: MatchPrediction['settlementStatus']) => {
     if (status === 'WON') {
-      return {
-        background: 'var(--accent-soft)',
-        borderColor: 'var(--accent-border)',
-        color: 'var(--accent)',
-      };
+      return { background: 'var(--accent-soft)', color: 'var(--accent)' };
     }
     if (status === 'LOST') {
-      return {
-        background: 'rgba(225, 29, 72, 0.14)',
-        borderColor: 'rgba(225, 29, 72, 0.35)',
-        color: '#e11d48',
-      };
+      return { background: 'rgba(225, 29, 72, 0.14)', color: '#e11d48' };
     }
-    return {
-      background: 'var(--surface-subtle)',
-      borderColor: 'var(--border-subtle)',
-      color: 'var(--text-muted)',
-    };
+    return { background: 'var(--surface-subtle)', color: 'var(--text-muted)' };
   };
 
-  // Compute SVG Circular Dial & Flowing ROI Curve Geometry
-  const hitRatePct = perf && perf.settledCount > 0 ? Math.min(100, Math.max(0, perf.hitRatePercent)) : 0;
+  const hasSettled = Boolean(perf && perf.settledCount > 0);
+  const hitRatePct = hasSettled && perf ? Math.min(100, Math.max(0, perf.hitRatePercent)) : 0;
   const dialRadius = 58;
   const dialCircumference = 2 * Math.PI * dialRadius;
   const dialDashOffset = dialCircumference * (1 - hitRatePct / 100);
@@ -118,26 +132,23 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
     ...weeklyMonSun.map((d) => d.won + d.lost + d.pending)
   );
 
-  // Build dynamic SVG spline path points across Monday -> Sunday
+  // Build curve strictly from real settled days (no fake 56% curve when empty)
   const curvePoints = useMemo(() => {
     const startX = 12;
     const width = 276;
     return weeklyMonSun.map((day, idx) => {
       const x = startX + (idx / 6) * width;
       const settledTotal = day.won + day.lost;
-      const ratio =
-        settledTotal > 0
-          ? day.won / settledTotal
-          : perf && perf.settledCount > 0
-            ? perf.hitRatePercent / 100
-            : 0.56;
-      const y = 78 - ratio * 52;
-      return { x, y, active: settledTotal > 0 || day.pending > 0 };
+      const ratio = settledTotal > 0 ? day.won / settledTotal : 0;
+      const y = settledTotal > 0 ? 78 - ratio * 52 : 82;
+      return { x, y, active: settledTotal > 0, pending: day.pending > 0 };
     });
-  }, [weeklyMonSun, perf]);
+  }, [weeklyMonSun]);
+
+  const anySettledThisWeek = curvePoints.some((pt) => pt.active);
 
   const splinePath = useMemo(() => {
-    if (curvePoints.length === 0) return 'M12,50 L288,50';
+    if (!anySettledThisWeek || curvePoints.length === 0) return '';
     let d = `M ${curvePoints[0].x.toFixed(1)},${curvePoints[0].y.toFixed(1)}`;
     for (let i = 0; i < curvePoints.length - 1; i++) {
       const p0 = curvePoints[i];
@@ -146,40 +157,39 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
       d += ` C ${midX},${p0.y.toFixed(1)} ${midX},${p1.y.toFixed(1)} ${p1.x.toFixed(1)},${p1.y.toFixed(1)}`;
     }
     return d;
-  }, [curvePoints]);
+  }, [curvePoints, anySettledThisWeek]);
 
-  const areaPath = `${splinePath} L 288,92 L 12,92 Z`;
+  const areaPath = splinePath ? `${splinePath} L 288,92 L 12,92 Z` : '';
 
   return (
     <div className="space-y-6">
-      {/* Borderless Motion-Driven Settlement Showcase Hero */}
-      <section className="pitch-hero-surface pitch-tactical-grid rounded-3xl p-5 sm:p-8 space-y-7 overflow-hidden relative">
+      <section className="pitch-hero-surface rounded-3xl p-5 sm:p-8 space-y-7 overflow-hidden relative">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
-          {/* Left Editorial Lead & Borderless Metric Strip */}
           <div className="lg:col-span-5 space-y-5">
             <div className="space-y-2">
               <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--accent)]">
                 <VerifiedLedgerIcon className="w-4 h-4 shrink-0" />
-                <span>Audited Settlement Ledger</span>
+                <span>Verified Results</span>
               </div>
               <h1 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-[var(--text-primary)] leading-[1.08]">
-                Performance Motion Ledger
+                Results History
               </h1>
               <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
-                Every verified Monday–Sunday pick graded automatically against official full-time
-                scores.
+                Every pre-kickoff match and player card pick graded automatically from official
+                full-time results.
               </p>
             </div>
 
-            {/* Borderless Sub-Metrics */}
-            <div className="grid grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               <div
                 className="rounded-2xl px-3.5 py-3 shadow-xs"
                 style={{ background: 'var(--surface-subtle)' }}
               >
                 <div className="text-[11px] font-semibold text-[var(--text-muted)]">Over 2.5</div>
-                <div className="font-mono-num text-xl font-extrabold text-[var(--text-primary)] mt-0.5">
-                  {perf && perf.settledCount > 0 ? `${perf.over25HitRate}%` : '—'}
+                <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)] mt-0.5">
+                  {perf && (perf.matchSettledCount ?? perf.settledCount) > 0
+                    ? `${perf.over25HitRate}%`
+                    : '0'}
                 </div>
               </div>
 
@@ -188,8 +198,22 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                 style={{ background: 'var(--surface-subtle)' }}
               >
                 <div className="text-[11px] font-semibold text-[var(--text-muted)]">BTTS Yes</div>
-                <div className="font-mono-num text-xl font-extrabold text-[var(--text-primary)] mt-0.5">
-                  {perf && perf.settledCount > 0 ? `${perf.bttsHitRate}%` : '—'}
+                <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)] mt-0.5">
+                  {perf && (perf.matchSettledCount ?? perf.settledCount) > 0
+                    ? `${perf.bttsHitRate}%`
+                    : '0'}
+                </div>
+              </div>
+
+              <div
+                className="rounded-2xl px-3.5 py-3 shadow-xs"
+                style={{ background: 'var(--surface-subtle)' }}
+              >
+                <div className="text-[11px] font-semibold text-[var(--text-muted)]">Cards</div>
+                <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)] mt-0.5">
+                  {perf && (perf.cardSettledCount ?? 0) > 0
+                    ? `${perf.cardHitRate ?? 0}%`
+                    : '0'}
                 </div>
               </div>
 
@@ -198,21 +222,19 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                 style={{ background: 'var(--accent-soft)' }}
               >
                 <div className="text-[11px] font-semibold text-[var(--accent)]">Flat ROI</div>
-                <div className="font-mono-num text-xl font-extrabold text-[var(--text-primary)] mt-0.5">
-                  {perf && perf.settledCount > 0
+                <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)] mt-0.5">
+                  {perf && (perf.matchSettledCount ?? perf.settledCount) > 0
                     ? `${perf.roiPercent >= 0 ? '+' : ''}${perf.roiPercent.toFixed(1)}%`
-                    : '—'}
+                    : '0%'}
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Right Animated Circular Hit-Rate Dial + Flowing ROI Curve Motion Stage */}
           <div
             className="lg:col-span-7 rounded-3xl p-5 sm:p-6 flex flex-col sm:flex-row items-center gap-6 shadow-md relative overflow-hidden"
             style={{ background: 'var(--surface-inset)' }}
           >
-            {/* Animated Hit-Rate Gauge Dial */}
             <div className="relative w-[156px] h-[156px] shrink-0 flex items-center justify-center">
               <svg viewBox="0 0 160 160" className="w-full h-full" aria-hidden="true">
                 <defs>
@@ -222,20 +244,6 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                   </linearGradient>
                 </defs>
 
-                {/* Rotating subtle outer dashed telemetry ring */}
-                <circle
-                  cx="80"
-                  cy="80"
-                  r="72"
-                  fill="none"
-                  stroke="var(--accent)"
-                  strokeOpacity="0.24"
-                  strokeWidth="1.5"
-                  strokeDasharray="6 8"
-                  className="pitch-anim-orbit"
-                />
-
-                {/* Static Track Ring */}
                 <circle
                   cx="80"
                   cy="80"
@@ -245,20 +253,21 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                   strokeWidth="10"
                 />
 
-                {/* Animated Hit-Rate Sweep Arc */}
-                <circle
-                  cx="80"
-                  cy="80"
-                  r={dialRadius}
-                  fill="none"
-                  stroke="url(#resultsDialGrad)"
-                  strokeWidth="10"
-                  strokeLinecap="round"
-                  strokeDasharray={dialCircumference}
-                  strokeDashoffset={perf && perf.settledCount > 0 ? dialDashOffset : dialCircumference * 0.4}
-                  transform="rotate(-90 80 80)"
-                  style={{ transition: 'stroke-dashoffset 800ms cubic-bezier(0.22, 1, 0.36, 1)' }}
-                />
+                {hasSettled && (
+                  <circle
+                    cx="80"
+                    cy="80"
+                    r={dialRadius}
+                    fill="none"
+                    stroke="url(#resultsDialGrad)"
+                    strokeWidth="10"
+                    strokeLinecap="round"
+                    strokeDasharray={dialCircumference}
+                    strokeDashoffset={dialDashOffset}
+                    transform="rotate(-90 80 80)"
+                    style={{ transition: 'stroke-dashoffset 800ms cubic-bezier(0.22, 1, 0.36, 1)' }}
+                  />
+                )}
               </svg>
 
               <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none">
@@ -266,7 +275,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                   Hit Rate
                 </span>
                 <span className="font-mono-num text-3xl font-extrabold text-[var(--text-primary)] leading-none mt-1">
-                  {perf && perf.settledCount > 0 ? `${perf.hitRatePercent}%` : '—'}
+                  {hasSettled && perf ? `${perf.hitRatePercent}%` : '0%'}
                 </span>
                 <span className="font-mono-num text-[10px] text-[var(--text-muted)] mt-1">
                   {perf ? `${perf.wonCount}W / ${perf.lostCount}L` : '0 settled'}
@@ -274,73 +283,62 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
               </div>
             </div>
 
-            {/* Flowing Code-Driven ROI & Calibration Trajectory Wave */}
             <div className="flex-1 w-full min-w-0 space-y-2">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-display font-bold text-[var(--text-primary)]">
-                  7-Day Calibration Flow
+                  This Week
                 </span>
                 <span className="font-mono-num text-[11px] font-bold text-[var(--accent)]">
-                  {perf && perf.settledCount > 0 ? `Brier ${perf.brierScore.toFixed(3)}` : 'Live tracking'}
+                  {hasSettled && perf ? `Brier ${perf.brierScore.toFixed(3)}` : 'No settled picks yet'}
                 </span>
               </div>
 
-              <svg
-                viewBox="0 0 300 98"
-                className="w-full h-24 overflow-visible"
-                aria-hidden="true"
-              >
-                <defs>
-                  <linearGradient id="roiWaveFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.34" />
-                    <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.01" />
-                  </linearGradient>
-                </defs>
+              {anySettledThisWeek ? (
+                <svg
+                  viewBox="0 0 300 98"
+                  className="w-full h-24 overflow-visible"
+                  aria-hidden="true"
+                >
+                  <defs>
+                    <linearGradient id="roiWaveFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.34" />
+                      <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.01" />
+                    </linearGradient>
+                  </defs>
 
-                {/* Subtle horizontal baseline grid */}
-                <line x1="12" y1="26" x2="288" y2="26" stroke="var(--ring-track)" strokeDasharray="3 4" />
-                <line x1="12" y1="54" x2="288" y2="54" stroke="var(--ring-track)" strokeDasharray="3 4" />
-                <line x1="12" y1="82" x2="288" y2="82" stroke="var(--ring-track)" />
+                  <line x1="12" y1="26" x2="288" y2="26" stroke="var(--ring-track)" strokeDasharray="3 4" />
+                  <line x1="12" y1="54" x2="288" y2="54" stroke="var(--ring-track)" strokeDasharray="3 4" />
+                  <line x1="12" y1="82" x2="288" y2="82" stroke="var(--ring-track)" />
 
-                <path d={areaPath} fill="url(#roiWaveFill)" />
-                <path
-                  d={splinePath}
-                  fill="none"
-                  stroke="var(--accent)"
-                  strokeWidth="2.5"
-                  strokeLinecap="round"
-                  strokeOpacity="0.4"
-                />
-                <path
-                  d={splinePath}
-                  fill="none"
-                  stroke="var(--accent-bright)"
-                  strokeWidth="3"
-                  strokeLinecap="round"
-                  className="pitch-anim-dash"
-                />
+                  <path d={areaPath} fill="url(#roiWaveFill)" />
+                  <path
+                    d={splinePath}
+                    fill="none"
+                    stroke="var(--accent)"
+                    strokeWidth="2.5"
+                    strokeLinecap="round"
+                  />
 
-                {curvePoints.map((pt, idx) => (
-                  <g key={idx}>
-                    {pt.active && (
+                  {curvePoints.map((pt, idx) =>
+                    pt.active ? (
                       <circle
+                        key={idx}
                         cx={pt.x}
                         cy={pt.y}
-                        r="7"
-                        fill="var(--accent)"
-                        fillOpacity="0.22"
-                        className="pitch-anim-beacon"
+                        r="3.8"
+                        fill="var(--accent-bright)"
                       />
-                    )}
-                    <circle
-                      cx={pt.x}
-                      cy={pt.y}
-                      r={pt.active ? '3.8' : '2.6'}
-                      fill={pt.active ? 'var(--accent-bright)' : 'var(--text-muted)'}
-                    />
-                  </g>
-                ))}
-              </svg>
+                    ) : null
+                  )}
+                </svg>
+              ) : (
+                <div
+                  className="h-24 rounded-2xl flex items-center justify-center px-4 text-center text-xs text-[var(--text-muted)]"
+                  style={{ background: 'var(--surface-subtle)' }}
+                >
+                  Weekly hit-rate trend appears after finished matches are graded.
+                </div>
+              )}
 
               <div className="flex items-center justify-between text-[10px] font-mono-num text-[var(--text-muted)]">
                 <span>Mon</span>
@@ -355,10 +353,9 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
           </div>
         </div>
 
-        {/* Kinetic Mon - Sun Momentum Wave Strip (Completely Borderless) */}
         <div className="space-y-3 pt-1">
           <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            <span>Weekly Momentum Wave (Mon – Sun)</span>
+            <span>Monday to Sunday Breakdown</span>
             <span className="font-mono-num">
               {weeklyMonSun.reduce((s, d) => s + d.won, 0)}W ·{' '}
               {weeklyMonSun.reduce((s, d) => s + d.lost, 0)}L
@@ -367,9 +364,9 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
 
           <div className="grid grid-cols-7 gap-2 items-end">
             {weeklyMonSun.map((day) => {
-              const hasSettled = day.won + day.lost > 0;
+              const hasDaySettled = day.won + day.lost > 0;
               const volume = day.won + day.lost + day.pending;
-              const barPct = Math.max(18, Math.round((volume / maxWeeklyVolume) * 100));
+              const barPct = volume > 0 ? Math.max(18, Math.round((volume / maxWeeklyVolume) * 100)) : 8;
 
               return (
                 <div
@@ -379,27 +376,19 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                     background: day.isToday ? 'var(--accent-soft)' : 'var(--surface-subtle)',
                   }}
                 >
-                  {/* Floating Telemetry Ring on Today */}
                   <div className="relative h-12 w-full flex items-end justify-center">
                     <div
                       className="w-3.5 sm:w-4 rounded-full transition-all duration-500"
                       style={{
                         height: `${barPct}%`,
-                        background: hasSettled
+                        background: hasDaySettled
                           ? 'linear-gradient(to top, var(--accent), var(--accent-bright))'
                           : day.pending > 0
                             ? 'var(--accent)'
                             : 'var(--ring-track)',
-                        opacity: hasSettled || day.pending > 0 ? 0.95 : 0.45,
+                        opacity: hasDaySettled || day.pending > 0 ? 0.95 : 0.35,
                       }}
                     />
-                    {day.isToday && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute -top-0.5 w-3 h-3 rounded-full pitch-anim-beacon"
-                        style={{ background: 'var(--accent-bright)' }}
-                      />
-                    )}
                   </div>
 
                   <div>
@@ -410,14 +399,14 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                       {day.dayNum}
                     </div>
                     <div className="font-mono-num text-[10px] font-bold mt-0.5">
-                      {hasSettled ? (
+                      {hasDaySettled ? (
                         <span className="text-[var(--accent)]">
                           {day.won}W/{day.lost}L
                         </span>
                       ) : day.pending > 0 ? (
-                        <span className="text-[var(--text-secondary)]">{day.pending} live</span>
+                        <span className="text-[var(--text-secondary)]">{day.pending} open</span>
                       ) : (
-                        <span className="text-[var(--text-muted)]">—</span>
+                        <span className="text-[var(--text-muted)]">0</span>
                       )}
                     </div>
                   </div>
@@ -436,23 +425,23 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
         </div>
       )}
 
-      {!loading && settledByDate.length === 0 && (
+      {!loading && settledByDate.length === 0 && settledCards.length === 0 && (
         <div className="pitch-glass-card rounded-3xl p-10 text-center space-y-2.5">
           <div
-            className="w-11 h-11 rounded-2xl mx-auto flex items-center justify-center border border-[var(--accent-border)]"
+            className="w-11 h-11 rounded-2xl mx-auto flex items-center justify-center"
             style={{ background: 'var(--accent-soft)' }}
           >
             <VerifiedLedgerIcon className="w-5 h-5 text-[var(--accent)]" />
           </div>
           <h2 className="font-display font-bold text-lg text-[var(--text-primary)]">
             {data?.metadata?.pipelineUpdating
-              ? 'Verifying Completed Fixtures…'
-              : 'No Settled Matchday Entries Yet'}
+              ? 'Grading Completed Fixtures'
+              : 'No settled results yet'}
           </h2>
           <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto">
             {data?.metadata?.pipelineUpdating
-              ? 'Synchronizing official full-time scores from recent fixtures to update the ledger.'
-              : 'Completed verified fixtures are graded automatically here after full-time results post.'}
+              ? 'Updating official full-time scores from recent fixtures.'
+              : 'Completed pre-kickoff match and player card picks appear here after full-time results post.'}
           </p>
         </div>
       )}
@@ -471,13 +460,13 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
               </span>
             </div>
 
-            <div className="pitch-glass-card rounded-2xl overflow-hidden divide-y divide-[var(--border-subtle)]">
+            <div className="pitch-glass-card rounded-2xl p-2 space-y-1">
               {items.map((item) => (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => onSelectPrediction(item)}
-                  className="w-full text-left px-4 py-3.5 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex flex-wrap items-center justify-between gap-3 cursor-pointer"
+                  className="w-full text-left rounded-xl px-3.5 py-3 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex flex-wrap items-center justify-between gap-3 cursor-pointer"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
@@ -497,7 +486,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                       </div>
                       <div className="font-mono-num text-[11px] text-[var(--text-muted)]">
                         {item.actualHomeGoals != null && item.actualAwayGoals != null
-                          ? `FT ${item.actualHomeGoals}–${item.actualAwayGoals}`
+                          ? `FT ${item.actualHomeGoals} to ${item.actualAwayGoals}`
                           : 'Awaiting FT'}{' '}
                         · @ {item.decimalOdds.toFixed(2)}
                       </div>
@@ -505,7 +494,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
 
                     <span
                       style={statusStyle(item.settlementStatus)}
-                      className="px-2.5 py-1 rounded-lg border text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center"
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center"
                     >
                       {item.settlementStatus}
                     </span>
@@ -515,6 +504,47 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
             </div>
           </section>
         ))}
+
+      {!loading && settledCards.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between px-1">
+            <h2 className="font-display font-bold text-base text-[var(--text-primary)] flex items-center gap-2">
+              <PlayerCardIcon className="w-4 h-4 text-[var(--accent)]" />
+              Player Card Outcomes
+            </h2>
+            <span className="font-mono-num text-xs font-semibold text-[var(--text-muted)]">
+              {settledCards.filter((c) => c.settlementStatus === 'WON').length}W ·{' '}
+              {settledCards.filter((c) => c.settlementStatus === 'LOST').length}L
+            </span>
+          </div>
+          <div className="pitch-glass-card rounded-2xl p-2 space-y-1">
+            {settledCards.map((card) => (
+              <button
+                key={card.id}
+                type="button"
+                onClick={() => onSelectCard?.(card)}
+                className="w-full text-left rounded-xl px-3.5 py-3 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex items-center justify-between gap-3 cursor-pointer"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
+                    {card.playerName}{' '}
+                    <span className="font-normal text-[var(--text-muted)]">· {card.playerTeam}</span>
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
+                    {card.homeTeam} vs {card.awayTeam}
+                  </div>
+                </div>
+                <span
+                  style={statusStyle(card.settlementStatus)}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center shrink-0"
+                >
+                  {card.settlementStatus}
+                </span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 };

@@ -1,10 +1,12 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import type {
+  AppErrorState,
   FootballFixture,
   MatchPrediction,
   OddsCombination,
   PitchAccent,
   PitchTheme,
+  PlayerCardPrediction,
   PublicDashboardPayload,
 } from './types/pitch';
 import { fetchPublicDashboard } from './services/apiClient';
@@ -14,34 +16,46 @@ import {
   testFirestoreConnection,
 } from './services/firebase';
 import { evaluatePerformance } from './engine/performanceEvaluator';
+import { parseFriendlyError } from './utils/errorHelpers';
+import { ErrorNotice } from './components/ErrorDialog';
 import { ThemeAccentMenu } from './components/ThemeAccentMenu';
 import { MatchDetailSheet } from './components/MatchDetailSheet';
+import { PlayerCardSheet } from './components/PlayerCardSheet';
+import { StadiumBackdrop, type PublicTabId } from './components/StadiumBackdrop';
 import {
   CouponTicketIcon,
   GoalpostOverIcon,
   MatchdayPitchIcon,
   MutualStrikeBttsIcon,
   PitchBrandCrest,
+  PlayerCardIcon,
+  SpecialPickIcon,
   VerifiedLedgerIcon,
 } from './components/PitchIcons';
 import { PublicTodayScreen } from './screens/PublicTodayScreen';
 import { PublicMarketScreen } from './screens/PublicMarketScreen';
+import { CardsScreen } from './screens/CardsScreen';
+import { SpecialAccumulatorScreen } from './screens/SpecialAccumulatorScreen';
 import { OddsPickerScreen } from './screens/OddsPickerScreen';
 import { ResultsHistoryScreen } from './screens/ResultsHistoryScreen';
-const HiddenAdminScreen = lazy(() => import('./screens/HiddenAdminScreen').then((module) => ({ default: module.HiddenAdminScreen }))); 
-
-type PublicTab = 'today' | 'over25' | 'btts' | 'odds' | 'results';
+const HiddenAdminScreen = lazy(() => import('./screens/HiddenAdminScreen').then((module) => ({ default: module.HiddenAdminScreen })));
+const ThreePitchBallLogo = lazy(() =>
+  import('./components/ThreePitchBallLogo').then((module) => ({ default: module.ThreePitchBallLogo }))
+);
 
 const TABS: Array<{
-  id: PublicTab;
+  id: PublicTabId;
   label: string;
+  mobileLabel: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
-  { id: 'today', label: 'Today', icon: MatchdayPitchIcon },
-  { id: 'over25', label: 'Over 2.5', icon: GoalpostOverIcon },
-  { id: 'btts', label: 'BTTS', icon: MutualStrikeBttsIcon },
-  { id: 'odds', label: 'Odds Picker', icon: CouponTicketIcon },
-  { id: 'results', label: 'Results', icon: VerifiedLedgerIcon },
+  { id: 'today', label: 'Today', mobileLabel: 'Today', icon: MatchdayPitchIcon },
+  { id: 'over25', label: 'Over 2.5', mobileLabel: 'Over 2.5', icon: GoalpostOverIcon },
+  { id: 'btts', label: 'BTTS', mobileLabel: 'BTTS', icon: MutualStrikeBttsIcon },
+  { id: 'cards', label: 'Cards', mobileLabel: 'Cards', icon: PlayerCardIcon },
+  { id: 'special', label: 'Special', mobileLabel: 'Special', icon: SpecialPickIcon },
+  { id: 'odds', label: 'Multi-Picks', mobileLabel: 'Multi', icon: CouponTicketIcon },
+  { id: 'results', label: 'Results', mobileLabel: 'Results', icon: VerifiedLedgerIcon },
 ];
 
 const THEME_STORAGE_KEY = 'pitchiq_theme';
@@ -50,6 +64,7 @@ const HISTORY_CACHE_KEY = 'pitchiq_history_cache_v2';
 
 interface CachedPublicHistory {
   predictions: MatchPrediction[];
+  cardPredictions?: PlayerCardPrediction[];
   combinations: OddsCombination[];
   fixtures: FootballFixture[];
   lastRunIso?: string | null;
@@ -59,16 +74,17 @@ function readCachedHistory(): CachedPublicHistory {
   try {
     const raw =
       localStorage.getItem(HISTORY_CACHE_KEY) || localStorage.getItem('pitchiq_history_cache_v1');
-    if (!raw) return { predictions: [], combinations: [], fixtures: [] };
+    if (!raw) return { predictions: [], cardPredictions: [], combinations: [], fixtures: [] };
     const parsed = JSON.parse(raw) as Partial<CachedPublicHistory>;
     return {
       predictions: Array.isArray(parsed.predictions) ? parsed.predictions : [],
+      cardPredictions: Array.isArray(parsed.cardPredictions) ? parsed.cardPredictions : [],
       combinations: Array.isArray(parsed.combinations) ? parsed.combinations : [],
       fixtures: Array.isArray(parsed.fixtures) ? parsed.fixtures : [],
       lastRunIso: typeof parsed.lastRunIso === 'string' ? parsed.lastRunIso : null,
     };
   } catch {
-    return { predictions: [], combinations: [], fixtures: [] };
+    return { predictions: [], cardPredictions: [], combinations: [], fixtures: [] };
   }
 }
 
@@ -108,10 +124,25 @@ function savePublicHistoryCache(payload: PublicDashboardPayload) {
       .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
       .slice(0, 200);
 
+    const cardMap = new Map<string, PlayerCardPrediction>(
+      (cached.cardPredictions ?? []).map((c) => [c.id, c])
+    );
+    for (const c of payload.cardPredictions ?? []) {
+      if (c.verificationStatus === 'VERIFIED') {
+        const prev = cardMap.get(c.id);
+        if (!prev || c.settlementStatus !== 'PENDING' || prev.settlementStatus === 'PENDING') {
+          cardMap.set(c.id, c);
+        }
+      }
+    }
+
     localStorage.setItem(
       HISTORY_CACHE_KEY,
       JSON.stringify({
         predictions,
+        cardPredictions: Array.from(cardMap.values())
+          .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
+          .slice(0, 120),
         combinations,
         fixtures,
         lastRunIso: payload.metadata.lastRunIso,
@@ -127,7 +158,13 @@ function mergeSources(
   fsData: Partial<PublicDashboardPayload> | null
 ): PublicDashboardPayload | null {
   const cached = readCachedHistory();
-  if (!apiData && !fsData && cached.predictions.length === 0) {
+  if (
+    !apiData &&
+    !fsData &&
+    cached.predictions.length === 0 &&
+    (cached.cardPredictions?.length ?? 0) === 0 &&
+    cached.combinations.length === 0
+  ) {
     return null;
   }
 
@@ -220,7 +257,7 @@ function mergeSources(
     coverageNote:
       apiData?.metadata?.coverageNote ||
       fsData?.metadata?.coverageNote ||
-      'Covers major domestic divisions and continental tournaments using expected-goals modeling and live pricing.',
+      'Covers major domestic leagues and continental tournaments with daily previews.',
     supportedLeagues: apiData?.metadata?.supportedLeagues ?? [],
     activeModelVersion:
       apiData?.metadata?.activeModelVersion || fsData?.metadata?.activeModelVersion || 'v3.3-auto',
@@ -228,11 +265,44 @@ function mergeSources(
     feedNotice: apiData?.metadata?.feedNotice ?? null,
   };
 
+  const cardMap = new Map<string, PlayerCardPrediction>();
+  for (const c of cached.cardPredictions ?? []) {
+    if (c.verificationStatus === 'VERIFIED') cardMap.set(c.id, c);
+  }
+  for (const c of fsData?.cardPredictions ?? []) {
+    if (c.verificationStatus === 'VERIFIED') {
+      const prev = cardMap.get(c.id);
+      if (
+        !prev ||
+        c.settlementStatus !== 'PENDING' ||
+        (prev.settlementStatus === 'PENDING' && (c.updatedAt || '') >= (prev.updatedAt || ''))
+      ) {
+        cardMap.set(c.id, c);
+      }
+    }
+  }
+  for (const c of apiData?.cardPredictions ?? []) {
+    if (c.verificationStatus === 'VERIFIED') {
+      const prev = cardMap.get(c.id);
+      if (
+        !prev ||
+        c.settlementStatus !== 'PENDING' ||
+        (prev.settlementStatus === 'PENDING' && (c.updatedAt || '') >= (prev.updatedAt || ''))
+      ) {
+        cardMap.set(c.id, c);
+      }
+    }
+  }
+  const mergedCardPredictions = Array.from(cardMap.values()).sort((a, b) =>
+    b.kickoffIso.localeCompare(a.kickoffIso)
+  );
+
   return {
     fixtures: Array.from(fixMap.values()),
     predictions: mergedPredictions,
+    cardPredictions: mergedCardPredictions,
     combinations: mergedCombinations,
-    performance: evaluatePerformance(mergedPredictions, mergedCombinations),
+    performance: evaluatePerformance(mergedPredictions, mergedCombinations, mergedCardPredictions),
     metadata: fallbackMeta,
   };
 }
@@ -240,7 +310,8 @@ function mergeSources(
 function readStoredTheme(): PitchTheme {
   try {
     const val = localStorage.getItem(THEME_STORAGE_KEY);
-    if (val === 'frost-sky' || val === 'midnight' || val === 'obsidian-gold') return val;
+    if (val === 'obsidian-gold') return 'panther-black';
+    if (val === 'frost-sky' || val === 'midnight' || val === 'panther-black') return val;
   } catch {
     // ignore
   }
@@ -264,7 +335,7 @@ const isOpsGatePath = () =>
 
 export const App: React.FC = () => {
   const [isHiddenAdminRoute, setIsHiddenAdminRoute] = useState(isOpsGatePath);
-  const [activeTab, setActiveTab] = useState<PublicTab>('today');
+  const [activeTab, setActiveTab] = useState<PublicTabId>('today');
   const [theme, setTheme] = useState<PitchTheme>(readStoredTheme);
   const [accent, setAccent] = useState<PitchAccent>(readStoredAccent);
 
@@ -272,7 +343,9 @@ export const App: React.FC = () => {
     mergeSources(null, null)
   );
   const [loading, setLoading] = useState(() => !dashboard);
+  const [loadError, setLoadError] = useState<AppErrorState | null>(null);
   const [selectedPrediction, setSelectedPrediction] = useState<MatchPrediction | null>(null);
+  const [selectedCard, setSelectedCard] = useState<PlayerCardPrediction | null>(null);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -286,6 +359,10 @@ export const App: React.FC = () => {
   }, [theme, accent]);
 
   useEffect(() => {
+    document.documentElement.dataset.tabMood = isHiddenAdminRoute ? 'admin' : activeTab;
+  }, [activeTab, isHiddenAdminRoute]);
+
+  useEffect(() => {
     const onPop = () => {
       setIsHiddenAdminRoute(isOpsGatePath());
     };
@@ -294,8 +371,12 @@ export const App: React.FC = () => {
   }, []);
 
   const refreshMergedDashboard = useCallback(async (includeFirestore = true) => {
+    let apiErr: unknown = null;
     const [apiData, fsData] = await Promise.all([
-      fetchPublicDashboard().catch(() => null),
+      fetchPublicDashboard().catch((err) => {
+        apiErr = err;
+        return null;
+      }),
       includeFirestore
         ? testFirestoreConnection()
             .then(() => loadPublicFirestoreDashboard())
@@ -306,6 +387,14 @@ export const App: React.FC = () => {
     if (merged) {
       savePublicHistoryCache(merged);
       setDashboard(merged);
+      setLoadError(null);
+    } else if (apiErr || (!apiData && !fsData)) {
+      setLoadError(
+        parseFriendlyError(
+          apiErr ?? new Error('Unable to reach the matchday feed right now.'),
+          'Could not load matchday previews'
+        )
+      );
     }
     return merged;
   }, []);
@@ -346,12 +435,18 @@ export const App: React.FC = () => {
       try {
         const fresh = await fetchPublicDashboard().catch(() => null);
         if (!cancelled && fresh) {
-          const fsFallback =
-            fresh.predictions.length === 0 ? await loadPublicFirestoreDashboard().catch(() => null) : null;
+          const needsFallback =
+            fresh.predictions.length === 0 ||
+            (fresh.cardPredictions?.length ?? 0) === 0 ||
+            fresh.combinations.length === 0;
+          const fsFallback = needsFallback
+            ? await loadPublicFirestoreDashboard().catch(() => null)
+            : null;
           const merged = mergeSources(fresh, fsFallback);
           if (merged) {
             savePublicHistoryCache(merged);
             setDashboard(merged);
+            setLoadError(null);
           }
         }
       } catch {
@@ -382,21 +477,23 @@ export const App: React.FC = () => {
 
   const handleChangeTheme = (nextTheme: PitchTheme) => {
     setTheme(nextTheme);
-    if (nextTheme === 'obsidian-gold' && accent === 'blue') {
-      setAccent('amber');
-    } else if (nextTheme === 'frost-sky' && accent === 'amber') {
-      setAccent('blue');
-    }
   };
 
   if (isHiddenAdminRoute) {
     return (
-      <Suspense fallback={<div className="pitch-loading">Loading console…</div>}><HiddenAdminScreen
-        onExitPublic={() => {
-          window.history.pushState({}, '', '/');
-          setIsHiddenAdminRoute(false);
-        }}
-      /></Suspense>
+      <div className="relative min-h-screen">
+        <StadiumBackdrop activeTab="admin" />
+        <div className="relative z-10 min-h-screen">
+          <Suspense fallback={<div className="pitch-loading">Loading console…</div>}>
+            <HiddenAdminScreen
+              onExitPublic={() => {
+                window.history.pushState({}, '', '/');
+                setIsHiddenAdminRoute(false);
+              }}
+            />
+          </Suspense>
+        </div>
+      </div>
     );
   }
 
@@ -405,144 +502,184 @@ export const App: React.FC = () => {
     : undefined;
 
   return (
-    <div className="min-h-screen flex flex-col pb-24 sm:pb-8">
-      <a href="#main-content" className="skip-link">Skip to content</a>
-      {/* Top Editorial Bar */}
-      <header
-        className="sticky top-0 z-30 border-b border-[var(--border-subtle)] backdrop-blur-xl"
-        style={{ background: 'var(--bg-header)' }}
-      >
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <button
-            type="button"
-            onClick={() => setActiveTab('today')}
-            className="flex items-center gap-2.5 text-left cursor-pointer shrink-0 min-h-[44px]"
-          >
-            <PitchBrandCrest className="w-9 h-9 shrink-0 drop-shadow-xs" />
-            <div>
-              <div className="font-display font-extrabold text-lg tracking-tight text-[var(--text-primary)] leading-none">
-                PitchIQ
-              </div>
-              <div className="text-[10px] font-mono-num font-semibold text-[var(--text-muted)] mt-0.5">
-                Matchday Goal Intelligence
-              </div>
-            </div>
-          </button>
-
-          {/* Desktop Tabs */}
-          <nav
-            aria-label="Main navigation"
-            className="hidden md:flex items-center gap-1 p-1 rounded-2xl border border-[var(--border-subtle)]"
-            style={{ background: 'var(--surface-subtle)' }}
-          >
-            {TABS.map(({ id, label, icon: Icon }) => {
-              const active = activeTab === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setActiveTab(id)}
-                  aria-current={active ? 'page' : undefined}
-                  className={`inline-flex items-center gap-1.5 px-3.5 min-h-[40px] rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                    active ? 'shadow-xs' : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                  style={
-                    active
-                      ? { background: 'var(--accent)', color: 'var(--accent-contrast)' }
-                      : undefined
-                  }
-                >
-                  <Icon className="w-4 h-4" />
-                  <span>{label}</span>
-                </button>
-              );
-            })}
-          </nav>
-
-          <ThemeAccentMenu
-            theme={theme}
-            accent={accent}
-            onChangeTheme={handleChangeTheme}
-            onChangeAccent={setAccent}
-          />
-        </div>
-      </header>
-
-      {/* Main Content */}
-      <main id="main-content" tabIndex={-1} className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6">
-        {activeTab === 'today' && (
-          <PublicTodayScreen
-            data={dashboard}
-            loading={loading}
-            onSelectPrediction={setSelectedPrediction}
-            onNavigateTab={setActiveTab}
-          />
-        )}
-        {activeTab === 'over25' && (
-          <PublicMarketScreen
-            market="OVER_2_5"
-            data={dashboard}
-            loading={loading}
-            onSelectPrediction={setSelectedPrediction}
-          />
-        )}
-        {activeTab === 'btts' && (
-          <PublicMarketScreen
-            market="BTTS_YES"
-            data={dashboard}
-            loading={loading}
-            onSelectPrediction={setSelectedPrediction}
-          />
-        )}
-        {activeTab === 'odds' && <OddsPickerScreen data={dashboard} loading={loading} />}
-        {activeTab === 'results' && (
-          <ResultsHistoryScreen
-            data={dashboard}
-            loading={loading}
-            onSelectPrediction={setSelectedPrediction}
-          />
-        )}
-      </main>
-
-      {/* Clean Analytical Disclaimer Footer */}
-      <footer className="max-w-6xl w-full mx-auto px-4 sm:px-6 pt-4 pb-6 border-t border-[var(--border-subtle)] text-center sm:text-left flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
-        <p className="font-medium text-[var(--text-secondary)]">
-          Matchday goal projections based on historical match data and live market pricing.
-        </p>
-        <p className="font-mono-num">For analytical reference only · Predictions are not guarantees</p>
-      </footer>
-
-      {/* Mobile Bottom Navigation */}
-      <nav
-        aria-label="Mobile navigation"
-        className="mobile-nav md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[var(--border-subtle)] backdrop-blur-xl grid grid-cols-5"
-        style={{ background: 'var(--bg-header)' }}
-      >
-        {TABS.map(({ id, label, icon: Icon }) => {
-          const active = activeTab === id;
-          return (
+    <div className="relative min-h-screen flex flex-col pb-24 sm:pb-8">
+      <StadiumBackdrop activeTab={activeTab} />
+      <div className="relative z-10 min-h-screen flex flex-col">
+        <a href="#main-content" className="skip-link">Skip to content</a>
+        {/* Borderless Smoked-Glass Top Editorial Bar */}
+        <header className="pitch-glass-header sticky top-0 z-30">
+          <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
             <button
-              key={id}
               type="button"
-              onClick={() => setActiveTab(id)}
-              aria-current={active ? 'page' : undefined}
-              className={`min-h-[52px] py-2 flex flex-col items-center justify-center gap-1 text-[10px] font-bold cursor-pointer ${
-                active ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
-              }`}
+              onClick={() => setActiveTab('today')}
+              className="flex items-center gap-2 text-left cursor-pointer shrink-0 min-h-[44px]"
             >
-              <Icon className="w-4 h-4" />
-              <span>{label}</span>
+              <Suspense fallback={<PitchBrandCrest className="w-9 h-9 shrink-0" />}>
+                <ThreePitchBallLogo className="w-[62px] h-[44px]" />
+              </Suspense>
+              <div>
+                <div className="font-display font-extrabold text-lg tracking-tight text-[var(--text-primary)] leading-none">
+                  PitchIQ
+                </div>
+                <div className="text-[10px] font-mono-num font-semibold text-[var(--text-muted)] mt-0.5">
+                  Matchday Previews
+                </div>
+              </div>
             </button>
-          );
-        })}
-      </nav>
 
-      {/* Match Dossier Drawer */}
-      <MatchDetailSheet
-        prediction={selectedPrediction}
-        fixture={selectedFixture}
-        onClose={() => setSelectedPrediction(null)}
-      />
+            {/* Desktop Tabs */}
+            <nav
+              aria-label="Main navigation"
+              className="hidden md:flex items-center gap-1 p-1 rounded-2xl"
+              style={{ background: 'var(--surface-subtle)' }}
+            >
+              {TABS.map(({ id, label, icon: Icon }) => {
+                const active = activeTab === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setActiveTab(id)}
+                    aria-current={active ? 'page' : undefined}
+                    className={`inline-flex items-center gap-1.5 px-3 min-h-[40px] rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                      active ? 'shadow-xs' : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                    style={
+                      active
+                        ? { background: 'var(--accent)', color: 'var(--accent-contrast)' }
+                        : undefined
+                    }
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+
+            <ThemeAccentMenu
+              theme={theme}
+              accent={accent}
+              onChangeTheme={handleChangeTheme}
+              onChangeAccent={setAccent}
+            />
+          </div>
+        </header>
+
+        {/* Main Content */}
+        <main id="main-content" tabIndex={-1} className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6">
+          {loadError && !loading && (
+            <ErrorNotice
+              error={loadError}
+              className="mb-5"
+              onRetry={() => {
+                setLoading(true);
+                setLoadError(null);
+                void refreshMergedDashboard(true).finally(() => setLoading(false));
+              }}
+              onDismiss={() => setLoadError(null)}
+            />
+          )}
+          {activeTab === 'today' && (
+            <PublicTodayScreen
+              data={dashboard}
+              loading={loading}
+              onSelectPrediction={setSelectedPrediction}
+              onSelectCard={setSelectedCard}
+              onNavigateTab={setActiveTab}
+            />
+          )}
+          {activeTab === 'over25' && (
+            <PublicMarketScreen
+              key="over25"
+              market="OVER_2_5"
+              data={dashboard}
+              loading={loading}
+              onSelectPrediction={setSelectedPrediction}
+            />
+          )}
+          {activeTab === 'btts' && (
+            <PublicMarketScreen
+              key="btts"
+              market="BTTS_YES"
+              data={dashboard}
+              loading={loading}
+              onSelectPrediction={setSelectedPrediction}
+            />
+          )}
+          {activeTab === 'cards' && (
+            <CardsScreen
+              data={dashboard}
+              loading={loading}
+              onSelectCard={setSelectedCard}
+            />
+          )}
+          {activeTab === 'special' && (
+            <SpecialAccumulatorScreen
+              data={dashboard}
+              loading={loading}
+              onSelectPrediction={setSelectedPrediction}
+            />
+          )}
+          {activeTab === 'odds' && <OddsPickerScreen data={dashboard} loading={loading} />}
+          {activeTab === 'results' && (
+            <ResultsHistoryScreen
+              data={dashboard}
+              loading={loading}
+              onSelectPrediction={setSelectedPrediction}
+              onSelectCard={setSelectedCard}
+            />
+          )}
+        </main>
+
+        {/* Smoked-Glass Disclaimer Footer */}
+        <footer className="max-w-6xl w-full mx-auto px-4 sm:px-6 pb-6 pt-2">
+          <div className="pitch-glass-footer rounded-2xl px-5 py-3.5 text-center sm:text-left flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
+            <p className="font-medium text-[var(--text-secondary)]">
+              Matchday previews and results updated daily.
+            </p>
+            <p className="font-mono-num">For informational reference only</p>
+          </div>
+        </footer>
+
+        {/* Mobile Bottom Navigation */}
+        <nav
+          aria-label="Mobile navigation"
+          className="mobile-nav pitch-glass-header md:hidden fixed bottom-0 inset-x-0 z-30 flex items-stretch overflow-x-auto"
+        >
+          {TABS.map(({ id, mobileLabel, label, icon: Icon }) => {
+            const active = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveTab(id)}
+                aria-current={active ? 'page' : undefined}
+                aria-label={label}
+                className={`flex-1 min-w-[66px] min-h-[56px] py-2 px-1.5 flex flex-col items-center justify-center gap-1 text-[10.5px] font-bold leading-none whitespace-nowrap shrink-0 cursor-pointer ${
+                  active ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
+                }`}
+              >
+                <Icon className="w-[18px] h-[18px] shrink-0" />
+                <span>{mobileLabel}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Match Preview Drawer */}
+        <MatchDetailSheet
+          prediction={selectedPrediction}
+          fixture={selectedFixture}
+          onClose={() => setSelectedPrediction(null)}
+        />
+
+        {/* Player Booking Card Drawer */}
+        <PlayerCardSheet
+          card={selectedCard}
+          onClose={() => setSelectedCard(null)}
+        />
+      </div>
     </div>
   );
 };

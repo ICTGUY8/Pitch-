@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Moon, Palette, Sun } from 'lucide-react';
+import { Check, Palette, Settings } from 'lucide-react';
 import type { PitchAccent, PitchTheme } from '../types/pitch';
-import { PrecisionGemIcon } from './PitchIcons';
 
 interface ThemeAccentMenuProps {
   theme: PitchTheme;
@@ -19,20 +18,20 @@ const THEMES: Array<{
   {
     id: 'frost-sky',
     label: 'Frost Sky',
-    desc: 'Daylight editorial glass',
-    previewBg: 'linear-gradient(135deg, #ffffff 0%, #dbeafe 100%)',
+    desc: 'Light daylight tone',
+    previewBg: 'linear-gradient(135deg, #f8fbff 0%, #c8dcf5 100%)',
   },
   {
     id: 'midnight',
     label: 'Midnight',
-    desc: 'Floodlight tactical navy',
-    previewBg: 'linear-gradient(135deg, #071124 0%, #132957 100%)',
+    desc: 'Balanced navy atmosphere',
+    previewBg: 'linear-gradient(135deg, #071124 0%, #152b57 100%)',
   },
   {
-    id: 'obsidian-gold',
-    label: 'Obsidian Gold',
-    desc: 'Executive box charcoal',
-    previewBg: 'linear-gradient(135deg, #09090b 0%, #3a2d12 100%)',
+    id: 'panther-black',
+    label: 'Panther Black',
+    desc: 'Pure matte charcoal & silver',
+    previewBg: 'linear-gradient(135deg, #050506 0%, #27272a 100%)',
   },
 ];
 
@@ -60,8 +59,15 @@ export const ThemeAccentMenu: React.FC<ThemeAccentMenuProps> = ({
         setOpen(false);
       }
     };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
     window.addEventListener('mousedown', handleClick);
-    return () => window.removeEventListener('mousedown', handleClick);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      window.removeEventListener('mousedown', handleClick);
+      window.removeEventListener('keydown', handleKey);
+    };
   }, [open]);
 
   return (
@@ -69,33 +75,22 @@ export const ThemeAccentMenu: React.FC<ThemeAccentMenuProps> = ({
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex items-center gap-2 px-3 min-h-[44px] rounded-xl border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent-border)] transition-colors cursor-pointer"
-        style={{ background: 'var(--card-bg)' }}
-        aria-label="Customize theme and accent colour"
+        className="w-11 h-11 rounded-xl flex items-center justify-center text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
+        style={{ background: open ? 'var(--surface-subtle)' : 'transparent' }}
+        aria-label="Appearance settings"
+        aria-expanded={open}
       >
-        {theme === 'frost-sky' ? (
-          <Sun className="w-4 h-4 text-[var(--accent)]" />
-        ) : theme === 'obsidian-gold' ? (
-          <PrecisionGemIcon className="w-4 h-4 text-amber-400" />
-        ) : (
-          <Moon className="w-4 h-4 text-[var(--accent)]" />
-        )}
-        <span className="hidden sm:inline">Appearance</span>
-        <span
-          className="w-2.5 h-2.5 rounded-full border border-white/40"
-          style={{ backgroundColor: ACCENTS.find((a) => a.id === accent)?.swatch }}
-        />
+        <Settings className={`w-5 h-5 transition-transform duration-200 ${open ? 'rotate-45' : ''}`} />
       </button>
 
       {open && (
         <div
-          className="pitch-animate-up absolute right-0 mt-2 w-72 rounded-2xl border border-[var(--card-border)] shadow-2xl p-4 z-50 space-y-4"
-          style={{ background: 'var(--sheet-bg)', backdropFilter: 'blur(20px)' }}
+          className="pitch-animate-up pitch-glass-overlay absolute right-0 mt-2 w-72 rounded-2xl p-4 z-50 space-y-4"
         >
           <div>
             <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)] mb-2">
               <Palette className="w-3.5 h-3.5 text-[var(--accent)]" />
-              Atmosphere
+              Theme
             </div>
             <div className="space-y-1.5">
               {THEMES.map((t) => {
@@ -105,15 +100,11 @@ export const ThemeAccentMenu: React.FC<ThemeAccentMenuProps> = ({
                     key={t.id}
                     type="button"
                     onClick={() => onChangeTheme(t.id)}
-                    className={`w-full flex items-center gap-3 px-2.5 py-2 min-h-[44px] rounded-xl border text-left transition-all cursor-pointer ${
-                      active
-                        ? 'border-[var(--accent)]'
-                        : 'border-[var(--border-subtle)] hover:border-[var(--accent-border)]'
-                    }`}
+                    className="w-full flex items-center gap-3 px-3 py-2.5 min-h-[44px] rounded-xl text-left transition-colors cursor-pointer"
                     style={{ background: active ? 'var(--accent-soft)' : 'var(--surface-subtle)' }}
                   >
                     <span
-                      className="w-7 h-7 rounded-lg border border-black/10 shrink-0"
+                      className="w-7 h-7 rounded-lg shrink-0 shadow-xs"
                       style={{ background: t.previewBg }}
                     />
                     <div className="min-w-0 flex-1">
@@ -127,9 +118,9 @@ export const ThemeAccentMenu: React.FC<ThemeAccentMenuProps> = ({
             </div>
           </div>
 
-          <div className="pt-2 border-t border-[var(--border-subtle)]">
+          <div className="pt-1">
             <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)] mb-2">
-              Accent Ink
+              Accent
             </div>
             <div className="grid grid-cols-5 gap-2">
               {ACCENTS.map((a) => {
@@ -139,16 +130,14 @@ export const ThemeAccentMenu: React.FC<ThemeAccentMenuProps> = ({
                     key={a.id}
                     type="button"
                     onClick={() => onChangeAccent(a.id)}
-                    className={`flex flex-col items-center gap-1 p-1.5 min-h-[44px] rounded-xl border transition-all cursor-pointer ${
-                      active
-                        ? 'border-[var(--accent)] scale-105'
-                        : 'border-transparent hover:border-[var(--border-subtle)]'
+                    className={`flex flex-col items-center gap-1 p-1.5 min-h-[44px] rounded-xl transition-transform cursor-pointer ${
+                      active ? 'scale-105' : ''
                     }`}
                     style={{ background: active ? 'var(--accent-soft)' : 'transparent' }}
                     title={a.label}
                   >
                     <span
-                      className="w-6 h-6 rounded-full shadow-xs border border-white/40 flex items-center justify-center"
+                      className="w-6 h-6 rounded-full shadow-xs flex items-center justify-center"
                       style={{ backgroundColor: a.swatch }}
                     >
                       {active && <Check className="w-3.5 h-3.5 text-white" />}

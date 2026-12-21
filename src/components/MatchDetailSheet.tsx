@@ -28,25 +28,22 @@ function renderFormBadges(formStr: string | undefined) {
             upper === 'W'
               ? {
                   background: 'var(--accent-soft)',
-                  borderColor: 'var(--accent-border)',
                   color: 'var(--accent)',
                 }
               : upper === 'L'
                 ? {
                     background: 'rgba(225, 29, 72, 0.14)',
-                    borderColor: 'rgba(225, 29, 72, 0.35)',
                     color: '#e11d48',
                   }
                 : {
                     background: 'var(--surface-inset)',
-                    borderColor: 'var(--border-subtle)',
                     color: 'var(--text-muted)',
                   };
           return (
             <span
               key={idx}
               style={style}
-              className="w-6 h-6 rounded-md border text-[11px] font-mono-num font-bold flex items-center justify-center"
+              className="w-6 h-6 rounded-md text-[11px] font-mono-num font-bold flex items-center justify-center"
             >
               {upper}
             </span>
@@ -73,14 +70,21 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
   if (!prediction) return null;
 
   const isOver = prediction.market === 'OVER_2_5';
-  const impliedPct = ((1 / Math.max(1.01, prediction.decimalOdds)) * 100).toFixed(1);
-  const edgePct = (prediction.edgeValue * 100).toFixed(1);
-  const supportingClaims = prediction.supportingClaims?.length
-    ? prediction.supportingClaims
-    : [{ claim: prediction.supportingEvidence, source: prediction.dataSource }];
-  const contradictingClaims = prediction.contradictingClaims?.length
-    ? prediction.contradictingClaims
-    : [{ claim: prediction.contradictoryEvidence, source: 'Risk Review' }];
+  const supportingClaims = (
+    prediction.supportingClaims?.length
+      ? prediction.supportingClaims
+      : prediction.supportingEvidence
+        ? [{ claim: prediction.supportingEvidence, source: prediction.dataSource }]
+        : []
+  ).filter((c) => sanitizePublicCopy(c.claim).length > 0);
+  const contradictingClaims = (
+    prediction.contradictingClaims?.length
+      ? prediction.contradictingClaims
+      : prediction.contradictoryEvidence
+        ? [{ claim: prediction.contradictoryEvidence, source: 'Risk Review' }]
+        : []
+  ).filter((c) => sanitizePublicCopy(c.claim).length > 0);
+  const cleanH2h = sanitizePublicCopy(prediction.h2hSummary);
 
   return (
     <div
@@ -90,21 +94,20 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="pitch-animate-up w-full sm:max-w-2xl max-h-[90vh] overflow-y-auto rounded-t-3xl sm:rounded-3xl border border-[var(--card-border)] shadow-2xl"
-        style={{ background: 'var(--sheet-bg)' }}
+        className="pitch-animate-up pitch-glass-overlay w-full sm:max-w-2xl max-h-[90vh] overflow-y-auto rounded-t-3xl sm:rounded-3xl"
       >
         <div className="sm:hidden flex justify-center pt-3 pb-1">
-          <div className="w-10 h-1 rounded-full bg-[var(--border-subtle)]" />
+          <div className="w-10 h-1 rounded-full bg-slate-500/35" />
         </div>
 
-        {/* Sticky Dossier Header */}
+        {/* Sticky Dossier Header (single translucent wash — zero double stacking) */}
         <div
-          className="sticky top-0 z-10 px-5 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3 backdrop-blur-md"
-          style={{ background: 'var(--sheet-bg)' }}
+          className="sticky top-0 z-10 px-5 py-4 flex items-center justify-between gap-3 backdrop-blur-md"
+          style={{ background: 'var(--surface-subtle)' }}
         >
           <div className="min-w-0">
             <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--accent)] truncate">
-              {prediction.competition} · Matchday Dossier
+              {prediction.competition} · Match Preview
             </div>
             <div className="flex items-center gap-1.5 text-xs font-mono-num text-[var(--text-muted)] mt-0.5">
               <Clock className="w-3.5 h-3.5" />
@@ -115,8 +118,8 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-            aria-label="Close match dossier"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] cursor-pointer"
+            aria-label="Close match preview"
           >
             <X className="w-4 h-4" />
           </button>
@@ -125,7 +128,7 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
         <div className="p-5 space-y-5">
           {/* Broadcast Matchup Header */}
           <div
-            className="rounded-2xl p-4 border border-[var(--border-subtle)] flex items-center justify-between gap-4"
+            className="rounded-2xl p-4 flex items-center justify-between gap-4"
             style={{ background: 'var(--surface-subtle)' }}
           >
             <div className="space-y-3 min-w-0 flex-1">
@@ -164,18 +167,11 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
 
             <div className="flex flex-col items-end gap-1.5 shrink-0 text-right">
               <ConfidenceRing value={prediction.confidenceScore} size={58} label="Precision" />
-              <div
-                className="px-2.5 py-1 rounded-lg text-xs font-bold border"
-                style={{
-                  background: 'var(--accent-soft)',
-                  borderColor: 'var(--accent-border)',
-                  color: 'var(--accent)',
-                }}
-              >
+              <div className="text-xs font-bold text-[var(--accent)]">
                 {isOver ? 'Over 2.5 Goals' : 'BTTS Yes'} · {(prediction.selectedProbability * 100).toFixed(1)}%
               </div>
               <span className="font-mono-num text-xs text-[var(--text-muted)]">
-                Price @ {prediction.decimalOdds.toFixed(2)} ({impliedPct}% imp · {Number(edgePct) >= 0 ? `+${edgePct}` : edgePct}% edge)
+                Odds {prediction.decimalOdds.toFixed(2)}
               </span>
             </div>
           </div>
@@ -183,7 +179,7 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
           {/* Goal Output & Form Splits */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div
-              className="rounded-2xl p-3.5 border border-[var(--border-subtle)] space-y-2"
+              className="rounded-2xl p-3.5 space-y-2"
               style={{ background: 'var(--surface-subtle)' }}
             >
               <div className="text-xs font-bold text-[var(--text-primary)]">
@@ -198,7 +194,7 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
             </div>
 
             <div
-              className="rounded-2xl p-3.5 border border-[var(--border-subtle)] space-y-2"
+              className="rounded-2xl p-3.5 space-y-2"
               style={{ background: 'var(--surface-subtle)' }}
             >
               <div className="text-xs font-bold text-[var(--text-primary)]">
@@ -213,71 +209,76 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
             </div>
           </div>
 
-          {/* Tactical Context */}
-          <div
-            className="rounded-2xl p-4 border border-[var(--border-subtle)] space-y-1.5"
-            style={{ background: 'var(--surface-subtle)' }}
-          >
-            <div className="flex items-center gap-2 text-xs font-bold text-[var(--text-primary)]">
-              <TrendingUp className="w-4 h-4 text-[var(--accent)]" />
-              Scouting &amp; Matchup Context
+          {cleanH2h && (
+            <div
+              className="rounded-2xl p-4 space-y-1.5"
+              style={{ background: 'var(--surface-subtle)' }}
+            >
+              <div className="flex items-center gap-2 text-xs font-bold text-[var(--text-primary)]">
+                <TrendingUp className="w-4 h-4 text-[var(--accent)]" />
+                Matchup Context
+              </div>
+              <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                {cleanH2h}
+              </p>
             </div>
-            <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-              {sanitizePublicCopy(prediction.h2hSummary)}
-            </p>
-          </div>
+          )}
 
-          {/* 5x5 Scoreline Heatmap */}
           <ScorelineHeatmapCard
             homeTeam={prediction.homeTeam}
             awayTeam={prediction.awayTeam}
             lambdaHome={prediction.expectedHomeGoals}
             lambdaAway={prediction.expectedAwayGoals}
+            scorelineGrid={prediction.scorelineGrid}
           />
 
-          {/* Balanced Case For & Counter-Risks */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div
-              className="rounded-2xl p-4 border border-[var(--border-subtle)] space-y-2.5"
-              style={{ background: 'var(--surface-subtle)' }}
-            >
-              <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--accent)]">
-                <CheckCircle2 className="w-4 h-4" />
-                Supporting Factors
-              </div>
-              <ul className="space-y-2">
-                {supportingClaims.map((item, i) => (
-                  <li key={i} className="text-xs text-[var(--text-secondary)]">
-                    <p className="leading-relaxed">{sanitizePublicCopy(item.claim)}</p>
-                  </li>
-                ))}
-              </ul>
-            </div>
+          {(supportingClaims.length > 0 || contradictingClaims.length > 0) && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {supportingClaims.length > 0 && (
+                <div
+                  className="rounded-2xl p-4 space-y-2.5"
+                  style={{ background: 'var(--surface-subtle)' }}
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--accent)]">
+                    <CheckCircle2 className="w-4 h-4" />
+                    Supporting Factors
+                  </div>
+                  <ul className="space-y-2">
+                    {supportingClaims.map((item, i) => (
+                      <li key={i} className="text-xs text-[var(--text-secondary)]">
+                        <p className="leading-relaxed">{sanitizePublicCopy(item.claim)}</p>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
-            <div
-              className="rounded-2xl p-4 border border-[var(--border-subtle)] space-y-2.5"
-              style={{ background: 'var(--surface-subtle)' }}
-            >
-              <div className="flex items-center gap-1.5 text-xs font-bold text-rose-500">
-                <AlertTriangle className="w-4 h-4" />
-                Risk Considerations
-              </div>
-              <ul className="space-y-2">
-                {contradictingClaims.map((item, i) => (
-                  <li key={i} className="text-xs text-[var(--text-secondary)]">
-                    <p className="leading-relaxed">{sanitizePublicCopy(item.claim)}</p>
-                  </li>
-                ))}
-              </ul>
+              {contradictingClaims.length > 0 && (
+                <div
+                  className="rounded-2xl p-4 space-y-2.5"
+                  style={{ background: 'var(--surface-subtle)' }}
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-rose-500">
+                    <AlertTriangle className="w-4 h-4" />
+                    Risk Considerations
+                  </div>
+                  <ul className="space-y-2">
+                    {contradictingClaims.map((item, i) => (
+                      <li key={i} className="text-xs text-[var(--text-secondary)]">
+                        <p className="leading-relaxed">{sanitizePublicCopy(item.claim)}</p>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
-          </div>
+          )}
 
           {/* Consensus Audit Verdict */}
           <div
-            className="rounded-2xl p-4 border space-y-1.5"
+            className="rounded-2xl p-4 space-y-1.5"
             style={{
               background: 'var(--accent-soft)',
-              borderColor: 'var(--accent-border)',
             }}
           >
             <div className="flex items-center justify-between gap-2">

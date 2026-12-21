@@ -130,10 +130,10 @@ export function sanitizePublicCopy(raw: string): string {
   return raw
     .replace(/\bbivariate\s+dixon[\s-]+coles\b/gi, 'Matchday Goal Index')
     .replace(/\bdixon[\s-]+coles\s+poisson\s+engine\b/gi, 'Matchday Goal Index')
-    .replace(/\bdixon[\s-]+coles\s+qa\s+check\b/gi, 'Market Quality Audit')
-    .replace(/\bdixon[\s-]+coles\s+calibration\b/gi, 'goal-tempo calibration')
-    .replace(/\bdixon[\s-]+coles\b/gi, 'scoring-tempo')
-    .replace(/\bpoisson\s+value\s+screening\b/gi, 'expected-value screening')
+    .replace(/\bdixon[\s-]+coles\s+qa\s+check\b/gi, 'Quality Review')
+    .replace(/\bdixon[\s-]+coles\s+calibration\b/gi, 'scoring calibration')
+    .replace(/\bdixon[\s-]+coles\b/gi, 'goal tempo')
+    .replace(/\bpoisson\s+value\s+screening\b/gi, 'matchday screening')
     .replace(/\bpoisson\b/gi, 'goal-rate')
     .replace(/\bbivariate\b/gi, 'joint-scoring')
     .replace(/λH\s*=/gi, 'Home xG ')
@@ -141,20 +141,22 @@ export function sanitizePublicCopy(raw: string): string {
     .replace(/\bλH\b/gi, 'Home xG')
     .replace(/\bλA\b/gi, 'Away xG')
     .replace(/λ/g, 'xG')
-    .replace(/\b12\s+agents?\b/gi, 'multi-desk consensus')
-    .replace(/\b11\s+agents?\b/gi, 'senior analysts')
-    .replace(/\bagents\b/gi, 'analysts')
-    .replace(/\bagent\b/gi, 'analyst')
-    .replace(/\bcritics\b/gi, 'risk reviewers')
-    .replace(/\bcritic\b/gi, 'risk review')
-    .replace(/\(fair\s+model\)/gi, '')
+    .replace(/\b\d+\s+agents?\b/gi, 'matchday review')
+    .replace(/\bagents\b/gi, 'reviewers')
+    .replace(/\bagent\b/gi, 'reviewer')
+    .replace(/\bcritics\b/gi, 'risk checks')
+    .replace(/\bcritic\b/gi, 'risk check')
+    .replace(/\s*\(fair\s+model\)/gi, '')
     .replace(/\bfootball-data\.org\b/gi, 'Matchday Data')
-    .replace(/\bguarantees?\b/gi, 'probability')
-    .replace(/\bguaranteed\b/gi, 'statistically favored')
-    .replace(/\bsure\b/gi, 'high-confidence')
-    .replace(/\bcertainty\b/gi, 'probability')
-    .replace(/\bcertainly\b/gi, 'likely')
-    .replace(/\bcertain\b/gi, 'projected')
+    .replace(/\b1\.44\s*[–-]\s*2\.(?:20|25)\b/gi, 'selected range')
+    .replace(/\bcoupons?\b/gi, 'multi-picks')
+    .replace(/\bvouchers?\b/gi, 'selections')
+    .replace(/\bbooking\s+research\s+skill\b/gi, 'match review')
+    .replace(/\bpost-mortem\b/gi, 'match review')
+    .replace(/\bguaranteed\s+win\b/gi, 'strong lean')
+    .replace(/\bguaranteed\b/gi, 'favored')
+    .replace(/\bguarantees?\b/gi, 'high probability')
+    .replace(/\s+[—–]\s+/g, ', ')
     .replace(/\s{2,}/g, ' ')
     .trim();
 }
@@ -170,14 +172,14 @@ export function teamInitials(name: string): string {
   return `${words[0][0]}${words[1][0]}`.toUpperCase();
 }
 
-// Strict no-green team crest palette
+// Strict no-green borderless team crest palette
 const CREST_PALETTE = [
-  'bg-blue-500/15 text-blue-600 dark:text-blue-300 border-blue-500/30',
-  'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border-indigo-500/30',
-  'bg-violet-500/15 text-violet-600 dark:text-violet-300 border-violet-500/30',
-  'bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/30',
-  'bg-amber-500/15 text-amber-600 dark:text-amber-300 border-amber-500/30',
-  'bg-sky-500/15 text-sky-600 dark:text-sky-300 border-sky-500/30',
+  'bg-blue-500/15 text-blue-600 dark:text-blue-300',
+  'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300',
+  'bg-violet-500/15 text-violet-600 dark:text-violet-300',
+  'bg-rose-500/15 text-rose-600 dark:text-rose-300',
+  'bg-amber-500/15 text-amber-600 dark:text-amber-300',
+  'bg-sky-500/15 text-sky-600 dark:text-sky-300',
 ];
 
 export function teamBadgeClasses(name: string): string {

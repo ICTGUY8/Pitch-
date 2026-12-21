@@ -1,9 +1,10 @@
-export type PitchTheme = 'frost-sky' | 'midnight' | 'obsidian-gold';
+export type PitchTheme = 'frost-sky' | 'midnight' | 'panther-black';
 export type PitchAccent = 'blue' | 'violet' | 'rose' | 'amber' | 'teal';
 
 export type MarketType = 'OVER_2_5' | 'BTTS_YES';
 export type VerificationStatus = 'PENDING_REVIEW' | 'VERIFIED' | 'REJECTED';
 export type SettlementStatus = 'PENDING' | 'WON' | 'LOST' | 'VOID' | 'POSTPONED' | 'UNVERIFIED';
+export type CardSettlementType = 'YELLOW' | 'SECOND_YELLOW' | 'RED' | 'NONE';
 export type RiskRating = 'LOW' | 'MEDIUM' | 'HIGH' | 'ELEVATED';
 export type ProviderStatus = 'CONNECTED' | 'MISSING_KEY' | 'ERROR' | 'UNTESTED';
 
@@ -25,6 +26,17 @@ export interface SourcedClaim {
   source: string;
 }
 
+export interface ProviderOptions {
+  streaming?: boolean;
+  sendConversationIdHeader?: boolean;
+  conversationIdHeaderName?: string;
+  customHeaders?: Record<string, string>;
+  temperature?: number;
+  maxTokens?: number;
+  enableThinking?: boolean | null;
+  manualModels?: string[];
+}
+
 export interface ProviderConfig {
   id: string;
   providerType: ProviderType;
@@ -41,6 +53,7 @@ export interface ProviderConfig {
   lastLatencyMs: number;
   failureCount: number;
   lastError?: string | null;
+  providerOptions?: ProviderOptions;
   createdAt: string;
   updatedAt: string;
 }
@@ -68,7 +81,7 @@ export interface AiAgentConfig {
   id: string;
   agentCode: string;
   name: string;
-  roleGroup: 'COORDINATOR' | 'RESEARCHER' | 'SPECIALIST' | 'CRITIC' | 'JUDGE';
+  roleGroup: 'COORDINATOR' | 'RESEARCHER' | 'SPECIALIST' | 'CRITIC' | 'JUDGE' | 'POST_MORTEM';
   roleDescription: string;
   enabled: boolean;
   assignedModelId: string;
@@ -153,8 +166,59 @@ export interface MatchPrediction {
   actualAwayGoals?: number | null;
   homeCrestUrl?: string | null;
   awayCrestUrl?: string | null;
+  publishedBeforeKickoff?: boolean;
+  publishedAtIso?: string | null;
+  wasRetroactiveReplay?: boolean;
+  appliedThreshold?: number;
+  thresholdMargin?: number;
+  isAboveThreshold?: boolean;
+  scorelineGrid?: number[][];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PlayerCardPrediction {
+  id: string;
+  fixtureId: string;
+  homeTeam: string;
+  awayTeam: string;
+  competition: string;
+  kickoffIso: string;
+  matchDateUtc3: string;
+  playerName: string;
+  playerTeam: string;
+  position: string;
+  confirmedStarter: boolean;
+  refereeName?: string | null;
+  bookingAngle: string;
+  bookingProbability?: number;
+  confidenceScore?: number;
+  criticPasses?: number;
+  criticCount?: number;
+  verdictSummary?: string;
+  supportingClaims?: SourcedClaim[];
+  contradictingClaims?: SourcedClaim[];
+  appliedThreshold?: number;
+  thresholdMargin?: number;
+  isAboveThreshold?: boolean;
+  rejectionReason?: string | null;
+  homeCrestUrl?: string | null;
+  awayCrestUrl?: string | null;
+  verificationStatus: VerificationStatus;
+  settlementStatus: SettlementStatus;
+  settledCardType?: CardSettlementType | null;
+  publishedBeforeKickoff?: boolean;
+  publishedAtIso?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AppErrorState {
+  title: string;
+  message: string;
+  recoveryHint?: string;
+  technicalDetails?: string;
+  retryLabel?: string;
 }
 
 export interface CombinationSelection {
@@ -170,7 +234,8 @@ export interface CombinationSelection {
 
 export interface OddsCombination {
   id: string;
-  targetGroup: '3' | '5' | '10' | '20' | string;
+  targetGroup: '2' | '3' | '5' | '10' | '20' | string;
+  combinationKind?: 'STANDARD' | 'SPECIAL';
   rangeGroup: string;
   combinedOdds: number;
   jointProbability: number;
@@ -211,6 +276,7 @@ export interface AgentTaskRecord {
 export interface PipelineSettings {
   over25Threshold: number;
   bttsThreshold: number;
+  cardsThreshold?: number;
   scheduleTimeUtc3: string;
   automationEnabled: boolean;
   activeModelVersion: string;
@@ -218,6 +284,60 @@ export interface PipelineSettings {
   lastSettlementIso: string | null;
   nextScheduledRunIso: string;
   coverageNote: string;
+  postMortemProviderId?: string | null;
+  postMortemModelId?: string | null;
+  autoTuneThresholdsEnabled?: boolean;
+}
+
+export type PostMortemMarket = MarketType | 'PLAYER_CARD';
+
+export interface PostMortemLesson {
+  id: string;
+  market: PostMortemMarket;
+  outcomeType: 'WIN_SIGNAL' | 'LOSS_WARNING';
+  summary: string;
+  sourcePredictionId?: string;
+  modelUsed: string;
+  createdAt: string;
+}
+
+export interface ThresholdCalibrationEvent {
+  id: string;
+  market: PostMortemMarket;
+  previousThreshold: number;
+  newThreshold: number;
+  winningSampleCount: number;
+  losingSampleCount: number;
+  winningAvgProb: number;
+  rationale: string;
+  createdAt: string;
+}
+
+export interface PostMortemState {
+  lastAnalyzedIso: string | null;
+  analyzedPredictionIds: string[];
+  over25WinSignals: string[];
+  over25LossWarnings: string[];
+  bttsWinSignals: string[];
+  bttsLossWarnings: string[];
+  cardsWinSignals?: string[];
+  cardsLossWarnings?: string[];
+  lessons: PostMortemLesson[];
+  calibrationHistory: ThresholdCalibrationEvent[];
+  lastSummary: string | null;
+}
+
+export interface EncryptedVaultEnvelope {
+  version: number;
+  alg: 'aes-256-gcm';
+  kdf: 'scrypt';
+  salt: string;
+  iv: string;
+  tag: string;
+  ct: string;
+  providerCount: number;
+  customProviderCount: number;
+  updatedAt: string;
 }
 
 export interface PerformanceSummary {
@@ -241,11 +361,19 @@ export interface PerformanceSummary {
   maxDrawdownPercent: number;
   settledCombinations: number;
   wonCombinations: number;
+  matchSettledCount?: number;
+  matchWonCount?: number;
+  matchLostCount?: number;
+  cardSettledCount?: number;
+  cardWonCount?: number;
+  cardLostCount?: number;
+  cardHitRate?: number;
 }
 
 export interface PublicDashboardPayload {
   fixtures: FootballFixture[];
   predictions: MatchPrediction[];
+  cardPredictions?: PlayerCardPrediction[];
   combinations: OddsCombination[];
   performance: PerformanceSummary;
   metadata: {
@@ -269,8 +397,11 @@ export interface AdminDashboardPayload {
   agentTasks: AgentTaskRecord[];
   fixturesCount: number;
   predictionsCount: number;
+  cardPredictionsCount?: number;
   combinationsCount: number;
   adminSecretPath: string;
   hasCustomPasscode?: boolean;
   passcodeUpdatedAt?: string | null;
+  postMortem?: PostMortemState;
+  storedProviderKeysCount?: number;
 }

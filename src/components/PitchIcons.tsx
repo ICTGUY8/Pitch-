@@ -173,7 +173,7 @@ export const TacticalShieldIcon: React.FC<IconProps> = ({ className = 'w-4 h-4' 
 );
 
 /**
- * Precision radar/telemetry dial icon for Obsidian Gold / Theme selector.
+ * Precision radar/telemetry dial icon for Panther Black / Theme selector.
  */
 export const PrecisionGemIcon: React.FC<IconProps> = ({ className = 'w-4 h-4' }) => (
   <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
@@ -188,6 +188,51 @@ export const PrecisionGemIcon: React.FC<IconProps> = ({ className = 'w-4 h-4' })
       stroke="currentColor"
       strokeOpacity="0.6"
       strokeWidth="1.4"
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
+/**
+ * Geometric crown/diamond emblem for Special above-threshold accumulator tab.
+ */
+export const SpecialPickIcon: React.FC<IconProps> = ({ className = 'w-4 h-4' }) => (
+  <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    <path
+      d="M3.5 17.5L5.5 7.5L9.8 11.4L12 5.5L14.2 11.4L18.5 7.5L20.5 17.5H3.5Z"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M5 20H19"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
+/**
+ * Angled referee booking card emblem for Player Cards tab.
+ */
+export const PlayerCardIcon: React.FC<IconProps> = ({ className = 'w-4 h-4' }) => (
+  <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    <rect
+      x="6.5"
+      y="4"
+      width="11"
+      height="15.5"
+      rx="2"
+      transform="rotate(-9 12 11.75)"
+      stroke="currentColor"
+      strokeWidth="1.8"
+    />
+    <path
+      d="M11 8.5L13 14.5"
+      stroke="currentColor"
+      strokeOpacity="0.35"
+      strokeWidth="1.5"
       strokeLinecap="round"
     />
   </svg>

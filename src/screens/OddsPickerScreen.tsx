@@ -6,7 +6,7 @@ import {
   formatLocalTime,
   getLocalDateKey,
 } from '../utils/formatting';
-import { generateCombinations } from '../engine/oddsCombinationEngine';
+import { MULTI_PICK_TIERS, getTierName } from '../utils/tierLabels';
 import { CouponTicketIcon } from '../components/PitchIcons';
 import { TeamCrestBadge } from '../components/TeamCrestBadge';
 
@@ -15,34 +15,21 @@ interface OddsPickerScreenProps {
   loading: boolean;
 }
 
-const TARGET_OPTIONS: Array<{
-  id: '3' | '5' | '10' | '20';
-  title: string;
-  tag: string;
-  subtitle: string;
-  defaultLegs: number;
-}> = [
-  { id: '3', title: '3x', tag: 'Compact', subtitle: '2–3 tight legs · Core value', defaultLegs: 3 },
-  { id: '5', title: '5x', tag: 'Balanced', subtitle: '3–4 legs · Mid multiplier', defaultLegs: 4 },
-  { id: '10', title: '10x', tag: 'Multi-League', subtitle: '4–5 legs · Broad spread', defaultLegs: 5 },
-  { id: '20', title: '20x', tag: 'Extended', subtitle: '5–7 legs · Full card', defaultLegs: 6 },
-];
-
 function riskBadgeStyle(rating: OddsCombination['riskRating']): string {
   switch (rating) {
     case 'LOW':
-      return 'bg-blue-500/15 text-blue-600 dark:text-blue-300 border-blue-500/30';
+      return 'bg-blue-500/15 text-blue-600 dark:text-blue-300';
     case 'MEDIUM':
-      return 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30';
+      return 'bg-amber-500/15 text-amber-700 dark:text-amber-300';
     case 'HIGH':
-      return 'bg-violet-500/15 text-violet-600 dark:text-violet-300 border-violet-500/30';
+      return 'bg-violet-500/15 text-violet-600 dark:text-violet-300';
     default:
-      return 'bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/30';
+      return 'bg-rose-500/15 text-rose-600 dark:text-rose-300';
   }
 }
 
 export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loading }) => {
-  const [selectedTarget, setSelectedTarget] = useState<'3' | '5' | '10' | '20'>('3');
+  const [selectedTier, setSelectedTier] = useState<string>('3');
   const todayLocalStr = useMemo(() => getLocalDateKey(), []);
 
   const predictionById = useMemo(() => {
@@ -63,12 +50,19 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
     return map;
   }, [data]);
 
+  // Strictly consume server-generated combinations (zero client-side engine or odds bounds)
   const localCombinations = useMemo<OddsCombination[]>(() => {
     if (!data) return [];
     const minKickoffMs = Date.now() - 3 * 3_600_000;
 
-    const serverLocalSlips = data.combinations.filter((combo) => {
-      if (combo.settlementStatus !== 'PENDING' || combo.selections.length === 0) return false;
+    return data.combinations.filter((combo) => {
+      if (
+        combo.combinationKind === 'SPECIAL' ||
+        combo.settlementStatus !== 'PENDING' ||
+        combo.selections.length === 0
+      ) {
+        return false;
+      }
       return combo.selections.every((sel) => {
         const localDay = formatLocalDate(sel.kickoffIso);
         const koMs = Date.parse(sel.kickoffIso);
@@ -77,111 +71,77 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
         return matchesDay && stillActive;
       });
     });
-
-    if (serverLocalSlips.length > 0) return serverLocalSlips;
-
-    const todayVerifiedPending = data.predictions.filter((p) => {
-      if (p.verificationStatus !== 'VERIFIED' || p.settlementStatus !== 'PENDING') return false;
-      const localDay = formatLocalDate(p.kickoffIso);
-      const koMs = Date.parse(p.kickoffIso);
-      return localDay === todayLocalStr && (!Number.isFinite(koMs) || koMs >= minKickoffMs);
-    });
-
-    if (todayVerifiedPending.length < 2) return [];
-    return generateCombinations(todayVerifiedPending);
   }, [data, todayLocalStr]);
 
   const countByTier = useMemo(() => {
-    const counts: Record<'3' | '5' | '10' | '20', number> = {
-      '3': 0,
-      '5': 0,
-      '10': 0,
-      '20': 0,
-    };
+    const counts: Record<string, number> = { '3': 0, '5': 0, '10': 0, '20': 0 };
     for (const c of localCombinations) {
-      if (
-        c.targetGroup === '3' ||
-        c.targetGroup === '5' ||
-        c.targetGroup === '10' ||
-        c.targetGroup === '20'
-      ) {
-        counts[c.targetGroup]++;
-      }
+      const key = String(c.targetGroup);
+      if (key in counts) counts[key]++;
     }
     return counts;
   }, [localCombinations]);
 
-  const matchingCombinations = useMemo<OddsCombination[]>(() => {
-    const targetNum = Number(selectedTarget);
-    const exact = localCombinations.filter((c) => c.targetGroup === selectedTarget);
-    if (exact.length > 0) return exact;
+  const matchingCombinations = useMemo<OddsCombination[]>(
+    () => localCombinations.filter((c) => String(c.targetGroup) === selectedTier),
+    [localCombinations, selectedTier]
+  );
 
-    return localCombinations
-      .filter((c) => Math.abs(c.combinedOdds - targetNum) <= targetNum * 0.45)
-      .sort((a, b) => Math.abs(a.combinedOdds - targetNum) - Math.abs(b.combinedOdds - targetNum));
-  }, [localCombinations, selectedTarget]);
-
-  const showcaseCombo = matchingCombinations[0] ?? localCombinations[0] ?? null;
+  const showcaseCombo = matchingCombinations[0] ?? null;
   const activeMeta =
-    TARGET_OPTIONS.find((t) => t.id === selectedTarget) ?? TARGET_OPTIONS[0];
-  const visualLegs = showcaseCombo?.selectionCount ?? activeMeta.defaultLegs;
+    MULTI_PICK_TIERS.find((t) => t.id === selectedTier) ?? MULTI_PICK_TIERS[0];
+
   const jointProbPct = showcaseCombo
     ? Math.round(showcaseCombo.jointProbability * 1000) / 10
-    : Math.max(8, Math.round(100 / Number(selectedTarget)));
+    : 0;
   const ringCircumference = 2 * Math.PI * 50;
-  const ringOffset = ringCircumference * (1 - Math.min(92, Math.max(12, jointProbPct)) / 100);
+  const ringOffset = showcaseCombo
+    ? ringCircumference * (1 - Math.min(92, Math.max(8, jointProbPct)) / 100)
+    : ringCircumference;
 
-  // Orbital trajectory node coordinates around SVG center
+  // Honest orbital node coordinates: only show odds when a real server slip exists
   const legNodes = useMemo(() => {
-    const count = Math.min(7, Math.max(2, visualLegs));
-    return Array.from({ length: count }).map((_, idx) => {
+    if (!showcaseCombo) return [];
+    const count = Math.min(7, showcaseCombo.selections.length);
+    return showcaseCombo.selections.slice(0, count).map((sel, idx) => {
       const angle = (idx / count) * Math.PI * 2 - Math.PI / 2;
-      const rx = 114;
-      const ry = 76;
       return {
-        x: 160 + Math.cos(angle) * rx,
-        y: 108 + Math.sin(angle) * ry,
-        label: showcaseCombo?.selections[idx]?.decimalOdds.toFixed(2) || (1.52 + idx * 0.08).toFixed(2),
+        x: 160 + Math.cos(angle) * 114,
+        y: 108 + Math.sin(angle) * 76,
+        label: sel.decimalOdds.toFixed(2),
       };
     });
-  }, [visualLegs, showcaseCombo]);
+  }, [showcaseCombo]);
 
   return (
     <div className="space-y-6">
-      {/* Borderless Accumulator Desk Hero Section with Motion Graphics & iOS Glass Blur Bubbles */}
-      <section className="pitch-hero-surface pitch-tactical-grid rounded-3xl p-5 sm:p-7 overflow-hidden relative">
+      <section className="pitch-hero-surface rounded-3xl p-5 sm:p-7 overflow-hidden relative">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
-          {/* Left Lead & Translucent iOS Squircle Glass Blur Multiplier Bubbles */}
           <div className="lg:col-span-7 space-y-5">
             <div className="space-y-2.5">
               <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--accent)]">
                 <CouponTicketIcon className="w-4 h-4 shrink-0" />
-                <span>
-                  {formatLocalDateReadable(todayLocalStr)} · Structured Accumulator Slips
-                </span>
+                <span>{formatLocalDateReadable(todayLocalStr)}</span>
               </div>
 
               <h1 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-[var(--text-primary)] leading-[1.08]">
-                Accumulator Ticket Desk
+                Multi-Picks
               </h1>
 
               <p className="text-sm sm:text-[15px] text-[var(--text-secondary)] max-w-xl leading-relaxed">
-                Multi-leg goal vouchers built exclusively from today&apos;s verified 1.44–2.20
-                single-market picks. Strictly one market leg per fixture to minimize cross-market
-                correlation.
+                Curated matchday groupings built from verified fixtures, with one pick per match.
               </p>
             </div>
 
-            {/* Translucent iOS Squircle Glass Blur Bubbles (Borderless with specular sheen) */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              {TARGET_OPTIONS.map((opt) => {
-                const active = selectedTarget === opt.id;
-                const tierCount = countByTier[opt.id];
+              {MULTI_PICK_TIERS.map((opt) => {
+                const active = selectedTier === opt.id;
+                const tierCount = countByTier[opt.id] ?? 0;
                 return (
                   <button
                     key={opt.id}
                     type="button"
-                    onClick={() => setSelectedTarget(opt.id)}
+                    onClick={() => setSelectedTier(opt.id)}
                     className={`pitch-ios-bubble p-4 min-h-[44px] text-left cursor-pointer overflow-hidden ${
                       active ? 'pitch-ios-bubble-active -translate-y-1' : 'opacity-90 hover:opacity-100'
                     }`}
@@ -191,35 +151,15 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
                         : 'var(--surface-subtle)',
                     }}
                   >
-                    {/* Top specular liquid glass highlight */}
-                    <span
-                      aria-hidden="true"
-                      className="pointer-events-none absolute inset-x-3 top-0 h-px rounded-full"
-                      style={{
-                        background:
-                          'linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.65) 50%, transparent 100%)',
-                      }}
-                    />
-
                     <div className="flex items-center justify-between gap-1">
-                      <span className="font-mono-num text-xl font-extrabold text-[var(--accent)]">
-                        {opt.title}
+                      <span className="font-display text-base font-extrabold text-[var(--accent)]">
+                        {opt.name}
                       </span>
-                      <span
-                        className="px-2 py-0.5 rounded-full text-[10px] font-mono-num font-bold text-[var(--text-primary)] backdrop-blur-md"
-                        style={{
-                          background: active
-                            ? 'rgba(var(--accent-rgb), 0.24)'
-                            : 'var(--card-bg)',
-                        }}
-                      >
-                        {loading ? '·' : `${tierCount}`}
+                      <span className="text-[11px] font-mono-num font-bold text-[var(--text-muted)]">
+                        {loading ? '' : `${tierCount}`}
                       </span>
                     </div>
-                    <div className="text-[11px] font-bold text-[var(--text-primary)] mt-1.5">
-                      {opt.tag}
-                    </div>
-                    <div className="text-[10px] text-[var(--text-muted)] leading-snug mt-0.5">
+                    <div className="text-[10.5px] text-[var(--text-muted)] leading-snug mt-1.5">
                       {opt.subtitle}
                     </div>
                   </button>
@@ -228,28 +168,16 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
             </div>
           </div>
 
-          {/* Right Code-Driven Accumulator Trajectory & Multiplier Motion Stage (Borderless) */}
           <div className="lg:col-span-5 flex items-center justify-center">
             <div
-              className="w-full max-w-md rounded-3xl p-5 shadow-lg relative overflow-hidden"
+              className="w-full max-w-md rounded-2xl p-5 shadow-md relative overflow-hidden"
               style={{ background: 'var(--surface-inset)' }}
             >
-              {/* Soft Ambient Radial Glow */}
-              <div
-                aria-hidden="true"
-                className="absolute inset-0 pointer-events-none opacity-45"
-                style={{
-                  background:
-                    'radial-gradient(circle at 50% 48%, rgba(var(--accent-rgb), 0.24) 0%, transparent 68%)',
-                }}
-              />
-
-              {/* Animated SVG Leg Network & Multiplier Core */}
-              <div className="relative pitch-anim-float">
+              <div className="relative">
                 <svg
                   viewBox="0 0 320 216"
                   className="w-full h-auto"
-                  aria-label="Animated multi-leg accumulator constellation graphic"
+                  aria-label="Multi-pick group overview graphic"
                 >
                   <defs>
                     <linearGradient id="accumRingGrad" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -258,7 +186,6 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
                     </linearGradient>
                   </defs>
 
-                  {/* Rotating outer orbital stadium ellipse */}
                   <ellipse
                     cx="160"
                     cy="108"
@@ -266,12 +193,11 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
                     ry="76"
                     fill="none"
                     stroke="var(--accent)"
-                    strokeOpacity="0.22"
+                    strokeOpacity="0.20"
                     strokeWidth="1.5"
                     strokeDasharray="5 7"
                   />
 
-                  {/* Animated connecting leg trajectories from center hub to each leg node */}
                   {legNodes.map((node, i) => {
                     const ctrlX = (160 + node.x) / 2 + (i % 2 === 0 ? 12 : -12);
                     const ctrlY = (108 + node.y) / 2 - 10;
@@ -293,21 +219,7 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
                           strokeLinecap="round"
                           className="pitch-anim-dash"
                         />
-                        {/* Leg Node Pulse Beacon */}
-                        <circle
-                          cx={node.x}
-                          cy={node.y}
-                          r="13"
-                          fill="var(--accent)"
-                          fillOpacity="0.16"
-                          className="pitch-anim-beacon"
-                        />
-                        <circle
-                          cx={node.x}
-                          cy={node.y}
-                          r="7.5"
-                          fill="var(--card-bg)"
-                        />
+                        <circle cx={node.x} cy={node.y} r="10" fill="var(--card-bg)" />
                         <text
                           x={node.x}
                           y={node.y + 3}
@@ -323,20 +235,6 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
                     );
                   })}
 
-                  {/* Rotating outer dial ring around center multiplier */}
-                  <circle
-                    cx="160"
-                    cy="108"
-                    r="58"
-                    fill="none"
-                    stroke="var(--accent)"
-                    strokeOpacity="0.25"
-                    strokeWidth="1.5"
-                    strokeDasharray="4 6"
-                    className="pitch-anim-orbit"
-                  />
-
-                  {/* Center Joint Calibration Ring */}
                   <circle
                     cx="160"
                     cy="108"
@@ -345,43 +243,45 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
                     stroke="var(--ring-track)"
                     strokeWidth="6"
                   />
-                  <circle
-                    cx="160"
-                    cy="108"
-                    r="50"
-                    fill="none"
-                    stroke="url(#accumRingGrad)"
-                    strokeWidth="6"
-                    strokeLinecap="round"
-                    strokeDasharray={ringCircumference}
-                    strokeDashoffset={ringOffset}
-                    transform="rotate(-90 160 108)"
-                    style={{ transition: 'stroke-dashoffset 600ms cubic-bezier(0.22, 1, 0.36, 1)' }}
-                  />
+                  {showcaseCombo && (
+                    <circle
+                      cx="160"
+                      cy="108"
+                      r="50"
+                      fill="none"
+                      stroke="url(#accumRingGrad)"
+                      strokeWidth="6"
+                      strokeLinecap="round"
+                      strokeDasharray={ringCircumference}
+                      strokeDashoffset={ringOffset}
+                      transform="rotate(-90 160 108)"
+                      style={{ transition: 'stroke-dashoffset 600ms cubic-bezier(0.22, 1, 0.36, 1)' }}
+                    />
+                  )}
 
                   <text
                     x="160"
                     y="104"
                     textAnchor="middle"
                     fill="var(--text-primary)"
-                    fontSize="21"
+                    fontSize={showcaseCombo ? '20' : '15'}
                     fontWeight="800"
                     fontFamily="JetBrains Mono, monospace"
                   >
-                    {showcaseCombo
-                      ? `${showcaseCombo.combinedOdds.toFixed(2)}x`
-                      : `${selectedTarget}.0x`}
+                    {showcaseCombo ? showcaseCombo.combinedOdds.toFixed(2) : activeMeta.name}
                   </text>
                   <text
                     x="160"
                     y="122"
                     textAnchor="middle"
-                    fill="var(--accent)"
-                    fontSize="9.5"
+                    fill={showcaseCombo ? 'var(--accent)' : 'var(--text-muted)'}
+                    fontSize="9"
                     fontWeight="700"
                     fontFamily="JetBrains Mono, monospace"
                   >
-                    {visualLegs} LEGS · {jointProbPct}%
+                    {showcaseCombo
+                      ? `${showcaseCombo.selectionCount} PICKS, ${jointProbPct}%`
+                      : 'NO ACTIVE GROUP'}
                   </text>
                 </svg>
               </div>
@@ -390,7 +290,6 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
         </div>
       </section>
 
-      {/* Loading Skeletons */}
       {loading && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {Array.from({ length: 2 }).map((_, i) => (
@@ -403,50 +302,46 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
         </div>
       )}
 
-      {/* Clean Empty State */}
       {!loading && matchingCombinations.length === 0 && (
         <div className="pitch-glass-card rounded-3xl p-10 text-center space-y-2.5">
           <div
-            className="w-11 h-11 rounded-2xl mx-auto flex items-center justify-center border border-[var(--accent-border)]"
+            className="w-11 h-11 rounded-2xl mx-auto flex items-center justify-center"
             style={{ background: 'var(--accent-soft)' }}
           >
             <CouponTicketIcon className="w-5 h-5 text-[var(--accent)]" />
           </div>
           <h2 className="font-display font-bold text-lg text-[var(--text-primary)]">
-            No {selectedTarget}x ticket available on today&apos;s local slate
+            No {activeMeta.name.toLowerCase()} group posted today
           </h2>
           <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto">
-            Assembling a {selectedTarget}x voucher requires multiple verified 1.44–2.20 legs on the
-            same local matchday slate. Select another multiplier tier or revisit after the next
-            fixture update.
+            Try another group above or check back once the next matchday slate is published.
           </p>
         </div>
       )}
 
-      {/* Clean Buttonless Editorial Voucher Tickets */}
       {!loading && matchingCombinations.length > 0 && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           {matchingCombinations.map((combo, slipIdx) => {
             const serial = String(slipIdx + 1).padStart(2, '0');
             const jointPct = Math.round(combo.jointProbability * 1000) / 10;
+            const tierLabel = getTierName(combo.targetGroup, 'STANDARD');
             return (
               <article
                 key={combo.id}
                 className="pitch-glass-card pitch-animate-up rounded-3xl overflow-hidden flex flex-col justify-between"
               >
-                {/* Recessed Top Voucher Stub */}
                 <div
-                  className="p-5 pb-4 border-b border-[var(--border-subtle)]"
+                  className="p-5 pb-4"
                   style={{ background: 'var(--surface-inset)' }}
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono-num text-[11px] font-extrabold tracking-widest uppercase text-[var(--accent)]">
-                          SLIP #{serial} · {combo.targetGroup}X TIER
+                          {tierLabel} #{serial}
                         </span>
                         <span
-                          className={`px-2 py-0.5 rounded-md border text-[10px] font-bold uppercase tracking-wider ${riskBadgeStyle(
+                          className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md ${riskBadgeStyle(
                             combo.riskRating
                           )}`}
                         >
@@ -454,7 +349,7 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
                         </span>
                       </div>
                       <div className="font-mono-num text-3xl font-extrabold text-[var(--text-primary)]">
-                        {combo.combinedOdds.toFixed(2)}x{' '}
+                        {combo.combinedOdds.toFixed(2)}{' '}
                         <span className="text-sm font-semibold text-[var(--text-muted)]">
                           Combined
                         </span>
@@ -469,13 +364,12 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
                         {jointPct.toFixed(1)}%
                       </div>
                       <div className="text-[10px] font-mono-num text-[var(--text-muted)]">
-                        {combo.selectionCount} Legs
+                        {combo.selectionCount} Picks
                       </div>
                     </div>
                   </div>
                 </div>
 
-                {/* Matchday Leg Stack */}
                 <div className="p-5 space-y-2.5 flex-1">
                   {combo.selections.map((sel, idx) => {
                     const pred = predictionById.get(sel.predictionId);
@@ -487,7 +381,7 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
                     return (
                       <div
                         key={`${combo.id}_${idx}`}
-                        className="rounded-2xl px-3.5 py-3 border border-[var(--border-subtle)] flex items-center justify-between gap-3"
+                        className="rounded-xl px-3.5 py-3 flex items-center justify-between gap-3"
                         style={{ background: 'var(--surface-subtle)' }}
                       >
                         <div className="flex items-center gap-3 min-w-0">
@@ -527,11 +421,6 @@ export const OddsPickerScreen: React.FC<OddsPickerScreenProps> = ({ data, loadin
                       </div>
                     );
                   })}
-                </div>
-
-                {/* Clean Perforated Bottom Edge (Zero bookmaker/source text) */}
-                <div className="px-5 pb-4">
-                  <div className="pitch-coupon-divider pt-1" />
                 </div>
               </article>
             );

@@ -49,11 +49,11 @@ export const MatchCard: React.FC<MatchCardProps> = ({ prediction, onSelect }) =>
     <button
       type="button"
       onClick={() => onSelect(prediction)}
-      className="pitch-dossier-card pitch-animate-up w-full text-left rounded-2xl overflow-hidden cursor-pointer group focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
+      className="pitch-dossier-card pitch-animate-up w-full text-left rounded-2xl overflow-hidden cursor-pointer group focus:outline-none"
     >
       {/* Top Broadcast Meta Strip */}
       <div
-        className="px-4 py-2.5 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 text-[11px]"
+        className="px-4 py-2.5 flex items-center justify-between gap-2 text-[11px]"
         style={{ background: 'var(--surface-inset)' }}
       >
         <div className="flex items-center gap-2 min-w-0 font-mono-num text-[var(--text-muted)]">
@@ -130,9 +130,9 @@ export const MatchCard: React.FC<MatchCardProps> = ({ prediction, onSelect }) =>
           </div>
         </div>
 
-        {/* Perforated Odds & Model Calibration Ticket Stub */}
+        {/* Odds & Model Calibration Ticket Stub */}
         <div
-          className="w-[106px] sm:w-[116px] shrink-0 border-l border-dashed border-[var(--border-subtle)] p-3 flex flex-col items-center justify-between text-center"
+          className="w-[106px] sm:w-[116px] shrink-0 p-3 flex flex-col items-center justify-between text-center"
           style={{ background: 'var(--surface-subtle)' }}
         >
           <div className="w-full">
@@ -152,12 +152,12 @@ export const MatchCard: React.FC<MatchCardProps> = ({ prediction, onSelect }) =>
       </div>
 
       {/* Bottom Analytical Synopsis & Action Row */}
-      <div className="px-4 py-2.5 border-t border-[var(--border-subtle)] flex items-center justify-between gap-3">
+      <div className="px-4 py-2.5 flex items-center justify-between gap-3">
         <p className="text-[11.5px] leading-snug text-[var(--text-secondary)] truncate">
           {sanitizePublicCopy(prediction.shortReason)}
         </p>
         <span className="inline-flex items-center gap-0.5 text-[11px] font-bold text-[var(--accent)] shrink-0 group-hover:translate-x-0.5 transition-transform">
-          Dossier
+          Details
           <ChevronRight className="w-3.5 h-3.5" />
         </span>
       </div>
@@ -167,7 +167,7 @@ export const MatchCard: React.FC<MatchCardProps> = ({ prediction, onSelect }) =>
 
 export const MatchCardSkeleton: React.FC = () => (
   <div className="pitch-glass-card rounded-2xl overflow-hidden">
-    <div className="px-4 py-2.5 border-b border-[var(--border-subtle)] flex justify-between">
+    <div className="px-4 py-2.5 flex justify-between" style={{ background: 'var(--surface-inset)' }}>
       <div className="h-3.5 w-32 rounded pitch-skeleton" />
       <div className="h-3.5 w-14 rounded pitch-skeleton" />
     </div>
@@ -182,7 +182,7 @@ export const MatchCardSkeleton: React.FC = () => (
           <div className="h-4 w-32 rounded pitch-skeleton" />
         </div>
       </div>
-      <div className="w-[106px] border-l border-dashed border-[var(--border-subtle)] p-3 flex flex-col items-center justify-center gap-2">
+      <div className="w-[106px] p-3 flex flex-col items-center justify-center gap-2" style={{ background: 'var(--surface-subtle)' }}>
         <div className="h-5 w-14 rounded pitch-skeleton" />
         <div className="h-11 w-11 rounded-full pitch-skeleton" />
       </div>

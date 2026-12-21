@@ -85,8 +85,8 @@ function paintMedallionCanvas(
     ctx.fillText(comp.code, cx, 248);
   }
 
-  // Bottom fixture pill on medallion
-  const pillText = count > 0 ? `${count} LIVE TODAY` : comp.code;
+  // Bottom fixture label on medallion
+  const pillText = count > 0 ? `${count} TODAY` : comp.code;
   const pillBg =
     count > 0
       ? comp.accentHex
@@ -150,6 +150,16 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
   const competitionsRef = useRef(competitions);
   competitionsRef.current = competitions;
 
+  const matchCountsRef = useRef(matchCountByCode);
+  matchCountsRef.current = matchCountByCode;
+
+  const sceneSyncRef = useRef<(() => void) | null>(null);
+  const compKey = useMemo(() => competitions.map((c) => c.code).join(','), [competitions]);
+  const countsKey = useMemo(
+    () => competitions.map((c) => `${c.code}:${matchCountByCode[c.code] || 0}`).join(','),
+    [competitions, matchCountByCode]
+  );
+
   useEffect(() => {
     if (!selectedCompetitionCode) return;
     const found = competitions.findIndex((c) => c.code === selectedCompetitionCode);
@@ -188,25 +198,11 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
     const container = containerRef.current;
     if (!canvas || !container) return;
 
-    const isSoftwareGl = (() => {
-      try {
-        const probe = document.createElement('canvas').getContext('webgl2');
-        if (!probe) return true;
-        const ext = probe.getExtension('WEBGL_debug_renderer_info');
-        const param = ext ? ext.UNMASKED_RENDERER_WEBGL : probe.RENDERER;
-        const gpu = String(probe.getParameter(param) || '');
-        probe.getExtension('WEBGL_lose_context')?.loseContext();
-        return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
-      } catch {
-        return true;
-      }
-    })();
-
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
         canvas,
-        antialias: !isSoftwareGl,
+        antialias: true,
         alpha: true,
         powerPreference: 'high-performance',
       });
@@ -214,6 +210,19 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
       setFallbackMode(true);
       return;
     }
+
+    const isSoftwareGl = (() => {
+      try {
+        const gl = renderer.getContext();
+        if (!gl) return true;
+        const ext = gl.getExtension('WEBGL_debug_renderer_info');
+        const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+        const gpu = String(gl.getParameter(param) || '');
+        return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+      } catch {
+        return true;
+      }
+    })();
 
     const onContextLost = (e: Event) => {
       e.preventDefault();
@@ -282,7 +291,7 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
     scene.add(stadiumGroup);
 
     const metalColor =
-      activeTheme === 'obsidian-gold' ? 0xd4a64a : isDarkTheme ? 0x64748b : 0x94a3b8;
+      activeTheme === 'panther-black' ? 0x71717a : isDarkTheme ? 0x64748b : 0x94a3b8;
 
     const outerRingGeo = new THREE.TorusGeometry(4.1, 0.05, 20, 120);
     outerRingGeo.rotateX(Math.PI / 2);
@@ -301,9 +310,9 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
     const innerRingMat = new THREE.MeshStandardMaterial({
       color: new THREE.Color(computedAccent),
       emissive: new THREE.Color(computedAccent),
-      emissiveIntensity: isDarkTheme ? 0.55 : 0.22,
+      emissiveIntensity: 0,
       metalness: 0.72,
-      roughness: 0.28,
+      roughness: 0.34,
     });
     const innerRingMesh = new THREE.Mesh(innerRingGeo, innerRingMat);
     stadiumGroup.add(innerRingMesh);
@@ -313,7 +322,7 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
     // Instanced Perimeter Floodlight Pillars (36 radial ticks)
     const tickGeo = new THREE.BoxGeometry(0.038, 0.14, 0.12);
     const tickMat = new THREE.MeshStandardMaterial({
-      color: activeTheme === 'obsidian-gold' ? 0xfbbf24 : 0xcbd5e1,
+      color: activeTheme === 'panther-black' ? 0xd4d4d8 : 0xcbd5e1,
       metalness: 0.9,
       roughness: 0.2,
     });
@@ -351,11 +360,11 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
     const stageRimGeo = new THREE.TorusGeometry(1.21, 0.032, 14, 64);
     stageRimGeo.rotateX(Math.PI / 2);
     const stageRimMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(competitions[0]?.accentHex || computedAccent),
-      emissive: new THREE.Color(competitions[0]?.accentHex || computedAccent),
-      emissiveIntensity: 0.65,
+      color: new THREE.Color(competitionsRef.current[0]?.accentHex || computedAccent),
+      emissive: new THREE.Color(competitionsRef.current[0]?.accentHex || computedAccent),
+      emissiveIntensity: 0,
       metalness: 0.86,
-      roughness: 0.2,
+      roughness: 0.24,
     });
     const stageRimMesh = new THREE.Mesh(stageRimGeo, stageRimMat);
     stageRimMesh.position.y = -0.94;
@@ -375,10 +384,11 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
     playerStage.add(leftPillar, rightPillar);
 
     // Preload 3D Player Textures cleanly via TextureLoader
+    const mountCompetitions = competitionsRef.current;
     const maxAniso = isSoftwareGl ? 1 : Math.min(8, renderer.capabilities.getMaxAnisotropy());
     const texLoader = new THREE.TextureLoader();
     const playerTextureByUrl = new Map<string, THREE.Texture>();
-    const uniquePlayerUrls = Array.from(new Set(competitions.map((c) => c.playerVisualUrl)));
+    const uniquePlayerUrls = Array.from(new Set(mountCompetitions.map((c) => c.playerVisualUrl)));
     uniquePlayerUrls.forEach((url) => {
       const tex = texLoader.load(url);
       tex.colorSpace = THREE.SRGBColorSpace;
@@ -388,7 +398,7 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
     });
 
     const playerCardGeo = new THREE.PlaneGeometry(1.66, 2.2);
-    const initialComp = competitions[0];
+    const initialComp = mountCompetitions[0];
     const playerCardMat = new THREE.MeshStandardMaterial({
       map: initialComp ? playerTextureByUrl.get(initialComp.playerVisualUrl) ?? null : null,
       roughness: 0.34,
@@ -424,7 +434,7 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
     disposableMaterials.push(plinthMat, stageRimMat, pillarMat, playerCardMat, playerBackMat);
 
     // 12 Orbital Medallions with Real Official League Crests
-    const count = competitions.length;
+    const count = mountCompetitions.length;
     const discGeo = new THREE.CylinderGeometry(0.56, 0.56, 0.08, 40);
     discGeo.rotateX(Math.PI / 2);
     const rimGeo = new THREE.TorusGeometry(0.57, 0.042, 14, 48);
@@ -443,7 +453,9 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
       comp: CompetitionOrbitMeta;
       group: THREE.Group;
       rimMat: THREE.MeshStandardMaterial;
+      texCtx: CanvasRenderingContext2D;
       faceTexture: THREE.CanvasTexture;
+      crestImg: HTMLImageElement | null;
       baseAngle: number;
     }
 
@@ -466,15 +478,15 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
     stageCrestGroup.add(stageCrestBacking, stageCrestFace, stageCrestRim);
     playerStage.add(stageCrestGroup);
 
-    competitions.forEach((comp, idx) => {
+    mountCompetitions.forEach((comp, idx) => {
       const group = new THREE.Group();
       const rimColor = new THREE.Color(comp.accentHex);
       const rimMat = new THREE.MeshStandardMaterial({
         color: rimColor,
         emissive: rimColor,
-        emissiveIntensity: 0.22,
+        emissiveIntensity: 0,
         metalness: 0.86,
-        roughness: 0.22,
+        roughness: 0.26,
       });
       disposableMaterials.push(rimMat);
 
@@ -485,7 +497,7 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
       texCanvas.width = 512;
       texCanvas.height = 512;
       const texCtx = texCanvas.getContext('2d')!;
-      paintMedallionCanvas(texCtx, comp, matchCountByCode[comp.code] || 0, isDarkTheme);
+      paintMedallionCanvas(texCtx, comp, matchCountsRef.current[comp.code] || 0, isDarkTheme);
 
       const tex = new THREE.CanvasTexture(texCanvas);
       tex.colorSpace = THREE.SRGBColorSpace;
@@ -518,31 +530,74 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
         stageCrestMat.needsUpdate = true;
       }
 
+      const node: MedallionNode = {
+        index: idx,
+        comp,
+        group,
+        rimMat,
+        texCtx,
+        faceTexture: tex,
+        crestImg: null,
+        baseAngle: (idx / count) * Math.PI * 2,
+      };
+      medallions.push(node);
+
       // Async load real official competition emblem onto medallion canvas
       const img = new Image();
       img.crossOrigin = 'anonymous';
       img.onload = () => {
         if (isDisposed) return;
+        node.crestImg = img;
+        const darkNow = (document.documentElement.getAttribute('data-theme') || 'frost-sky') !== 'frost-sky';
         paintMedallionCanvas(
           texCtx,
-          comp,
-          matchCountByCode[comp.code] || 0,
-          isDarkTheme,
+          node.comp,
+          matchCountsRef.current[node.comp.code] || 0,
+          darkNow,
           img
         );
         tex.needsUpdate = true;
       };
       img.src = comp.crestUrl;
-
-      medallions.push({
-        index: idx,
-        comp,
-        group,
-        rimMat,
-        faceTexture: tex,
-        baseAngle: (idx / count) * Math.PI * 2,
-      });
     });
+
+    // In-place sync for polling count updates and theme/accent switches (never tears down WebGL)
+    sceneSyncRef.current = () => {
+      if (isDisposed) return;
+      const curTheme = document.documentElement.getAttribute('data-theme') || 'frost-sky';
+      const darkNow = curTheme !== 'frost-sky';
+      const styles = getComputedStyle(document.documentElement);
+      const nextAccent = styles.getPropertyValue('--accent').trim() || '#2563eb';
+      const nextBright = styles.getPropertyValue('--accent-bright').trim() || '#60a5fa';
+
+      hemiLight.color.setHex(darkNow ? 0xdbeafe : 0xffffff);
+      hemiLight.groundColor.setHex(darkNow ? 0x0f172a : 0xcbd5e1);
+      hemiLight.intensity = darkNow ? 0.75 : 1.0;
+      keyLight.intensity = darkNow ? 1.85 : 1.55;
+      rimLight.color.set(nextBright);
+      rimLight.intensity = darkNow ? 16 : 9;
+      frontSpot.color.set(nextAccent);
+      frontSpot.intensity = darkNow ? 12 : 7;
+
+      const nextMetal = curTheme === 'panther-black' ? 0x71717a : darkNow ? 0x64748b : 0x94a3b8;
+      outerRingMat.color.setHex(nextMetal);
+      pillarMat.color.setHex(nextMetal);
+      tickMat.color.setHex(curTheme === 'panther-black' ? 0xd4d4d8 : 0xcbd5e1);
+      plinthMat.color.setHex(darkNow ? 0x0f172a : 0x1e293b);
+      discBaseMat.color.setHex(darkNow ? 0x0f172a : 0xe2e8f0);
+      innerRingMat.color.set(nextAccent);
+
+      medallions.forEach((node) => {
+        paintMedallionCanvas(
+          node.texCtx,
+          node.comp,
+          matchCountsRef.current[node.comp.code] || 0,
+          darkNow,
+          node.crestImg
+        );
+        node.faceTexture.needsUpdate = true;
+      });
+    };
 
     // Raycasting & Pointer Parallax Interaction
     const raycaster = new THREE.Raycaster();
@@ -746,7 +801,7 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
           node.group.scale.setScalar(nextScale);
           node.group.lookAt(camera.position.x, node.group.position.y + 0.35, camera.position.z);
 
-          node.rimMat.emissiveIntensity = isSpotlight ? 0.72 : isHovered ? 0.48 : 0.14;
+          node.rimMat.emissiveIntensity = 0;
         });
 
         renderer.render(scene, camera);
@@ -767,6 +822,7 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
 
     return () => {
       isDisposed = true;
+      sceneSyncRef.current = null;
       cancelAnimationFrame(animId);
       clearTimeout(animId);
       canvas.removeEventListener('pointermove', handlePointerMove);
@@ -783,7 +839,11 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
       envTarget.dispose();
       renderer.dispose();
     };
-  }, [competitions, matchCountByCode, themeKey]);
+  }, [compKey]);
+
+  useEffect(() => {
+    sceneSyncRef.current?.();
+  }, [countsKey, themeKey]);
 
   const activeComp = competitions[spotlightIndex] || competitions[0];
   const activeCount = activeComp ? matchCountByCode[activeComp.code] || 0 : 0;
@@ -904,8 +964,8 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <span
-              className="px-2 py-0.5 rounded-md font-mono-num text-xs font-extrabold text-white shrink-0"
-              style={{ backgroundColor: activeComp?.accentHex || 'var(--accent)' }}
+              className="font-mono-num text-xs font-extrabold shrink-0"
+              style={{ color: activeComp?.accentHex || 'var(--accent)' }}
             >
               {activeComp?.code}
             </span>
@@ -976,7 +1036,7 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
                   </div>
                   <div className="text-[9.5px] text-[var(--text-muted)] truncate leading-tight">
                     {liveCount > 0
-                      ? `${liveCount} live`
+                      ? `${liveCount} scheduled`
                       : comp.shortName.replace('UEFA ', '').replace('FIFA ', '')}
                   </div>
                 </div>

@@ -40,6 +40,9 @@ export function buildDefaultSettings(): PipelineSettings {
     nextScheduledRunIso: computeNextMidnightUtc3Iso(),
     coverageNote:
       'Covers premier domestic divisions and continental tournaments using calibrated expected-goals modeling, multi-source injury scouting, and live market pricing.',
+    postMortemProviderId: null,
+    postMortemModelId: null,
+    autoTuneThresholdsEnabled: true,
   };
 }
 
@@ -362,6 +365,33 @@ export function buildDefaultAgents(): AiAgentConfig[] {
       desc: 'Validates multi-leg accumulator risk ratings across 3, 5, 10, and 20 target tiers.',
       model: 'gemini_25_flash',
       fallback: 'gemini_35_flash_lite',
+    },
+    {
+      id: 'agent_13',
+      code: 'AGENT_13',
+      name: 'Loss Post-Mortem Analyst',
+      roleGroup: 'POST_MORTEM',
+      desc: 'Dissects settled losing picks to identify failure patterns, trap lines, and critic blind spots.',
+      model: 'gemini_4_hydrogen',
+      fallback: 'gemini_35_flash_lite',
+    },
+    {
+      id: 'agent_14',
+      code: 'AGENT_14',
+      name: 'Winner Pattern Analyst',
+      roleGroup: 'POST_MORTEM',
+      desc: 'Audits settled winning picks to capture what researchers, specialists, critics, and judges did right.',
+      model: 'gemini_4_hydrogen',
+      fallback: 'gemini_35_flash_lite',
+    },
+    {
+      id: 'agent_15',
+      code: 'AGENT_15',
+      name: 'Threshold & Strategy Calibrator',
+      roleGroup: 'POST_MORTEM',
+      desc: 'Recalibrates default Over 2.5 and BTTS thresholds strictly from winning games and distributes active lessons.',
+      model: 'gemini_35_flash_lite',
+      fallback: 'gemini_25_flash',
     },
   ];
 

@@ -1,17 +1,19 @@
 import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { Clock, FilterX, Loader2 } from 'lucide-react';
-import type { MatchPrediction, PublicDashboardPayload } from '../types/pitch';
+import type { MatchPrediction, PlayerCardPrediction, PublicDashboardPayload } from '../types/pitch';
 import {
   formatLocalDate,
   formatLocalDateReadable,
   formatLocalDateTime,
+  formatLocalTime,
   getLocalDateKey,
   sanitizePublicCopy,
 } from '../utils/formatting';
 import { MatchCard, MatchCardSkeleton } from '../components/MatchCard';
+import { TeamCrestBadge } from '../components/TeamCrestBadge';
 import {
-  CouponTicketIcon,
   MatchdayPitchIcon,
+  PlayerCardIcon,
   TacticalShieldIcon,
 } from '../components/PitchIcons';
 const ThreeCompetitionOrbitHero = lazy(() => import('../components/ThreeCompetitionOrbitHero').then((module) => ({ default: module.ThreeCompetitionOrbitHero }))); 
@@ -19,18 +21,21 @@ import {
   matchesCompetitionFilter,
   parseTrackedCompetitions,
 } from '../data/competitionCatalog';
+import type { PublicTabId } from '../components/StadiumBackdrop';
 
 interface PublicTodayScreenProps {
   data: PublicDashboardPayload | null;
   loading: boolean;
   onSelectPrediction: (pred: MatchPrediction) => void;
-  onNavigateTab: (tab: 'today' | 'over25' | 'btts' | 'odds' | 'results') => void;
+  onSelectCard: (card: PlayerCardPrediction) => void;
+  onNavigateTab: (tab: PublicTabId) => void;
 }
 
 export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
   data,
   loading,
   onSelectPrediction,
+  onSelectCard,
   onNavigateTab,
 }) => {
   const [selectedCompetitionCode, setSelectedCompetitionCode] = useState<string | null>(null);
@@ -56,6 +61,30 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
       })
       .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
   }, [data, todayLocalStr]);
+
+  const upcomingPredictions = useMemo(() => {
+    if (!data) return [];
+    return data.predictions
+      .filter((p) => {
+        if (p.verificationStatus !== 'VERIFIED' || p.settlementStatus !== 'PENDING') return false;
+        const localDay = formatLocalDate(p.kickoffIso);
+        return Boolean(localDay && localDay > todayLocalStr);
+      })
+      .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
+  }, [data, todayLocalStr]);
+
+  const featuredCards = useMemo(() => {
+    const minKickoffMs = Date.now() - 3 * 3_600_000;
+    return (data?.cardPredictions ?? [])
+      .filter((c) => {
+        if (c.verificationStatus !== 'VERIFIED' || !c.confirmedStarter) return false;
+        if (c.settlementStatus !== 'PENDING') return false;
+        const koMs = Date.parse(c.kickoffIso);
+        return !Number.isFinite(koMs) || koMs >= minKickoffMs;
+      })
+      .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso))
+      .slice(0, 4);
+  }, [data?.cardPredictions]);
 
   const parsedCompetitions = useMemo(
     () => parseTrackedCompetitions(data?.metadata?.supportedLeagues),
@@ -106,7 +135,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
             <div className="space-y-3">
               <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--accent)]">
                 <TacticalShieldIcon className="w-4 h-4 shrink-0" />
-                <span>{formatLocalDateReadable(todayLocalStr)} · Corridor 1.44 – 2.20</span>
+                <span>{formatLocalDateReadable(todayLocalStr)}</span>
               </div>
 
               <h1 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-[var(--text-primary)] leading-[1.08]">
@@ -115,52 +144,39 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
               </h1>
 
               <p className="text-sm sm:text-[15px] text-[var(--text-secondary)] leading-relaxed max-w-xl">
-                Thoughtful football insights for matchday. Explore goal projections, market context and verified picks, all in one place.
+                Thoughtful football insights for matchday. Explore goal projections, player booking notes, and verified results in one calm place.
               </p>
             </div>
 
-            {/* Key Desk Metrics (Borderless) */}
-            <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
-              <div
-                className="rounded-2xl px-3.5 py-3 shadow-xs"
-                style={{ background: 'var(--surface-subtle)' }}
-              >
+            {/* Key Metrics (Borderless and background-free; third slot intentionally left empty) */}
+            <div className="grid grid-cols-3 gap-4 sm:gap-6 items-start">
+              <div className="py-1">
                 <div className="text-[11px] font-semibold text-[var(--text-muted)]">
                   Today&apos;s Picks
                 </div>
-                <div className="font-mono-num text-xl sm:text-2xl font-extrabold text-[var(--text-primary)] mt-0.5">
-                  {loading ? '—' : todayPredictions.length}
+                <div className="font-mono-num text-3xl sm:text-4xl font-extrabold text-[var(--text-primary)] leading-tight mt-1">
+                  {loading ? (
+                    <span className="inline-block h-8 w-10 rounded-lg pitch-skeleton align-middle" aria-label="Loading count" />
+                  ) : (
+                    todayPredictions.length
+                  )}
                 </div>
               </div>
 
               <button
                 type="button"
                 onClick={() => onNavigateTab('results')}
-                className="rounded-2xl px-3.5 py-3 min-h-[44px] shadow-xs text-left hover:opacity-90 transition-opacity cursor-pointer"
-                style={{ background: 'var(--surface-subtle)' }}
+                className="py-1 min-h-[44px] text-left hover:opacity-80 transition-opacity cursor-pointer"
               >
                 <div className="text-[11px] font-semibold text-[var(--text-muted)]">Hit Rate</div>
-                <div className="font-mono-num text-xl sm:text-2xl font-extrabold text-[var(--accent)] mt-0.5">
+                <div className="font-mono-num text-3xl sm:text-4xl font-extrabold text-[var(--accent)] leading-tight mt-1">
                   {data && data.performance.settledCount > 0
                     ? `${data.performance.hitRatePercent}%`
                     : 'Ledger'}
                 </div>
               </button>
 
-              <button
-                type="button"
-                onClick={() => onNavigateTab('odds')}
-                className="rounded-2xl px-3.5 py-3 min-h-[44px] shadow-xs text-left transition-transform hover:-translate-y-0.5 cursor-pointer"
-                style={{ background: 'var(--accent-soft)' }}
-              >
-                <div className="text-[11px] font-bold text-[var(--accent)] flex items-center gap-1">
-                  <CouponTicketIcon className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">Coupons</span>
-                </div>
-                <div className="font-mono-num text-xs sm:text-sm font-extrabold text-[var(--text-primary)] mt-1.5">
-                  3x · 5x · 10x · 20x
-                </div>
-              </button>
+              <div aria-hidden="true" />
             </div>
 
             {/* Schedule & Local Clock Metadata (Borderless) */}
@@ -195,14 +211,14 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
       </section>
 
       <div className="matchday-section-heading">
-        <div><span className="section-eyebrow">THE MATCHDAY DESK</span><h2>Today’s selections</h2><p>Explore the fixtures that made the shortlist.</p></div>
-        <span className="section-count">{loading ? 'Updating' : `${visiblePredictions.length} ${visiblePredictions.length === 1 ? 'selection' : 'selections'}`}</span>
+        <div><span className="section-eyebrow">TODAY&apos;S BOARD</span><h2>Today&apos;s selections</h2><p>Explore the fixtures that made the shortlist.</p></div>
+        <span className="section-count font-mono-num">{loading ? 'Updating' : `${visiblePredictions.length} ${visiblePredictions.length === 1 ? 'selection' : 'selections'}`}</span>
       </div>
 
       {/* Active League Filter Indicator */}
       {activeFilterMeta && (
         <div
-          className="rounded-2xl px-4 py-3 border border-[var(--accent-border)] flex flex-wrap items-center justify-between gap-3"
+          className="rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
           style={{ background: 'var(--accent-soft)' }}
         >
           <div className="text-xs font-semibold text-[var(--text-primary)]">
@@ -214,7 +230,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
           <button
             type="button"
             onClick={() => setSelectedCompetitionCode(null)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border border-[var(--accent-border)] text-[var(--accent)] hover:opacity-85 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold text-[var(--accent)] hover:opacity-85 cursor-pointer"
             style={{ background: 'var(--card-bg)' }}
           >
             <FilterX className="w-3.5 h-3.5" />
@@ -235,20 +251,19 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
       {/* Live Screening Banner When Pipeline Is Refreshing */}
       {!loading && leagueGroups.length === 0 && data?.metadata?.pipelineUpdating && (
         <div className="space-y-4">
-          <div className="pitch-glass-card rounded-3xl p-6 sm:p-8 flex flex-col sm:flex-row items-center gap-4 border border-[var(--accent-border)]">
+          <div className="pitch-glass-card rounded-3xl p-6 sm:p-8 flex flex-col sm:flex-row items-center gap-4">
             <div
-              className="w-12 h-12 rounded-2xl shrink-0 flex items-center justify-center border border-[var(--accent-border)]"
+              className="w-12 h-12 rounded-2xl shrink-0 flex items-center justify-center"
               style={{ background: 'var(--accent-soft)' }}
             >
               <Loader2 className="w-6 h-6 text-[var(--accent)] animate-spin" />
             </div>
             <div className="text-center sm:text-left space-y-1">
               <h2 className="font-display font-bold text-lg text-[var(--text-primary)]">
-                Matchday Desk Updating…
+                Matchday board updating...
               </h2>
               <p className="text-sm text-[var(--text-secondary)]">
-                Scoring today&apos;s fixture schedule, syncing live bookmaker odds, and running
-                independent risk checks. Qualified selections will populate shortly.
+                Reviewing today&apos;s fixtures and latest matchday updates. Selections will appear shortly.
               </p>
             </div>
           </div>
@@ -264,30 +279,30 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
       {!loading && leagueGroups.length === 0 && !data?.metadata?.pipelineUpdating && (
         <div className="pitch-glass-card rounded-3xl p-8 sm:p-12 text-center space-y-3">
           <div
-            className="w-12 h-12 rounded-2xl mx-auto flex items-center justify-center border border-[var(--accent-border)]"
+            className="w-12 h-12 rounded-2xl mx-auto flex items-center justify-center"
             style={{ background: 'var(--accent-soft)' }}
           >
             <MatchdayPitchIcon className="w-6 h-6 text-[var(--accent)]" />
           </div>
           <h2 className="font-display font-bold text-lg text-[var(--text-primary)]">
             {activeFilterMeta
-              ? `No Active Qualifying Picks in ${activeFilterMeta.shortName} Today`
+              ? `No Active Picks in ${activeFilterMeta.shortName} Today`
               : !data ? 'Matchday data is unavailable' : 'No qualifying selections yet'}
           </h2>
           <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto leading-relaxed">
             {activeFilterMeta
-              ? 'Switch back to all competitions or inspect settled outcomes in the ledger while new fixtures clear the 1.44–2.20 pricing corridor.'
-              : !data ? 'We couldn’t load the matchday desk right now. Please check your connection and try again shortly.' : 'Selections will appear here when today’s fixtures meet the model and verification criteria. Check back later or explore another market.'}
+              ? 'Switch back to all competitions or check recent outcomes in the results archive.'
+              : !data ? 'We could not load today’s fixtures right now. Please check your connection and try again shortly.' : 'Selections will appear here once today’s fixtures are reviewed and ready. Check back later or explore another tab.'}
           </p>
           <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
             {activeFilterMeta && (
               <button
                 type="button"
                 onClick={() => setSelectedCompetitionCode(null)}
-                className="inline-flex items-center gap-2 px-5 min-h-[44px] rounded-xl text-xs font-bold border border-[var(--accent-border)] text-[var(--accent)] cursor-pointer"
+                className="inline-flex items-center gap-2 px-5 min-h-[44px] rounded-xl text-xs font-bold text-[var(--accent)] cursor-pointer"
                 style={{ background: 'var(--accent-soft)' }}
               >
-                View All 12 Competitions
+                View All Competitions
               </button>
             )}
             {data && data.performance.settledCount > 0 && (
@@ -317,7 +332,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
                 {league}
               </h2>
               <span className="font-mono-num text-xs font-semibold text-[var(--text-muted)]">
-                {picks.length} {picks.length === 1 ? 'dossier' : 'dossiers'}
+                {picks.length} {picks.length === 1 ? 'pick' : 'picks'}
               </span>
             </div>
 
@@ -328,6 +343,84 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
             </div>
           </section>
         ))}
+
+      {/* Upcoming Shortlist (ensures every shortlisted pre-kickoff pick is visible before it settles) */}
+      {!loading && upcomingPredictions.length > 0 && (
+        <section className="space-y-3 pt-2">
+          <div className="flex items-center justify-between px-1">
+            <h2 className="font-display font-bold text-base sm:text-lg text-[var(--text-primary)] flex items-center gap-2.5">
+              <span className="w-1.5 h-5 rounded-full" style={{ background: 'var(--accent-bright)' }} />
+              Upcoming Shortlist
+            </h2>
+            <span className="font-mono-num text-xs font-semibold text-[var(--text-muted)]">
+              {upcomingPredictions.length} scheduled ahead
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {upcomingPredictions.map((pred) => (
+              <MatchCard key={pred.id} prediction={pred} onSelect={onSelectPrediction} />
+            ))}
+          </div>
+        </section>
+      )}
+      {/* Featured Player Cards (shown only when verified lineups/research exist) */}
+      {!loading && featuredCards.length > 0 && (
+        <section className="space-y-3 pt-2">
+          <div className="flex items-center justify-between px-1">
+            <h2 className="font-display font-bold text-base sm:text-lg text-[var(--text-primary)] flex items-center gap-2.5">
+              <PlayerCardIcon className="w-4 h-4 text-[var(--accent)]" />
+              Featured Player Cards
+            </h2>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('cards')}
+              className="text-xs font-semibold text-[var(--accent)] hover:opacity-80 cursor-pointer"
+            >
+              View all cards
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {featuredCards.map((card) => (
+              <button
+                key={card.id}
+                type="button"
+                onClick={() => onSelectCard(card)}
+                className="pitch-glass-card rounded-2xl p-4 sm:p-5 text-left transition-transform hover:-translate-y-0.5 cursor-pointer space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="flex items-center -space-x-2 shrink-0">
+                      <TeamCrestBadge teamName={card.homeTeam} crestUrl={card.homeCrestUrl} size="sm" />
+                      <TeamCrestBadge teamName={card.awayTeam} crestUrl={card.awayCrestUrl} size="sm" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
+                        {card.playerName}
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)] truncate">
+                        {card.playerTeam} · {card.homeTeam} vs {card.awayTeam}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0 font-mono-num">
+                    <div className="text-[11px] font-semibold text-[var(--accent)]">
+                      {formatLocalTime(card.kickoffIso)}
+                    </div>
+                    {typeof card.criticPasses === 'number' && (
+                      <div className="text-[10px] font-medium text-[var(--text-muted)] mt-0.5">
+                        {card.criticPasses}/{card.criticCount ?? 10} checks
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <p className="text-xs text-[var(--text-secondary)] line-clamp-2 leading-relaxed">
+                  {sanitizePublicCopy(card.bookingAngle)}
+                </p>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 };

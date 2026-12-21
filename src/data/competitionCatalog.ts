@@ -1,4 +1,4 @@
-import { SUPPORTED_FREE_COMPETITIONS } from './defaultCatalogs';
+import { SUPPORTED_FREE_COMPETITIONS } from './publicCompetitions';
 import playerEnglandUrl from '../assets/images/player_3d_england_1797550397886.jpg';
 import playerSpainEuropeUrl from '../assets/images/player_3d_spain_europe_1797550400246.jpg';
 import playerGermanyNetherlandsUrl from '../assets/images/player_3d_germany_netherlands_1797550398304.jpg';

@@ -117,9 +117,71 @@
         "updatedAt"
       ]
     },
+    "PublicCardPrediction": {
+      "title": "PublicCardPrediction",
+      "description": "Verified player to-be-booked prediction record synced by the owner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "fixtureId": { "type": "string", "maxLength": 128 },
+        "homeTeam": { "type": "string", "maxLength": 128 },
+        "awayTeam": { "type": "string", "maxLength": 128 },
+        "competition": { "type": "string", "maxLength": 128 },
+        "kickoffIso": { "type": "string", "maxLength": 64 },
+        "matchDateUtc3": { "type": "string", "maxLength": 32 },
+        "playerName": { "type": "string", "maxLength": 128 },
+        "playerTeam": { "type": "string", "maxLength": 128 },
+        "position": { "type": "string", "maxLength": 64 },
+        "confirmedStarter": { "type": "boolean" },
+        "refereeName": { "type": "string", "maxLength": 128 },
+        "bookingAngle": { "type": "string", "maxLength": 600 },
+        "bookingProbability": { "type": "number" },
+        "confidenceScore": { "type": "number" },
+        "criticPasses": { "type": "number" },
+        "criticCount": { "type": "number" },
+        "verdictSummary": { "type": "string", "maxLength": 600 },
+        "supportingClaims": { "type": "array" },
+        "contradictingClaims": { "type": "array" },
+        "appliedThreshold": { "type": "number" },
+        "thresholdMargin": { "type": "number" },
+        "isAboveThreshold": { "type": "boolean" },
+        "homeCrestUrl": { "type": "string", "maxLength": 512 },
+        "awayCrestUrl": { "type": "string", "maxLength": 512 },
+        "verificationStatus": { "type": "string", "enum": ["VERIFIED"] },
+        "settlementStatus": {
+          "type": "string",
+          "enum": ["PENDING", "WON", "LOST", "VOID", "POSTPONED", "UNVERIFIED"]
+        },
+        "settledCardType": { "type": "string", "enum": ["YELLOW", "SECOND_YELLOW", "RED", "NONE"] },
+        "publishedBeforeKickoff": { "type": "boolean" },
+        "publishedAtIso": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "syncedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": [
+        "id",
+        "fixtureId",
+        "homeTeam",
+        "awayTeam",
+        "competition",
+        "kickoffIso",
+        "playerName",
+        "playerTeam",
+        "position",
+        "confirmedStarter",
+        "bookingAngle",
+        "verificationStatus",
+        "settlementStatus",
+        "ownerUid",
+        "syncedAt",
+        "updatedAt"
+      ]
+    },
     "PublicCombination": {
       "title": "PublicCombination",
-      "description": "Structured multi-leg accumulator slip across 3x, 5x, 10x, and 20x targets.",
+      "description": "Structured multi-pick accumulator selection synced by the owner.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
@@ -167,12 +229,32 @@
         "activeModelVersion": { "type": "string", "maxLength": 64 },
         "syncedAtIso": { "type": "string", "maxLength": 64 },
         "predictionsCount": { "type": "number" },
+        "cardPredictionsCount": { "type": "number" },
         "settledCount": { "type": "number" },
         "combinationsCount": { "type": "number" },
         "ownerUid": { "type": "string", "maxLength": 128 },
         "syncedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["coverageNote", "syncedAtIso", "ownerUid", "syncedAt"]
+    },
+    "OwnerVault": {
+      "title": "OwnerVault",
+      "description": "Owner-only encrypted ciphertext vault envelope.",
+      "type": "object",
+      "properties": {
+        "version": { "type": "number" },
+        "alg": { "type": "string" },
+        "kdf": { "type": "string" },
+        "salt": { "type": "string" },
+        "iv": { "type": "string" },
+        "tag": { "type": "string" },
+        "ct": { "type": "string" },
+        "providerCount": { "type": "number" },
+        "customProviderCount": { "type": "number" },
+        "updatedAt": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "syncedAt": { "type": "string", "format": "date-time" }
+      }
     },
     "ConnectionPing": {
       "title": "ConnectionPing",
@@ -216,13 +298,21 @@
       "schema": { "$ref": "#/entities/PublicPrediction" },
       "description": "Public verified matchday predictions and settled history."
     },
+    "/public_card_predictions/{cardId}": {
+      "schema": { "$ref": "#/entities/PublicCardPrediction" },
+      "description": "Public verified player card predictions."
+    },
     "/public_combinations/{combinationId}": {
       "schema": { "$ref": "#/entities/PublicCombination" },
-      "description": "Public accumulator slips (3x, 5x, 10x, 20x)."
+      "description": "Public multi-pick selections."
     },
     "/public_metadata/{docId}": {
       "schema": { "$ref": "#/entities/PublicMetadata" },
       "description": "Public desk metadata and last cloud sync marker."
+    },
+    "/owner_vault/{docId}": {
+      "schema": { "$ref": "#/entities/OwnerVault" },
+      "description": "Owner-only encrypted vault ciphertext."
     },
     "/test/{docId}": {
       "schema": { "$ref": "#/entities/ConnectionPing" },

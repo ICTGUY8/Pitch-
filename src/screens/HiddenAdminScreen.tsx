@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Brain,
   CheckCircle2,
   Cloud,
+  CloudDownload,
   CloudUpload,
   Cpu,
   Database,
@@ -15,32 +17,47 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Settings2,
   Shield,
   Sliders,
+  Sparkles,
+  TrendingUp,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
-import type { AdminDashboardPayload, ProviderConfig, ProviderType } from '../types/pitch';
+import type {
+  AdminDashboardPayload,
+  AppErrorState,
+  ProviderConfig,
+  ProviderOptions,
+  ProviderType,
+} from '../types/pitch';
 import {
   addAdminProviderApi,
+  addManualModelForProviderApi,
   autoSpreadAgentsApi,
   checkAdminSession,
   clearProviderOverrideApi,
   discoverModelsForProviderApi,
+  exportEncryptedVaultApi,
   fetchAdminState,
   fetchPublicDashboard,
   loginAdmin,
   logoutAdmin,
+  restoreEncryptedVaultApi,
   saveProviderConfigApi,
   testProviderConnectionApi,
   toggleModelInPoolApi,
   triggerAdminRunNowApi,
   triggerAdminSettleNowApi,
+  triggerPostMortemRunApi,
   updateAdminPasscodeApi,
   updateAgentAssignmentApi,
   updatePipelineSettingsApi,
 } from '../services/apiClient';
 import {
   OWNER_EMAIL,
+  loadOwnerVaultFromFirestore,
+  saveOwnerVaultToFirestore,
   signInOwnerWithGoogle,
   signOutOwner,
   subscribeOwnerAuth,
@@ -48,7 +65,9 @@ import {
   type CloudSyncSummary,
 } from '../services/firebase';
 import { formatLocalDateTime } from '../utils/formatting';
+import { parseFriendlyError } from '../utils/errorHelpers';
 import { TacticalShieldIcon } from '../components/PitchIcons';
+import { ErrorDialog, ErrorNotice } from '../components/ErrorDialog';
 
 const AI_PROVIDER_TYPES: Array<{ value: ProviderType; label: string; defaultEndpoint: string }> = [
   { value: 'OPENAI', label: 'OpenAI-compatible', defaultEndpoint: 'https://api.openai.com/v1' },
@@ -64,16 +83,31 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
   const [authenticated, setAuthenticated] = useState(false);
   const [hasCustomPasscodeHint, setHasCustomPasscodeHint] = useState(false);
   const [passphrase, setPassphrase] = useState('');
-  const [authError, setAuthError] = useState<string | null>(null);
+  const [rememberDevice, setRememberDevice] = useState(false);
+  const [authError, setAuthError] = useState<AppErrorState | null>(null);
+  const sessionPasscodeRef = useRef<string | null>(null);
 
   const [adminData, setAdminData] = useState<AdminDashboardPayload | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
+  const [errorModal, setErrorModal] = useState<{ state: AppErrorState; onRetry?: () => void } | null>(null);
   const [baseUrlAlertId, setBaseUrlAlertId] = useState<string | null>(null);
+
+  const showError = (err: unknown, context: string, onRetry?: () => void) => {
+    setErrorModal({
+      state: parseFriendlyError(err, context),
+      onRetry,
+    });
+  };
 
   // Ephemeral key/endpoint drafts (never persisted to browser storage)
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [endpointDrafts, setEndpointDrafts] = useState<Record<string, string>>({});
+  const [manualModelDrafts, setManualModelDrafts] = useState<Record<string, string>>({});
+  const [openOptionsId, setOpenOptionsId] = useState<string | null>(null);
+  const [optionsDrafts, setOptionsDrafts] = useState<Record<string, ProviderOptions>>({});
+  const [vaultPasscodeDraft, setVaultPasscodeDraft] = useState('');
+  const [lastVaultSyncIso, setLastVaultSyncIso] = useState<string | null>(null);
 
   // Passcode Management State
   const [currentPasscodeDraft, setCurrentPasscodeDraft] = useState('');
@@ -85,10 +119,21 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
   const [newProvName, setNewProvName] = useState('');
   const [newProvEndpoint, setNewProvEndpoint] = useState('');
   const [newProvKey, setNewProvKey] = useState('');
+  const [newProvStreaming, setNewProvStreaming] = useState(false);
+  const [newProvSendConvHeader, setNewProvSendConvHeader] = useState(false);
+  const [newProvConvHeaderName, setNewProvConvHeaderName] = useState('X-River-Conversation-Id');
+  const [newProvTemperature, setNewProvTemperature] = useState('0.7');
+  const [newProvMaxTokens, setNewProvMaxTokens] = useState('2048');
+  const [newProvEnableThinking, setNewProvEnableThinking] = useState<'omit' | 'false' | 'true'>('omit');
+  const [newProvManualModel, setNewProvManualModel] = useState('');
 
-  // Threshold local drafts
+  // Threshold & Post-Mortem local drafts
   const [over25Th, setOver25Th] = useState(0.52);
   const [bttsTh, setBttsTh] = useState(0.52);
+  const [cardsTh, setCardsTh] = useState(0.52);
+  const [pmProviderId, setPmProviderId] = useState<string>('');
+  const [pmModelId, setPmModelId] = useState<string>('');
+  const [autoTuneEnabled, setAutoTuneEnabled] = useState(true);
 
   // Owner Google Sign-In & Firestore Cloud Sync
   const [ownerUser, setOwnerUser] = useState<User | null>(null);
@@ -98,6 +143,10 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
     setAdminData(payload);
     setOver25Th(payload.settings.over25Threshold);
     setBttsTh(payload.settings.bttsThreshold);
+    setCardsTh(payload.settings.cardsThreshold ?? 0.52);
+    setPmProviderId(payload.settings.postMortemProviderId || '');
+    setPmModelId(payload.settings.postMortemModelId || '');
+    setAutoTuneEnabled(payload.settings.autoTuneThresholdsEnabled !== false);
     setHasCustomPasscodeHint(Boolean(payload.hasCustomPasscode));
   };
 
@@ -109,9 +158,34 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
       setCloudSyncSummary(summary);
       return summary;
     } catch (err) {
-      console.warn('Auto Firestore sync skipped:', err);
+      showError(err, 'Cloud sync interrupted', () => {
+        void pushCurrentPublicToCloud();
+      });
       return null;
     }
+  };
+
+  const autoBackupEncryptedVault = async (passcodeOverride?: string): Promise<boolean> => {
+    const activePass = (passcodeOverride ?? sessionPasscodeRef.current ?? '').trim();
+    if (!ownerUser || !activePass) return false;
+    try {
+      const envelope = await exportEncryptedVaultApi(activePass);
+      await saveOwnerVaultToFirestore(envelope);
+      setLastVaultSyncIso(envelope.updatedAt);
+      return true;
+    } catch (err) {
+      console.warn('Auto vault backup skipped:', err);
+      return false;
+    }
+  };
+
+  const tryRestoreVaultFromCloud = async (passcodeToUse: string): Promise<AdminDashboardPayload | null> => {
+    const envelope = await loadOwnerVaultFromFirestore();
+    if (!envelope) return null;
+    const restored = await restoreEncryptedVaultApi(passcodeToUse, envelope);
+    syncFromPayload(restored);
+    setLastVaultSyncIso(envelope.updatedAt);
+    return restored;
   };
 
   useEffect(() => {
@@ -139,24 +213,38 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
     e.preventDefault();
     setAuthError(null);
     setBusyAction('login');
+    const submittedPass = passphrase;
     try {
-      const res = await loginAdmin(passphrase);
+      const res = await loginAdmin(submittedPass, rememberDevice);
       if (!res.authenticated) {
-        setAuthError(res.error || 'Invalid owner passcode.');
+        setAuthError(parseFriendlyError(res.error || 'Invalid owner passcode.', 'Unable to unlock'));
         return;
       }
+      sessionPasscodeRef.current = submittedPass;
       setAuthenticated(true);
       setPassphrase('');
       const data = await fetchAdminState();
       syncFromPayload(data);
-    } catch {
-      setAuthError('Authentication request failed.');
+      // Auto-restore encrypted vault backup if container reset wiped stored provider keys
+      if (ownerUser && (data.storedProviderKeysCount ?? 0) === 0) {
+        try {
+          const restored = await tryRestoreVaultFromCloud(submittedPass);
+          if (restored) {
+            setBanner('Auto-restored encrypted API keys & custom providers from your owner vault backup.');
+          }
+        } catch {
+          // Non-blocking: passcode might differ from backup seal passcode
+        }
+      }
+    } catch (err) {
+      setAuthError(parseFriendlyError(err, 'Authentication failed'));
     } finally {
       setBusyAction(null);
     }
   };
 
   const handleLogout = async () => {
+    sessionPasscodeRef.current = null;
     await logoutAdmin();
     setAuthenticated(false);
     setAdminData(null);
@@ -237,7 +325,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
     if (!prov.vaultBearerRef) return null;
     return (
       <div
-        className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-[var(--border-subtle)] text-[10px] font-mono-num text-[var(--text-muted)]"
+        className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[10px] font-mono-num text-[var(--text-muted)]"
         style={{ background: 'var(--card-bg)' }}
         title="Opaque server-side credential reference. The actual secret is sealed with AES-256-GCM and never leaves the server."
       >
@@ -267,7 +355,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
         >
           <div className="flex items-center gap-3">
             <div
-              className="w-11 h-11 rounded-2xl flex items-center justify-center border border-[var(--accent-border)]"
+              className="w-11 h-11 rounded-2xl flex items-center justify-center"
               style={{ background: 'var(--accent-soft)' }}
             >
               <Lock className="w-5 h-5 text-[var(--accent)]" />
@@ -283,7 +371,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
           </div>
 
           <div
-            className="rounded-xl px-3.5 py-2.5 border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)] leading-relaxed"
+            className="rounded-xl px-3.5 py-2.5 text-[11px] text-[var(--text-secondary)] leading-relaxed"
             style={{ background: 'var(--surface-subtle)' }}
           >
             {hasCustomPasscodeHint
@@ -302,22 +390,34 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               placeholder="Enter owner passcode"
               required
               autoFocus
-              className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
+              className="w-full px-3.5 py-2.5 rounded-xl text-sm text-[var(--text-primary)] focus:outline-none"
               style={{ background: 'var(--surface-subtle)' }}
             />
           </div>
 
+          <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={rememberDevice}
+              onChange={(e) => setRememberDevice(e.target.checked)}
+              className="accent-[var(--accent)]"
+            />
+            <span>Remember this device for 30 days (optional)</span>
+          </label>
+
           {authError && (
-            <div className="rounded-xl px-3.5 py-2.5 border border-rose-500/35 bg-rose-500/10 text-xs text-rose-500 font-medium">
-              {authError}
-            </div>
+            <ErrorNotice
+              error={authError}
+              onDismiss={() => setAuthError(null)}
+              showTechnicalDetails={false}
+            />
           )}
 
           <div className="flex items-center justify-between gap-3 pt-1">
             <button
               type="button"
               onClick={onExitPublic}
-              className="px-4 min-h-[44px] rounded-xl border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              className="px-4 min-h-[44px] rounded-xl text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
             >
               Return to Public Site
             </button>
@@ -341,7 +441,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
       <header className="pitch-glass-card rounded-3xl p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
           <div
-            className="w-10 h-10 rounded-2xl flex items-center justify-center border border-[var(--accent-border)]"
+            className="w-10 h-10 rounded-2xl flex items-center justify-center"
             style={{ background: 'var(--accent-soft)' }}
           >
             <Shield className="w-5 h-5 text-[var(--accent)]" />
@@ -374,7 +474,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                     : 'Pipeline run finished.'
                 );
               } catch (err: unknown) {
-                setBanner(err instanceof Error ? err.message : 'Run failed');
+                showError(err, 'Pipeline run failed');
               } finally {
                 setBusyAction(null);
               }
@@ -398,11 +498,13 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                 setBanner(
                   `Settlement pass finished (${res.settlementResult?.settledCount ?? 0} updated).${cloudSynced ? ` Cloud ledger synced.` : ''}`
                 );
+              } catch (err: unknown) {
+                showError(err, 'Settlement pass failed');
               } finally {
                 setBusyAction(null);
               }
             }}
-            className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] rounded-xl border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent-border)] cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] rounded-xl text-xs font-semibold text-[var(--text-primary)] cursor-pointer"
             style={{ background: 'var(--surface-subtle)' }}
           >
             <RefreshCw className={`w-3.5 h-3.5 ${busyAction === 'settle' ? 'animate-spin' : ''}`} />
@@ -412,7 +514,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
           <button
             type="button"
             onClick={onExitPublic}
-            className="px-3.5 min-h-[40px] rounded-xl border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+            className="px-3.5 min-h-[40px] rounded-xl text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
           >
             Public Site
           </button>
@@ -420,7 +522,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
           <button
             type="button"
             onClick={handleLogout}
-            className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] rounded-xl border border-rose-500/35 bg-rose-500/10 text-xs font-semibold text-rose-500 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] rounded-xl bg-rose-500/10 text-xs font-semibold text-rose-500 cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
             Lock
@@ -430,7 +532,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
 
       {banner && (
         <div
-          className="rounded-2xl px-4 py-3 border border-[var(--accent-border)] text-xs font-medium text-[var(--text-primary)] flex items-center justify-between gap-3"
+          className="rounded-2xl px-4 py-3 text-xs font-medium text-[var(--text-primary)] flex items-center justify-between gap-3"
           style={{ background: 'var(--accent-soft)' }}
         >
           <span>{banner}</span>
@@ -453,7 +555,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               Permanent Cloud Memory Sync (Preview &harr; Published)
             </div>
             <p className="text-xs text-[var(--text-muted)] mt-0.5">
-              Sign in with <span className="font-mono-num">{OWNER_EMAIL}</span> so every run and Mon–Sun settlement syncs permanently to Firestore across container restarts and live deployments.
+              Sign in with <span className="font-mono-num">{OWNER_EMAIL}</span> so every run and Mon to Sun settlement syncs permanently to Firestore across container restarts and live deployments.
             </p>
           </div>
 
@@ -461,7 +563,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
             {ownerUser ? (
               <>
                 <span
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--accent-border)] text-xs font-mono-num font-bold text-[var(--accent)]"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-mono-num font-bold text-[var(--accent)]"
                   style={{ background: 'var(--accent-soft)' }}
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" />
@@ -477,10 +579,10 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                       const summary = await syncPublicDashboardToFirestore(pub);
                       setCloudSyncSummary(summary);
                       setBanner(
-                        `Synced ${summary.predictionsSynced} picks, ${summary.combinationsSynced} coupons, and ${summary.fixturesSynced} fixtures permanently to Firestore.`
+                        `Synced ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced ?? 0} cards, ${summary.combinationsSynced} multi-picks, and ${summary.fixturesSynced} fixtures permanently to Firestore.`
                       );
                     } catch (err: unknown) {
-                      setBanner(err instanceof Error ? err.message : 'Cloud sync failed');
+                      showError(err, 'Cloud sync failed');
                     } finally {
                       setBusyAction(null);
                     }
@@ -497,7 +599,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                     await signOutOwner();
                     setBanner('Signed out of Google Cloud Sync.');
                   }}
-                  className="px-3 min-h-[38px] rounded-xl border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="px-3 min-h-[38px] rounded-xl text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                   style={{ background: 'var(--surface-subtle)' }}
                 >
                   Sign Out Google
@@ -515,10 +617,10 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                     const summary = await syncPublicDashboardToFirestore(pub);
                     setCloudSyncSummary(summary);
                     setBanner(
-                      `Google Cloud Sync active for ${u.email}. Initial sync pushed ${summary.predictionsSynced} picks & ${summary.combinationsSynced} slips.`
+                      `Google Cloud Sync active for ${u.email}. Synced ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced ?? 0} cards & ${summary.combinationsSynced} multi-picks.`
                     );
                   } catch (err: unknown) {
-                    setBanner(err instanceof Error ? err.message : 'Google Sign-In failed');
+                    showError(err, 'Google Sign-In failed');
                   } finally {
                     setBusyAction(null);
                   }
@@ -533,9 +635,93 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
           </div>
         </div>
 
-        {cloudSyncSummary && (
-          <div className="text-[11px] font-mono-num text-[var(--text-muted)] pt-1 border-t border-[var(--border-subtle)]">
-            Last Firestore sync: {formatLocalDateTime(cloudSyncSummary.syncedAtIso)} · {cloudSyncSummary.predictionsSynced} picks · {cloudSyncSummary.combinationsSynced} coupons
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num text-[var(--text-muted)] pt-2">
+          <span>
+            Vault keys stored: <strong className="text-[var(--text-primary)]">{adminData?.storedProviderKeysCount ?? 0}</strong>
+            {lastVaultSyncIso ? ` · Last vault seal: ${formatLocalDateTime(lastVaultSyncIso)}` : ''}
+            {cloudSyncSummary ? ` · Ledger synced: ${cloudSyncSummary.predictionsSynced} picks, ${cloudSyncSummary.cardPredictionsSynced ?? 0} cards` : ''}
+          </span>
+        </div>
+
+        {ownerUser && (
+          <div
+            className="rounded-2xl p-3.5 flex flex-wrap items-center gap-2.5"
+            style={{ background: 'var(--surface-subtle)' }}
+          >
+            <div className="flex-1 min-w-[200px] text-[11px] text-[var(--text-secondary)]">
+              <strong className="text-[var(--text-primary)]">Encrypted Key &amp; Provider Vault Backup</strong>.{' '}
+              Sealed with AES-256-GCM using your owner passcode inside private Firestore{' '}
+              <span className="font-mono-num">owner_vault/current</span>. Only your Google account can access it.
+            </div>
+            {!sessionPasscodeRef.current && (
+              <input
+                type="password"
+                value={vaultPasscodeDraft}
+                onChange={(e) => setVaultPasscodeDraft(e.target.value)}
+                placeholder="Passcode to seal/unseal"
+                className="px-3 py-1.5 rounded-xl text-xs text-[var(--text-primary)]"
+                style={{ background: 'var(--card-bg)' }}
+              />
+            )}
+            <button
+              type="button"
+              disabled={busyAction !== null || !(sessionPasscodeRef.current || vaultPasscodeDraft.trim())}
+              onClick={async () => {
+                const pw = (sessionPasscodeRef.current || vaultPasscodeDraft).trim();
+                if (!pw) return;
+                setBusyAction('vault_export');
+                try {
+                  const envelope = await exportEncryptedVaultApi(pw);
+                  await saveOwnerVaultToFirestore(envelope);
+                  setLastVaultSyncIso(envelope.updatedAt);
+                  setVaultPasscodeDraft('');
+                  setBanner(
+                    `Encrypted vault backed up (${envelope.providerCount} keys, ${envelope.customProviderCount} custom providers).`
+                  );
+                } catch (err: unknown) {
+                  showError(err, 'Vault backup failed');
+                } finally {
+                  setBusyAction(null);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold text-[var(--accent)] cursor-pointer disabled:opacity-50"
+              style={{ background: 'var(--accent-soft)' }}
+            >
+              <CloudUpload className="w-3.5 h-3.5" />
+              {busyAction === 'vault_export' ? 'Sealing...' : 'Sync Vault Backup'}
+            </button>
+            <button
+              type="button"
+              disabled={busyAction !== null || !(sessionPasscodeRef.current || vaultPasscodeDraft.trim())}
+              onClick={async () => {
+                const pw = (sessionPasscodeRef.current || vaultPasscodeDraft).trim();
+                if (!pw) return;
+                setBusyAction('vault_restore');
+                try {
+                  const envelope = await loadOwnerVaultFromFirestore();
+                  if (!envelope) {
+                    setBanner('No encrypted vault backup found yet in owner_vault/current.');
+                    return;
+                  }
+                  const res = await restoreEncryptedVaultApi(pw, envelope);
+                  syncFromPayload(res);
+                  setLastVaultSyncIso(envelope.updatedAt);
+                  setVaultPasscodeDraft('');
+                  setBanner(
+                    `Restored ${res.vaultRestoreResult?.restoredKeys ?? 0} keys and ${res.vaultRestoreResult?.restoredCustomProviders ?? 0} custom providers from encrypted backup.`
+                  );
+                } catch (err: unknown) {
+                  showError(err, 'Vault restore failed');
+                } finally {
+                  setBusyAction(null);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+              style={{ background: 'var(--card-bg)' }}
+            >
+              <CloudDownload className="w-3.5 h-3.5" />
+              {busyAction === 'vault_restore' ? 'Restoring...' : 'Restore Vault'}
+            </button>
           </div>
         )}
       </section>
@@ -571,7 +757,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
             value={currentPasscodeDraft}
             onChange={(e) => setCurrentPasscodeDraft(e.target.value)}
             placeholder="Current passcode"
-            className="sm:col-span-4 px-3.5 py-2 rounded-xl border border-[var(--border-subtle)] text-xs text-[var(--text-primary)]"
+            className="sm:col-span-4 px-3.5 py-2 rounded-xl text-xs text-[var(--text-primary)]"
             style={{ background: 'var(--surface-subtle)' }}
           />
           <input
@@ -579,7 +765,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
             value={newPasscodeDraft}
             onChange={(e) => setNewPasscodeDraft(e.target.value)}
             placeholder="New custom passcode (min 6 chars)"
-            className="sm:col-span-4 px-3.5 py-2 rounded-xl border border-[var(--border-subtle)] text-xs text-[var(--text-primary)]"
+            className="sm:col-span-4 px-3.5 py-2 rounded-xl text-xs text-[var(--text-primary)]"
             style={{ background: 'var(--surface-subtle)' }}
           />
           <div className="sm:col-span-4 flex flex-wrap gap-2">
@@ -589,16 +775,21 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               onClick={async () => {
                 setBusyAction('passcode');
                 try {
+                  const nextPw = newPasscodeDraft.trim();
                   const res = await updateAdminPasscodeApi({
                     currentPasscode: currentPasscodeDraft,
-                    newPasscode: newPasscodeDraft,
+                    newPasscode: nextPw,
                   });
+                  sessionPasscodeRef.current = nextPw;
                   syncFromPayload(res);
                   setCurrentPasscodeDraft('');
                   setNewPasscodeDraft('');
-                  setBanner('Owner passcode updated and session bearer token rotated.');
+                  const vaulted = await autoBackupEncryptedVault(nextPw);
+                  setBanner(
+                    `Owner passcode updated and session bearer token rotated.${vaulted ? ' Re-encrypted vault backup uploaded.' : ''}`
+                  );
                 } catch (err: unknown) {
-                  setBanner(err instanceof Error ? err.message : 'Failed to update passcode');
+                  showError(err, 'Passcode update failed');
                 } finally {
                   setBusyAction(null);
                 }
@@ -625,12 +816,12 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                     setNewPasscodeDraft('');
                     setBanner('Reverted unlock passcode back to AI Studio Secret (ADMIN_PASSCODE).');
                   } catch (err: unknown) {
-                    setBanner(err instanceof Error ? err.message : 'Failed to reset passcode');
+                    showError(err, 'Passcode reset failed');
                   } finally {
                     setBusyAction(null);
                   }
                 }}
-                className="px-3 py-2 rounded-xl border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+                className="px-3 py-2 rounded-xl text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
                 style={{ background: 'var(--surface-subtle)' }}
               >
                 Use Secret
@@ -646,17 +837,21 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-sm font-display font-bold text-[var(--text-primary)]">
               <Sliders className="w-4 h-4 text-[var(--accent)]" />
-              Automation &amp; Odds Band (1.44 – 2.20)
+              Automation &amp; Threshold Controls
             </div>
             <label className="inline-flex items-center gap-2 text-xs font-semibold cursor-pointer">
               <input
                 type="checkbox"
                 checked={adminData?.settings.automationEnabled ?? true}
                 onChange={async (e) => {
-                  const res = await updatePipelineSettingsApi({
-                    automationEnabled: e.target.checked,
-                  });
-                  syncFromPayload(res);
+                  try {
+                    const res = await updatePipelineSettingsApi({
+                      automationEnabled: e.target.checked,
+                    });
+                    syncFromPayload(res);
+                  } catch (err: unknown) {
+                    showError(err, 'Failed to update auto-run schedule');
+                  }
                 }}
                 className="accent-[var(--accent)]"
               />
@@ -666,7 +861,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
 
           <div className="grid grid-cols-2 gap-3 text-xs">
             <div
-              className="rounded-2xl p-3 border border-[var(--border-subtle)]"
+              className="rounded-2xl p-3"
               style={{ background: 'var(--surface-subtle)' }}
             >
               <div className="text-[var(--text-muted)]">Last Run</div>
@@ -677,7 +872,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               </div>
             </div>
             <div
-              className="rounded-2xl p-3 border border-[var(--border-subtle)]"
+              className="rounded-2xl p-3"
               style={{ background: 'var(--surface-subtle)' }}
             >
               <div className="text-[var(--text-muted)]">Next Scheduled</div>
@@ -726,17 +921,44 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               />
             </div>
 
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span className="font-semibold text-[var(--text-secondary)]">Cards Min Prob</span>
+                <span className="font-mono-num font-bold text-[var(--accent)]">
+                  {Math.round(cardsTh * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.45}
+                max={0.8}
+                step={0.01}
+                value={cardsTh}
+                onChange={(e) => setCardsTh(Number(e.target.value))}
+                className="w-full accent-[var(--accent)]"
+              />
+            </div>
+
             <button
               type="button"
               onClick={async () => {
-                const res = await updatePipelineSettingsApi({
-                  over25Threshold: over25Th,
-                  bttsThreshold: bttsTh,
-                });
-                syncFromPayload(res);
-                setBanner('Probability thresholds saved.');
+                setBusyAction('thresholds');
+                try {
+                  const res = await updatePipelineSettingsApi({
+                    over25Threshold: over25Th,
+                    bttsThreshold: bttsTh,
+                    cardsThreshold: cardsTh,
+                  });
+                  syncFromPayload(res);
+                  void autoBackupEncryptedVault();
+                  setBanner('Probability thresholds saved.');
+                } catch (err: unknown) {
+                  showError(err, 'Failed to save thresholds');
+                } finally {
+                  setBusyAction(null);
+                }
               }}
-              className="w-full py-2 rounded-xl border border-[var(--accent-border)] text-xs font-bold text-[var(--accent)] cursor-pointer"
+              className="w-full py-2 rounded-xl text-xs font-bold text-[var(--accent)] cursor-pointer"
               style={{ background: 'var(--accent-soft)' }}
             >
               Save Thresholds
@@ -752,7 +974,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               Provider Usage &amp; Volume Meters
             </div>
             <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
-              {adminData?.fixturesCount ?? 0} fixtures · {adminData?.predictionsCount ?? 0} predictions
+              {adminData?.fixturesCount ?? 0} fixtures · {adminData?.predictionsCount ?? 0} picks · {adminData?.cardPredictionsCount ?? 0} cards
             </span>
           </div>
 
@@ -762,7 +984,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               return (
                 <div
                   key={q.id}
-                  className="rounded-2xl p-3.5 border border-[var(--border-subtle)] space-y-2"
+                  className="rounded-2xl p-3.5 space-y-2"
                   style={{ background: 'var(--surface-subtle)' }}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -793,6 +1015,237 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
         </section>
       </div>
 
+      {/* Post-Mortem Learning Agents & Self-Improvement (Winning-Games-Only Formula) */}
+      <section className="pitch-glass-card rounded-3xl p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 text-sm font-display font-bold text-[var(--text-primary)]">
+              <Brain className="w-4 h-4 text-[var(--accent)]" />
+              Post-Mortem Learning Agents &amp; Self-Improvement
+            </div>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5 max-w-2xl">
+              Assign a separate API provider/model to analyze settled wins &amp; losses and extract lessons for future specialists and critics. Default thresholds auto-tune using <strong className="text-[var(--text-primary)]">winning games only</strong> (recency-weighted mean probability of settled wins per market).
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={busyAction !== null}
+            onClick={async () => {
+              setBusyAction('post_mortem');
+              try {
+                const res = await triggerPostMortemRunApi();
+                syncFromPayload(res);
+                const pm = res.postMortemResult;
+                setBanner(
+                  pm
+                    ? `Post-mortem complete (${pm.analyzedCount} analyzed) · Over 2.5: ${Math.round(pm.over25Threshold * 100)}% · BTTS: ${Math.round(pm.bttsThreshold * 100)}% · Cards: ${Math.round((pm.cardsThreshold ?? cardsTh) * 100)}%. ${pm.summary}`
+                    : 'Post-mortem run finished.'
+                );
+              } catch (err: unknown) {
+                showError(err, 'Post-mortem run failed');
+              } finally {
+                setBusyAction(null);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-4 min-h-[38px] rounded-xl text-xs font-bold cursor-pointer disabled:opacity-60"
+            style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            {busyAction === 'post_mortem' ? 'Analyzing...' : 'Run Post-Mortem Now'}
+          </button>
+        </div>
+
+        <div
+          className="rounded-2xl p-4 grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
+          style={{ background: 'var(--surface-subtle)' }}
+        >
+          <div className="md:col-span-4 space-y-1">
+            <label className="block text-[11px] font-semibold text-[var(--text-secondary)]">
+              Dedicated Post-Mortem Provider
+            </label>
+            <select
+              value={pmProviderId}
+              onChange={(e) => {
+                setPmProviderId(e.target.value);
+                setPmModelId('');
+              }}
+              className="w-full px-3 py-2 rounded-xl text-xs text-[var(--text-primary)]"
+              style={{ background: 'var(--card-bg)' }}
+            >
+              <option value="">Use Agent 13 to 15 Default Routing</option>
+              {aiProviders.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} ({p.providerType})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="md:col-span-4 space-y-1">
+            <label className="block text-[11px] font-semibold text-[var(--text-secondary)]">
+              Post-Mortem Model
+            </label>
+            <select
+              value={pmModelId}
+              onChange={(e) => setPmModelId(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl text-xs text-[var(--text-primary)]"
+              style={{ background: 'var(--card-bg)' }}
+            >
+              <option value="">Auto-pick best available model</option>
+              {(adminData?.models ?? [])
+                .filter((m) => !pmProviderId || m.providerId === pmProviderId)
+                .map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.providerName}: {m.displayName}
+                  </option>
+                ))}
+            </select>
+          </div>
+
+          <div className="md:col-span-2 flex items-center pb-2">
+            <label className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoTuneEnabled}
+                onChange={(e) => setAutoTuneEnabled(e.target.checked)}
+                className="accent-[var(--accent)]"
+              />
+              <span>Auto-Tune</span>
+            </label>
+          </div>
+
+          <div className="md:col-span-2">
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={async () => {
+                setBusyAction('pm_settings');
+                try {
+                  const res = await updatePipelineSettingsApi({
+                    postMortemProviderId: pmProviderId || null,
+                    postMortemModelId: pmModelId || null,
+                    autoTuneThresholdsEnabled: autoTuneEnabled,
+                  });
+                  syncFromPayload(res);
+                  void autoBackupEncryptedVault();
+                  setBanner('Post-mortem provider & winning-games-only auto-tune settings saved.');
+                } catch (err: unknown) {
+                  showError(err, 'Failed to save learning settings');
+                } finally {
+                  setBusyAction(null);
+                }
+              }}
+              className="w-full px-3 py-2 rounded-xl text-xs font-bold text-[var(--accent)] cursor-pointer disabled:opacity-50"
+              style={{ background: 'var(--accent-soft)' }}
+            >
+              Save Learning
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div
+            className="rounded-2xl p-4 space-y-2.5"
+            style={{ background: 'var(--surface-subtle)' }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)]">
+                <TrendingUp className="w-3.5 h-3.5 text-[var(--accent)]" />
+                Winning-Games-Only Calibrations
+              </span>
+              <span className="text-[10px] font-mono-num text-[var(--text-muted)]">
+                {adminData?.postMortem?.lastAnalyzedIso
+                  ? `Last: ${formatLocalDateTime(adminData.postMortem.lastAnalyzedIso)}`
+                  : 'Awaiting settled wins'}
+              </span>
+            </div>
+            {(adminData?.postMortem?.calibrationHistory ?? []).length === 0 ? (
+              <p className="text-xs text-[var(--text-muted)]">
+                No automatic threshold calibrations recorded yet (requires at least 3 settled winning picks per market).
+              </p>
+            ) : (
+              <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                {(adminData?.postMortem?.calibrationHistory ?? []).slice(0, 8).map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="rounded-xl px-3 py-2 text-[11px]"
+                    style={{ background: 'var(--card-bg)' }}
+                  >
+                    <div className="flex items-center justify-between font-mono-num font-bold text-[var(--text-primary)]">
+                      <span>
+                        {ev.market === 'OVER_2_5'
+                          ? 'Over 2.5'
+                          : ev.market === 'PLAYER_CARD'
+                          ? 'Player Cards'
+                          : 'BTTS Yes'}
+                      </span>
+                      <span className="text-[var(--accent)]">
+                        {Math.round(ev.previousThreshold * 100)}% &rarr; {Math.round(ev.newThreshold * 100)}%
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-[var(--text-muted)] mt-0.5">
+                      {ev.winningSampleCount} wins avg {Math.round(ev.winningAvgProb * 100)}% · {formatLocalDateTime(ev.createdAt)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div
+            className="rounded-2xl p-4 space-y-2.5"
+            style={{ background: 'var(--surface-subtle)' }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-[var(--text-primary)]">
+                Active Win Signals &amp; Loss Warnings
+              </span>
+              <span className="text-[10px] font-mono-num text-[var(--text-muted)]">
+                {adminData?.postMortem?.analyzedPredictionIds?.length ?? 0} settled reviewed
+              </span>
+            </div>
+            {(adminData?.postMortem?.lessons ?? []).length === 0 ? (
+              <p className="text-xs text-[var(--text-muted)]">
+                {adminData?.postMortem?.lastSummary ||
+                  'Run post-mortem after matches settle to populate lessons fed into specialists and critics.'}
+              </p>
+            ) : (
+              <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                {(adminData?.postMortem?.lessons ?? []).slice(0, 10).map((lesson) => (
+                  <div
+                    key={lesson.id}
+                    className="rounded-xl px-3 py-2 text-[11px]"
+                    style={{ background: 'var(--card-bg)' }}
+                  >
+                    <div className="flex items-center justify-between gap-2 font-mono-num text-[10px] font-bold">
+                      <span
+                        className={
+                          lesson.outcomeType === 'WIN_SIGNAL'
+                            ? 'text-[var(--accent)]'
+                            : 'text-[#e11d48]'
+                        }
+                      >
+                        {lesson.outcomeType === 'WIN_SIGNAL' ? 'WIN SIGNAL' : 'LOSS WARNING'} ·{' '}
+                        {lesson.market === 'OVER_2_5'
+                          ? 'Over 2.5'
+                          : lesson.market === 'PLAYER_CARD'
+                          ? 'Cards'
+                          : 'BTTS'}
+                      </span>
+                      <span className="text-[var(--text-muted)] truncate max-w-[140px]">
+                        {lesson.modelUsed}
+                      </span>
+                    </div>
+                    <p className="text-[var(--text-secondary)] mt-0.5 leading-snug">{lesson.summary}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
       {/* Data Source & Tavily Search Keys (Bearer Vault) */}
       <section className="pitch-glass-card rounded-3xl p-5 space-y-4">
         <div>
@@ -802,7 +1255,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
           </div>
           <p className="text-xs text-[var(--text-muted)] mt-1">
             Keys saved here are encrypted with AES-256-GCM at rest and represented only by opaque
-            server Bearer references — no browser client or visitor can view or retrieve them.
+            server Bearer references. No browser client or visitor can view or retrieve them.
           </p>
         </div>
 
@@ -810,7 +1263,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
           {dataProviders.map((prov) => (
             <div
               key={prov.id}
-              className="rounded-2xl p-4 border border-[var(--border-subtle)] space-y-3"
+              className="rounded-2xl p-4 space-y-3"
               style={{ background: 'var(--surface-subtle)' }}
             >
               <div className="flex flex-wrap items-start justify-between gap-2">
@@ -825,9 +1278,11 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               </div>
 
               {prov.lastError && (
-                <div className="rounded-xl px-3 py-2 border border-[#e11d48]/30 bg-[#e11d48]/8 text-xs text-[#e11d48] font-mono-num break-words">
-                  {prov.lastError}
-                </div>
+                <ErrorNotice
+                  error={parseFriendlyError(prov.lastError, `${prov.name} issue`)}
+                  showTechnicalDetails={true}
+                  className="p-3"
+                />
               )}
 
               <div className="flex flex-wrap gap-2">
@@ -836,7 +1291,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                   value={keyDrafts[prov.id] ?? ''}
                   onChange={(e) => setKeyDrafts((d) => ({ ...d, [prov.id]: e.target.value }))}
                   placeholder={`Seal new ${prov.name} Bearer key`}
-                  className="flex-1 min-w-[160px] px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] text-xs text-[var(--text-primary)]"
+                  className="flex-1 min-w-[160px] px-3 py-1.5 rounded-xl text-xs text-[var(--text-primary)]"
                   style={{ background: 'var(--card-bg)' }}
                 />
                 <button
@@ -858,8 +1313,9 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                           ? `${prov.name}: ${res.testResult.message}`
                           : `Sealed ${prov.name} key inside encrypted Bearer vault.`
                       );
+                      void autoBackupEncryptedVault();
                     } catch (err: unknown) {
-                      setBanner(err instanceof Error ? err.message : `Failed to update ${prov.name}`);
+                      showError(err, `Failed to update ${prov.name}`);
                     } finally {
                       setBusyAction(null);
                     }
@@ -879,12 +1335,12 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                       syncFromPayload(res);
                       setBanner(`${prov.name}: ${res.testResult.message}`);
                     } catch (err: unknown) {
-                      setBanner(err instanceof Error ? err.message : `Test failed for ${prov.name}`);
+                      showError(err, `Connection test failed for ${prov.name}`);
                     } finally {
                       setBusyAction(null);
                     }
                   }}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent-border)] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold text-[var(--text-primary)] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                   style={{ background: 'var(--card-bg)' }}
                 >
                   <RefreshCw className={`w-3 h-3 ${busyAction === `test_${prov.id}` ? 'animate-spin' : ''}`} />
@@ -905,13 +1361,13 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                             : `${prov.name}: cleared vault override.`
                         );
                       } catch (err: unknown) {
-                        setBanner(err instanceof Error ? err.message : `Failed to clear ${prov.name}`);
+                        showError(err, `Failed to clear ${prov.name}`);
                       } finally {
                         setBusyAction(null);
                       }
                     }}
                     title="Clear Bearer Vault override and fall back to AI Studio Secrets"
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                     style={{ background: 'var(--card-bg)' }}
                   >
                     <RotateCcw className="w-3 h-3" />
@@ -951,83 +1407,211 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
 
         {showAddProvider && (
           <div
-            className="rounded-2xl p-4 border border-[var(--accent-border)] grid grid-cols-1 sm:grid-cols-4 gap-3"
+            className="rounded-2xl p-4 space-y-3"
             style={{ background: 'var(--surface-subtle)' }}
           >
-            <select
-              value={newProvType}
-              onChange={(e) => {
-                const t = e.target.value as ProviderType;
-                setNewProvType(t);
-                const def = AI_PROVIDER_TYPES.find((a) => a.value === t);
-                if (def) setNewProvEndpoint(def.defaultEndpoint);
-              }}
-              className="px-3 py-2 rounded-xl border border-[var(--border-subtle)] text-xs text-[var(--text-primary)]"
-              style={{ background: 'var(--card-bg)' }}
-            >
-              {AI_PROVIDER_TYPES.map((t) => (
-                <option key={t.value} value={t.value}>
-                  {t.label}
-                </option>
-              ))}
-            </select>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold text-[var(--text-primary)]">
+                Add Custom OpenAI-Compatible or Streaming Provider
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setNewProvType('CUSTOM_OPENAI');
+                  setNewProvName('River AI');
+                  setNewProvStreaming(true);
+                  setNewProvSendConvHeader(true);
+                  setNewProvConvHeaderName('X-River-Conversation-Id');
+                  setNewProvTemperature('0.7');
+                  setNewProvMaxTokens('2048');
+                  setNewProvEnableThinking('false');
+                  setNewProvManualModel('moonshotai/Kimi-K3.1-Pro');
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[11px] font-bold text-[var(--accent)] cursor-pointer"
+                style={{ background: 'var(--accent-soft)' }}
+              >
+                <Sparkles className="w-3 h-3" />
+                River / Streaming Preset
+              </button>
+            </div>
 
-            <input
-              type="text"
-              value={newProvName}
-              onChange={(e) => setNewProvName(e.target.value)}
-              placeholder="Display Name (e.g. Custom Groq)"
-              className="px-3 py-2 rounded-xl border border-[var(--border-subtle)] text-xs text-[var(--text-primary)]"
-              style={{ background: 'var(--card-bg)' }}
-            />
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <select
+                value={newProvType}
+                onChange={(e) => {
+                  const t = e.target.value as ProviderType;
+                  setNewProvType(t);
+                  const def = AI_PROVIDER_TYPES.find((a) => a.value === t);
+                  if (def) setNewProvEndpoint(def.defaultEndpoint);
+                }}
+                className="px-3 py-2 rounded-xl text-xs text-[var(--text-primary)]"
+                style={{ background: 'var(--card-bg)' }}
+              >
+                {AI_PROVIDER_TYPES.map((t) => (
+                  <option key={t.value} value={t.value}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
 
-            <input
-              type="text"
-              value={newProvEndpoint}
-              onChange={(e) => setNewProvEndpoint(e.target.value)}
-              placeholder="HTTPS Base URL"
-              className="px-3 py-2 rounded-xl border border-[var(--border-subtle)] text-xs text-[var(--text-primary)]"
-              style={{ background: 'var(--card-bg)' }}
-            />
+              <input
+                type="text"
+                value={newProvName}
+                onChange={(e) => setNewProvName(e.target.value)}
+                placeholder="Display Name (e.g. River AI)"
+                className="px-3 py-2 rounded-xl text-xs text-[var(--text-primary)]"
+                style={{ background: 'var(--card-bg)' }}
+              />
 
-            <div className="flex gap-2">
+              <input
+                type="text"
+                value={newProvEndpoint}
+                onChange={(e) => setNewProvEndpoint(e.target.value)}
+                placeholder="HTTPS Base URL (e.g. https://.../v1)"
+                className="px-3 py-2 rounded-xl text-xs text-[var(--text-primary)]"
+                style={{ background: 'var(--card-bg)' }}
+              />
+
               <input
                 type="password"
                 value={newProvKey}
                 onChange={(e) => setNewProvKey(e.target.value)}
                 placeholder="API Key (sealed on server)"
-                className="flex-1 px-3 py-2 rounded-xl border border-[var(--border-subtle)] text-xs text-[var(--text-primary)]"
+                className="px-3 py-2 rounded-xl text-xs text-[var(--text-primary)]"
+                style={{ background: 'var(--card-bg)' }}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center text-[11px]">
+              <label className="sm:col-span-2 inline-flex items-center gap-1.5 font-semibold text-[var(--text-secondary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={newProvStreaming}
+                  onChange={(e) => setNewProvStreaming(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+                <span>SSE Stream</span>
+              </label>
+
+              <label className="sm:col-span-2 inline-flex items-center gap-1.5 font-semibold text-[var(--text-secondary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={newProvSendConvHeader}
+                  onChange={(e) => setNewProvSendConvHeader(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+                <span>UUID Header</span>
+              </label>
+
+              <input
+                type="text"
+                value={newProvConvHeaderName}
+                onChange={(e) => setNewProvConvHeaderName(e.target.value)}
+                placeholder="X-River-Conversation-Id"
+                disabled={!newProvSendConvHeader}
+                className="sm:col-span-3 px-2.5 py-1.5 rounded-lg font-mono-num text-[var(--text-primary)] disabled:opacity-50"
+                style={{ background: 'var(--card-bg)' }}
+              />
+
+              <input
+                type="number"
+                step="0.1"
+                min="0"
+                max="2"
+                value={newProvTemperature}
+                onChange={(e) => setNewProvTemperature(e.target.value)}
+                placeholder="Temp"
+                title="Temperature"
+                className="sm:col-span-1 px-2 py-1.5 rounded-lg font-mono-num text-[var(--text-primary)]"
+                style={{ background: 'var(--card-bg)' }}
+              />
+
+              <input
+                type="number"
+                step="128"
+                min="128"
+                max="32768"
+                value={newProvMaxTokens}
+                onChange={(e) => setNewProvMaxTokens(e.target.value)}
+                placeholder="Max tok"
+                title="Max tokens"
+                className="sm:col-span-2 px-2 py-1.5 rounded-lg font-mono-num text-[var(--text-primary)]"
+                style={{ background: 'var(--card-bg)' }}
+              />
+
+              <select
+                value={newProvEnableThinking}
+                onChange={(e) =>
+                  setNewProvEnableThinking(e.target.value as 'omit' | 'false' | 'true')
+                }
+                title="chat_template_kwargs.enable_thinking"
+                className="sm:col-span-2 px-2 py-1.5 rounded-lg text-[var(--text-primary)]"
+                style={{ background: 'var(--card-bg)' }}
+              >
+                <option value="omit">Thinking: Default</option>
+                <option value="false">Thinking: Off</option>
+                <option value="true">Thinking: On</option>
+              </select>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={newProvManualModel}
+                onChange={(e) => setNewProvManualModel(e.target.value)}
+                placeholder="Optional manual model ID (e.g. moonshotai/Kimi-K3.1-Pro)"
+                className="flex-1 min-w-[220px] px-3 py-2 rounded-xl text-xs font-mono-num text-[var(--text-primary)]"
                 style={{ background: 'var(--card-bg)' }}
               />
               <button
                 type="button"
                 onClick={async () => {
-                  if (!newProvName.trim()) return;
+                  const trimmedName = newProvName.trim();
+                  if (!trimmedName) return;
                   if (!newProvEndpoint.trim()) {
                     setBanner('Please enter the HTTPS Base URL before adding this provider.');
                     return;
                   }
+                  const opts: ProviderOptions = {
+                    streaming: newProvStreaming,
+                    sendConversationIdHeader: newProvSendConvHeader,
+                    conversationIdHeaderName: newProvConvHeaderName.trim() || 'X-River-Conversation-Id',
+                    temperature: Number.isFinite(Number(newProvTemperature))
+                      ? Number(newProvTemperature)
+                      : 0.7,
+                    maxTokens: Number.isFinite(Number(newProvMaxTokens))
+                      ? Number(newProvMaxTokens)
+                      : 2048,
+                    enableThinking:
+                      newProvEnableThinking === 'omit'
+                        ? null
+                        : newProvEnableThinking === 'true',
+                    manualModels: newProvManualModel.trim() ? [newProvManualModel.trim()] : [],
+                  };
                   try {
                     const res = await addAdminProviderApi({
-                      name: newProvName.trim(),
+                      name: trimmedName,
                       providerType: newProvType,
                       endpoint: newProvEndpoint.trim(),
                       apiKey: newProvKey.trim() || undefined,
+                      providerOptions: opts,
                     });
                     syncFromPayload(res);
+                    void autoBackupEncryptedVault();
                     setNewProvName('');
                     setNewProvEndpoint('');
                     setNewProvKey('');
+                    setNewProvManualModel('');
                     setShowAddProvider(false);
-                    setBanner(`Added provider ${newProvName}. Click Discover Models to pull models.`);
+                    setBanner(`Added provider ${trimmedName}. Click Discover Models or add manual models.`);
                   } catch (err: unknown) {
-                    setBanner(err instanceof Error ? err.message : 'Failed to add provider');
+                    showError(err, 'Failed to add provider');
                   }
                 }}
-                className="px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer"
+                className="px-5 py-2 rounded-xl text-xs font-bold cursor-pointer"
                 style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
               >
-                Add
+                Add Provider
               </button>
             </div>
           </div>
@@ -1045,7 +1629,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
             return (
               <div
                 key={prov.id}
-                className="rounded-2xl p-4 border border-[var(--border-subtle)] space-y-3"
+                className="rounded-2xl p-4 space-y-3"
                 style={{ background: 'var(--surface-subtle)' }}
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1066,6 +1650,21 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                         {selectedCount} pool models
                       </span>
                       {renderBearerBadge(prov)}
+                      {prov.providerOptions?.streaming && (
+                        <span className="px-1.5 py-0.5 rounded-md text-[10px] font-mono-num text-[var(--accent)]">
+                          SSE Stream
+                        </span>
+                      )}
+                      {prov.providerOptions?.sendConversationIdHeader && (
+                        <span className="px-1.5 py-0.5 rounded-md text-[10px] font-mono-num text-[var(--text-muted)]">
+                          {prov.providerOptions.conversationIdHeaderName || 'UUID Header'}
+                        </span>
+                      )}
+                      {prov.providerOptions?.enableThinking === false && (
+                        <span className="px-1.5 py-0.5 rounded-md text-[10px] font-mono-num text-[var(--text-muted)]">
+                          Thinking Off
+                        </span>
+                      )}
                     </div>
                     {renderProviderStatus(prov)}
                   </div>
@@ -1081,12 +1680,12 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                           syncFromPayload(res);
                           setBanner(`${prov.name}: ${res.testResult.message}`);
                         } catch (err: unknown) {
-                          setBanner(err instanceof Error ? err.message : `Test failed for ${prov.name}`);
+                          showError(err, `Connection test failed for ${prov.name}`);
                         } finally {
                           setBusyAction(null);
                         }
                       }}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent-border)] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold text-[var(--text-primary)] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                       style={{ background: 'var(--card-bg)' }}
                     >
                       <RefreshCw className={`w-3 h-3 ${busyAction === `test_${prov.id}` ? 'animate-spin' : ''}`} />
@@ -1116,11 +1715,13 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                               ? `${prov.name}: discovered ${res.discoveryResult.count} models.`
                               : `${prov.name}: ${res.discoveryResult?.errorMessage || 'Discovery failed'}`
                           );
+                        } catch (err: unknown) {
+                          showError(err, `Model discovery failed for ${prov.name}`);
                         } finally {
                           setBusyAction(null);
                         }
                       }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--accent-border)] text-xs font-bold text-[var(--accent)] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold text-[var(--accent)] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                       style={{ background: 'var(--accent-soft)' }}
                     >
                       <Search className="w-3.5 h-3.5" />
@@ -1142,13 +1743,13 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                                 : `${prov.name}: cleared vault override.`
                             );
                           } catch (err: unknown) {
-                            setBanner(err instanceof Error ? err.message : `Failed to clear ${prov.name}`);
+                            showError(err, `Failed to clear ${prov.name}`);
                           } finally {
                             setBusyAction(null);
                           }
                         }}
                         title="Clear Bearer Vault override and fall back to AI Studio Secrets"
-                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                         style={{ background: 'var(--card-bg)' }}
                       >
                         <RotateCcw className="w-3 h-3" />
@@ -1159,13 +1760,15 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                 </div>
 
                 {prov.lastError && (
-                  <div className="rounded-xl px-3 py-2 border border-[#e11d48]/30 bg-[#e11d48]/8 text-xs text-[#e11d48] font-mono-num break-words">
-                    {prov.lastError}
-                  </div>
+                  <ErrorNotice
+                    error={parseFriendlyError(prov.lastError, `${prov.name} issue`)}
+                    showTechnicalDetails={true}
+                    className="p-3"
+                  />
                 )}
 
                 {needsUrlPrompt && (
-                  <div className="rounded-xl px-3 py-2 border border-amber-500/35 bg-amber-500/10 text-xs text-amber-700 dark:text-amber-300 font-medium">
+                  <div className="rounded-xl px-3 py-2 bg-amber-500/10 text-xs text-amber-700 dark:text-amber-300 font-medium">
                     HTTPS Base URL required for {prov.name} (for example{' '}
                     <span className="font-mono-num">https://api.anthropic.com/v1</span>).
                   </div>
@@ -1180,10 +1783,8 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                       setEndpointDrafts((d) => ({ ...d, [prov.id]: e.target.value }))
                     }
                     placeholder="HTTPS Base URL"
-                    className={`sm:col-span-5 px-3 py-1.5 rounded-xl border text-xs font-mono-num text-[var(--text-primary)] ${
-                      needsUrlPrompt ? 'border-amber-500 ring-1 ring-amber-500/40' : 'border-[var(--border-subtle)]'
-                    }`}
-                    style={{ background: 'var(--card-bg)' }}
+                    className="sm:col-span-5 px-3 py-1.5 rounded-xl text-xs font-mono-num text-[var(--text-primary)]"
+                    style={{ background: needsUrlPrompt ? 'rgba(245, 158, 11, 0.16)' : 'var(--card-bg)' }}
                   />
                   <div className="sm:col-span-5 flex items-center gap-1.5">
                     <KeyRound className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
@@ -1192,7 +1793,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                       value={keyDrafts[prov.id] ?? ''}
                       onChange={(e) => setKeyDrafts((d) => ({ ...d, [prov.id]: e.target.value }))}
                       placeholder="Seal new API key into Bearer vault"
-                      className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] text-xs text-[var(--text-primary)]"
+                      className="w-full px-3 py-1.5 rounded-xl text-xs text-[var(--text-primary)]"
                       style={{ background: 'var(--card-bg)' }}
                     />
                   </div>
@@ -1216,8 +1817,9 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                             ? `${prov.name}: ${res.testResult.message}`
                             : `Updated ${prov.name} vault credentials.`
                         );
+                        void autoBackupEncryptedVault();
                       } catch (err: unknown) {
-                        setBanner(err instanceof Error ? err.message : `Failed to update ${prov.name}`);
+                        showError(err, `Failed to update ${prov.name}`);
                       } finally {
                         setBusyAction(null);
                       }
@@ -1229,6 +1831,218 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                   </button>
                 </div>
 
+                {/* Manual Model Registration + Stream/Header Options */}
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <input
+                    type="text"
+                    value={manualModelDrafts[prov.id] ?? ''}
+                    onChange={(e) =>
+                      setManualModelDrafts((d) => ({ ...d, [prov.id]: e.target.value }))
+                    }
+                    placeholder="Add manual model ID (e.g. moonshotai/Kimi-K3.1-Pro)"
+                    className="flex-1 min-w-[200px] px-3 py-1.5 rounded-xl text-[11px] font-mono-num text-[var(--text-primary)]"
+                    style={{ background: 'var(--card-bg)' }}
+                  />
+                  <button
+                    type="button"
+                    disabled={busyAction !== null || !(manualModelDrafts[prov.id] ?? '').trim()}
+                    onClick={async () => {
+                      const mid = (manualModelDrafts[prov.id] ?? '').trim();
+                      if (!mid) return;
+                      setBusyAction(`manmod_${prov.id}`);
+                      try {
+                        const res = await addManualModelForProviderApi(prov.id, mid);
+                        syncFromPayload(res);
+                        setManualModelDrafts((d) => ({ ...d, [prov.id]: '' }));
+                        void autoBackupEncryptedVault();
+                        setBanner(`Added manual model ${mid} to ${prov.name}.`);
+                      } catch (err: unknown) {
+                        showError(err, 'Failed to add model');
+                      } finally {
+                        setBusyAction(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-[11px] font-semibold text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+                    style={{ background: 'var(--card-bg)' }}
+                  >
+                    <Plus className="w-3 h-3" />
+                    Add Model
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenOptionsId((cur) => (cur === prov.id ? null : prov.id));
+                      setOptionsDrafts((d) =>
+                        d[prov.id]
+                          ? d
+                          : {
+                              ...d,
+                              [prov.id]: {
+                                streaming: Boolean(prov.providerOptions?.streaming),
+                                sendConversationIdHeader: Boolean(
+                                  prov.providerOptions?.sendConversationIdHeader
+                                ),
+                                conversationIdHeaderName:
+                                  prov.providerOptions?.conversationIdHeaderName ||
+                                  'X-River-Conversation-Id',
+                                temperature: prov.providerOptions?.temperature ?? 0.7,
+                                maxTokens: prov.providerOptions?.maxTokens ?? 2048,
+                                enableThinking:
+                                  prov.providerOptions?.enableThinking === undefined
+                                    ? null
+                                    : prov.providerOptions.enableThinking,
+                              },
+                            }
+                      );
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    style={{ background: 'var(--card-bg)' }}
+                  >
+                    <Settings2 className="w-3 h-3" />
+                    Stream &amp; Header Options
+                  </button>
+                </div>
+
+                {openOptionsId === prov.id && (
+                  <div
+                    className="rounded-xl p-3 grid grid-cols-1 sm:grid-cols-12 gap-2 items-center text-[11px]"
+                    style={{ background: 'var(--card-bg)' }}
+                  >
+                    <label className="sm:col-span-2 inline-flex items-center gap-1.5 font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(optionsDrafts[prov.id]?.streaming)}
+                        onChange={(e) =>
+                          setOptionsDrafts((d) => ({
+                            ...d,
+                            [prov.id]: { ...d[prov.id], streaming: e.target.checked },
+                          }))
+                        }
+                        className="accent-[var(--accent)]"
+                      />
+                      <span>SSE Stream</span>
+                    </label>
+                    <label className="sm:col-span-2 inline-flex items-center gap-1.5 font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(optionsDrafts[prov.id]?.sendConversationIdHeader)}
+                        onChange={(e) =>
+                          setOptionsDrafts((d) => ({
+                            ...d,
+                            [prov.id]: {
+                              ...d[prov.id],
+                              sendConversationIdHeader: e.target.checked,
+                            },
+                          }))
+                        }
+                        className="accent-[var(--accent)]"
+                      />
+                      <span>UUID Header</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={optionsDrafts[prov.id]?.conversationIdHeaderName || 'X-River-Conversation-Id'}
+                      onChange={(e) =>
+                        setOptionsDrafts((d) => ({
+                          ...d,
+                          [prov.id]: {
+                            ...d[prov.id],
+                            conversationIdHeaderName: e.target.value,
+                          },
+                        }))
+                      }
+                      className="sm:col-span-3 px-2 py-1 rounded-lg font-mono-num"
+                      style={{ background: 'var(--surface-subtle)' }}
+                    />
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      max="2"
+                      value={optionsDrafts[prov.id]?.temperature ?? 0.7}
+                      onChange={(e) =>
+                        setOptionsDrafts((d) => ({
+                          ...d,
+                          [prov.id]: {
+                            ...d[prov.id],
+                            temperature: Number(e.target.value),
+                          },
+                        }))
+                      }
+                      className="sm:col-span-1 px-2 py-1 rounded-lg font-mono-num"
+                      style={{ background: 'var(--surface-subtle)' }}
+                    />
+                    <input
+                      type="number"
+                      step="128"
+                      min="128"
+                      max="32768"
+                      value={optionsDrafts[prov.id]?.maxTokens ?? 2048}
+                      onChange={(e) =>
+                        setOptionsDrafts((d) => ({
+                          ...d,
+                          [prov.id]: {
+                            ...d[prov.id],
+                            maxTokens: Number(e.target.value),
+                          },
+                        }))
+                      }
+                      className="sm:col-span-1 px-2 py-1 rounded-lg font-mono-num"
+                      style={{ background: 'var(--surface-subtle)' }}
+                    />
+                    <select
+                      value={
+                        optionsDrafts[prov.id]?.enableThinking === null ||
+                        optionsDrafts[prov.id]?.enableThinking === undefined
+                          ? 'omit'
+                          : optionsDrafts[prov.id]?.enableThinking
+                            ? 'true'
+                            : 'false'
+                      }
+                      onChange={(e) =>
+                        setOptionsDrafts((d) => ({
+                          ...d,
+                          [prov.id]: {
+                            ...d[prov.id],
+                            enableThinking:
+                              e.target.value === 'omit' ? null : e.target.value === 'true',
+                          },
+                        }))
+                      }
+                      className="sm:col-span-2 px-2 py-1 rounded-lg"
+                      style={{ background: 'var(--surface-subtle)' }}
+                    >
+                      <option value="omit">Thinking: Default</option>
+                      <option value="false">Thinking: Off</option>
+                      <option value="true">Thinking: On</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={async () => {
+                        setBusyAction(`opts_${prov.id}`);
+                        try {
+                          const res = await saveProviderConfigApi(prov.id, {
+                            providerOptions: optionsDrafts[prov.id],
+                          });
+                          syncFromPayload(res);
+                          void autoBackupEncryptedVault();
+                          setOpenOptionsId(null);
+                          setBanner(`Saved stream & header options for ${prov.name}.`);
+                        } catch (err: unknown) {
+                          showError(err, 'Failed to save options');
+                        } finally {
+                          setBusyAction(null);
+                        }
+                      }}
+                      className="sm:col-span-1 px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer"
+                      style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+                    >
+                      Save
+                    </button>
+                  </div>
+                )}
+
                 {/* Discovered Model Pool Selector */}
                 {provModels.length > 0 && (
                   <div className="flex flex-wrap gap-1.5 pt-1 max-h-40 overflow-y-auto">
@@ -1237,14 +2051,14 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                         key={model.id}
                         type="button"
                         onClick={async () => {
-                          const res = await toggleModelInPoolApi(model.id);
-                          syncFromPayload(res);
+                          try {
+                            const res = await toggleModelInPoolApi(model.id);
+                            syncFromPayload(res);
+                          } catch (err: unknown) {
+                            showError(err, `Failed to toggle ${model.displayName}`);
+                          }
                         }}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
-                          model.selectedForPool
-                            ? 'border-[var(--accent)] font-bold text-[var(--accent)]'
-                            : 'border-[var(--border-subtle)] text-[var(--text-secondary)]'
-                        }`}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer transition-colors ${ model.selectedForPool ? ' font-bold text-[var(--accent)]' : ' text-[var(--text-secondary)]' }`}
                         style={{
                           background: model.selectedForPool ? 'var(--accent-soft)' : 'var(--card-bg)',
                         }}
@@ -1261,28 +2075,35 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
         </div>
       </section>
 
-      {/* 12-Agent Assignment Matrix */}
+      {/* 15-Agent Assignment Matrix */}
       <section className="pitch-glass-card rounded-3xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2 text-sm font-display font-bold text-[var(--text-primary)]">
               <TacticalShieldIcon className="w-4 h-4 text-[var(--accent)]" />
-              Analytical &amp; Critic Consensus Routing
+              Analytical, Critic &amp; Post-Mortem Consensus Routing (15 Roles)
             </div>
             <p className="text-xs text-[var(--text-muted)] mt-0.5">
-              Spread models from your selected pool across the researcher, specialists, 10 critic
-              angles, and value judges.
+              Spread models from your selected pool across the researcher, specialists, critics,
+              value judges, and post-mortem learning agents.
             </p>
           </div>
 
           <button
             type="button"
             onClick={async () => {
-              const res = await autoSpreadAgentsApi();
-              syncFromPayload(res);
-              setBanner('Distributed selected pool models and fallbacks across all 12 roles.');
+              setBusyAction('autospread');
+              try {
+                const res = await autoSpreadAgentsApi();
+                syncFromPayload(res);
+                setBanner('Distributed selected pool models and fallbacks across all 15 roles.');
+              } catch (err: unknown) {
+                showError(err, 'Failed to distribute pool models');
+              } finally {
+                setBusyAction(null);
+              }
             }}
-            className="px-3.5 py-2 rounded-xl border border-[var(--accent-border)] text-xs font-bold text-[var(--accent)] cursor-pointer"
+            className="px-3.5 py-2 rounded-xl text-xs font-bold text-[var(--accent)] cursor-pointer"
             style={{ background: 'var(--accent-soft)' }}
           >
             Auto-Spread Selected Models
@@ -1290,9 +2111,9 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs border-collapse">
+          <table className="w-full text-left text-xs">
             <thead>
-              <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+              <tr className="text-[var(--text-muted)]">
                 <th className="py-2 pr-3 font-semibold">Role</th>
                 <th className="py-2 pr-3 font-semibold">Mandate</th>
                 <th className="py-2 pr-3 font-semibold">Primary Model</th>
@@ -1300,7 +2121,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                 <th className="py-2 font-semibold text-right">Enabled</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[var(--border-subtle)]">
+            <tbody className="">
               {(adminData?.agents ?? []).map((agent) => (
                 <tr key={agent.id}>
                   <td className="py-2.5 pr-3 font-bold text-[var(--text-primary)] whitespace-nowrap">
@@ -1313,12 +2134,16 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                     <select
                       value={agent.assignedModelId}
                       onChange={async (e) => {
-                        const res = await updateAgentAssignmentApi(agent.id, {
-                          assignedModelId: e.target.value,
-                        });
-                        syncFromPayload(res);
+                        try {
+                          const res = await updateAgentAssignmentApi(agent.id, {
+                            assignedModelId: e.target.value,
+                          });
+                          syncFromPayload(res);
+                        } catch (err: unknown) {
+                          showError(err, `Failed to update primary model for ${agent.name}`);
+                        }
                       }}
-                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] text-xs text-[var(--text-primary)] max-w-[200px]"
+                      className="px-2.5 py-1.5 rounded-lg text-xs text-[var(--text-primary)] max-w-[200px]"
                       style={{ background: 'var(--surface-subtle)' }}
                     >
                       {(adminData?.models ?? []).map((m) => (
@@ -1332,12 +2157,16 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                     <select
                       value={agent.fallbackModelId}
                       onChange={async (e) => {
-                        const res = await updateAgentAssignmentApi(agent.id, {
-                          fallbackModelId: e.target.value,
-                        });
-                        syncFromPayload(res);
+                        try {
+                          const res = await updateAgentAssignmentApi(agent.id, {
+                            fallbackModelId: e.target.value,
+                          });
+                          syncFromPayload(res);
+                        } catch (err: unknown) {
+                          showError(err, `Failed to update fallback model for ${agent.name}`);
+                        }
                       }}
-                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] text-xs text-[var(--text-primary)] max-w-[200px]"
+                      className="px-2.5 py-1.5 rounded-lg text-xs text-[var(--text-primary)] max-w-[200px]"
                       style={{ background: 'var(--surface-subtle)' }}
                     >
                       {(adminData?.models ?? []).map((m) => (
@@ -1352,10 +2181,14 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                       type="checkbox"
                       checked={agent.enabled}
                       onChange={async (e) => {
-                        const res = await updateAgentAssignmentApi(agent.id, {
-                          enabled: e.target.checked,
-                        });
-                        syncFromPayload(res);
+                        try {
+                          const res = await updateAgentAssignmentApi(agent.id, {
+                            enabled: e.target.checked,
+                          });
+                          syncFromPayload(res);
+                        } catch (err: unknown) {
+                          showError(err, `Failed to update ${agent.name}`);
+                        }
                       }}
                       className="accent-[var(--accent)]"
                     />
@@ -1366,6 +2199,13 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
           </table>
         </div>
       </section>
+
+      <ErrorDialog
+        error={errorModal?.state ?? null}
+        onClose={() => setErrorModal(null)}
+        onRetry={errorModal?.onRetry}
+        showTechnicalDetails={true}
+      />
     </div>
   );
 };

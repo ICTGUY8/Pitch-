@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type { MarketType, MatchPrediction, PublicDashboardPayload } from '../types/pitch';
 import { formatLocalDate, getLocalDateKey } from '../utils/formatting';
 import { MatchCard, MatchCardSkeleton } from '../components/MatchCard';
@@ -23,6 +23,10 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
   const todayLocalStr = getLocalDateKey();
   const [heroImgError, setHeroImgError] = useState(false);
 
+  useEffect(() => {
+    setHeroImgError(false);
+  }, [market]);
+
   const filtered = useMemo(() => {
     if (!data) return [];
     const minKickoffMs = Date.now() - 3 * 3_600_000;
@@ -45,6 +49,23 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
       .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
   }, [data, market, todayLocalStr]);
 
+  const upcomingMarketPicks = useMemo(() => {
+    if (!data) return [];
+    return data.predictions
+      .filter((p) => {
+        if (
+          p.verificationStatus !== 'VERIFIED' ||
+          p.settlementStatus !== 'PENDING' ||
+          p.market !== market
+        ) {
+          return false;
+        }
+        const predLocalDate = formatLocalDate(p.kickoffIso);
+        return Boolean(predLocalDate && predLocalDate > todayLocalStr);
+      })
+      .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
+  }, [data, market, todayLocalStr]);
+
   const leagueGroups = useMemo(() => {
     const map = new Map<string, MatchPrediction[]>();
     for (const pred of filtered) {
@@ -56,7 +77,7 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
     return Array.from(map.entries());
   }, [filtered]);
 
-  const activeCountDisplay = loading ? '—' : String(filtered.length);
+  const activeCountDisplay = loading ? '...' : String(filtered.length);
 
   return (
     <div className="space-y-6">
@@ -77,15 +98,15 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
               className="absolute inset-0"
               style={{
                 background:
-                  'linear-gradient(125deg, rgba(15,23,42,0.95) 0%, rgba(29,78,216,0.75) 55%, rgba(11,27,54,0.95) 100%)',
+                  'linear-gradient(125deg, rgba(15,23,42,0.68) 0%, rgba(29,78,216,0.48) 55%, rgba(11,27,54,0.66) 100%)',
               }}
             />
           )}
 
-          {/* Measured Gradient Scrim for WCAG AA Readability */}
+          {/* Measured Translucent Scrim for WCAG AA Readability */}
           <div
             aria-hidden="true"
-            className="absolute inset-0 bg-gradient-to-t from-black/88 via-black/38 to-black/15"
+            className="absolute inset-0 bg-gradient-to-t from-black/62 via-black/26 to-black/10"
           />
 
           <div className="relative z-10 w-full p-6 sm:p-8">
@@ -114,15 +135,15 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
               className="absolute inset-0"
               style={{
                 background:
-                  'linear-gradient(120deg, rgba(190,18,60,0.45) 0%, rgba(11,27,54,0.92) 50%, rgba(29,78,216,0.5) 100%)',
+                  'linear-gradient(120deg, rgba(190,18,60,0.42) 0%, rgba(11,27,54,0.62) 50%, rgba(29,78,216,0.42) 100%)',
               }}
             />
           )}
 
-          {/* Measured Gradient Scrim for WCAG AA Readability */}
+          {/* Measured Translucent Scrim for WCAG AA Readability */}
           <div
             aria-hidden="true"
-            className="absolute inset-0 bg-gradient-to-t from-black/88 via-black/38 to-black/15"
+            className="absolute inset-0 bg-gradient-to-t from-black/62 via-black/26 to-black/10"
           />
 
           <div className="relative z-10 w-full p-6 sm:p-8">
@@ -151,7 +172,7 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
       {!loading && leagueGroups.length === 0 && (
         <div className="pitch-glass-card rounded-3xl p-10 text-center space-y-2.5">
           <div
-            className="w-11 h-11 rounded-2xl mx-auto flex items-center justify-center border border-[var(--accent-border)]"
+            className="w-11 h-11 rounded-2xl mx-auto flex items-center justify-center"
             style={{ background: 'var(--accent-soft)' }}
           >
             {isOver ? (
@@ -164,8 +185,7 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
             No active {isOver ? 'Over 2.5 Goals' : 'BTTS Yes'} selections right now
           </h2>
           <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto">
-            Only fixtures passing both quantitative probability thresholds and value pricing rules
-            within 1.44–2.20 appear in this slate.
+            New fixtures will appear here as soon as the latest matchday slate is published.
           </p>
         </div>
       )}
@@ -190,6 +210,25 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
             </div>
           </section>
         ))}
+
+      {!loading && upcomingMarketPicks.length > 0 && (
+        <section className="space-y-3 pt-2">
+          <div className="flex items-center justify-between px-1">
+            <h2 className="font-display font-bold text-base text-[var(--text-primary)] flex items-center gap-2.5">
+              <span className="w-1.5 h-5 rounded-full" style={{ background: 'var(--accent-bright)' }} />
+              Upcoming Shortlist
+            </h2>
+            <span className="font-mono-num text-xs font-semibold text-[var(--text-muted)]">
+              {upcomingMarketPicks.length} scheduled ahead
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {upcomingMarketPicks.map((pred) => (
+              <MatchCard key={pred.id} prediction={pred} onSelect={onSelectPrediction} />
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 };

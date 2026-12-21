@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { teamInitials } from '../utils/formatting';
 
 interface TeamCrestBadgeProps {
@@ -41,6 +41,10 @@ export const TeamCrestBadge: React.FC<TeamCrestBadgeProps> = ({
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
 
+  useEffect(() => {
+    setImgFailed(false);
+  }, [crestUrl]);
+
   const safeUrl =
     typeof crestUrl === 'string' && crestUrl.startsWith('https://') && !imgFailed
       ? crestUrl
@@ -50,7 +54,7 @@ export const TeamCrestBadge: React.FC<TeamCrestBadgeProps> = ({
     const badgeDims = size === 'sm' ? 'w-9 h-9 p-1' : size === 'lg' ? 'w-14 h-14 p-1.5' : 'w-11 h-11 p-1.5';
     return (
       <div
-        className={`relative ${badgeDims} shrink-0 rounded-full border border-[var(--border-subtle)] bg-white/92 shadow-xs flex items-center justify-center overflow-hidden select-none`}
+        className={`relative ${badgeDims} shrink-0 rounded-full bg-white/95 shadow-xs flex items-center justify-center overflow-hidden select-none`}
         title={teamName}
       >
         <img

@@ -12,15 +12,23 @@ import type {
   AgentTaskRecord,
   AiAgentConfig,
   AiModelRecord,
+  CardSettlementType,
+  EncryptedVaultEnvelope,
   FootballFixture,
+  MarketType,
   MatchPrediction,
   OddsCombination,
   PipelineSettings,
+  PlayerCardPrediction,
+  PostMortemLesson,
+  PostMortemState,
   ProviderConfig,
+  ProviderOptions,
   ProviderType,
   PublicDashboardPayload,
   QuotaMetric,
   SourcedClaim,
+  ThresholdCalibrationEvent,
 } from './src/types/pitch.ts';
 import {
   SUPPORTED_FREE_COMPETITIONS,
@@ -41,8 +49,12 @@ import {
   MIN_PUBLIC_ODDS,
   buildCandidatePredictions,
   isWithinOddsBand,
+  scorelineMatrix,
 } from './src/engine/poissonEngine.ts';
-import { generateCombinations } from './src/engine/oddsCombinationEngine.ts';
+import {
+  generateCombinations,
+  generateSpecialCombinations,
+} from './src/engine/oddsCombinationEngine.ts';
 import {
   evaluatePerformance,
   settleCombination,
@@ -105,6 +117,7 @@ interface ServerState {
   lastScheduledRunDateUtc3: string | null;
   fixtures: FootballFixture[];
   predictions: MatchPrediction[];
+  cardPredictions?: PlayerCardPrediction[];
   combinations: OddsCombination[];
   agentTasks: AgentTaskRecord[];
   tavilyCache: Record<string, TavilyCacheEntry>;
@@ -112,6 +125,7 @@ interface ServerState {
   oddsCacheDateUtc3: string | null;
   yesterdayBackfilledDateUtc3?: string | null;
   weeklyBackfilledThroughUtc3?: string | null;
+  postMortem?: PostMortemState;
 }
 
 interface PermanentLedgerSnapshot {
@@ -121,10 +135,210 @@ interface PermanentLedgerSnapshot {
   lastScheduledRunDateUtc3: string | null;
   yesterdayBackfilledDateUtc3: string | null;
   weeklyBackfilledThroughUtc3: string | null;
-  providerPrefs: Array<{ id: string; enabled: boolean; endpoint: string }>;
+  providerPrefs: Array<{
+    id: string;
+    enabled: boolean;
+    endpoint: string;
+    providerOptions?: ProviderOptions;
+  }>;
+  customProviders?: ProviderConfig[];
+  models?: AiModelRecord[];
+  agents?: AiAgentConfig[];
+  postMortem?: PostMortemState;
   teamCrestCache: Record<string, string>;
   predictions: MatchPrediction[];
+  cardPredictions?: PlayerCardPrediction[];
   combinations: OddsCombination[];
+}
+
+function buildDefaultPostMortemState(): PostMortemState {
+  return {
+    lastAnalyzedIso: null,
+    analyzedPredictionIds: [],
+    over25WinSignals: [],
+    over25LossWarnings: [],
+    bttsWinSignals: [],
+    bttsLossWarnings: [],
+    cardsWinSignals: [],
+    cardsLossWarnings: [],
+    lessons: [],
+    calibrationHistory: [],
+    lastSummary: null,
+  };
+}
+
+function isGenuinePreKickoffPrediction(p: MatchPrediction): boolean {
+  if (p.wasRetroactiveReplay === true) return false;
+  if (p.publishedBeforeKickoff === false) return false;
+  if (typeof p.agentVerdictSummary === 'string' && p.agentVerdictSummary.startsWith('Settled from ')) {
+    return false;
+  }
+  return true;
+}
+
+const FORBIDDEN_CUSTOM_HEADERS = new Set([
+  'host',
+  'content-length',
+  'content-type',
+  'authorization',
+  'cookie',
+  'connection',
+  'transfer-encoding',
+  'accept-encoding',
+]);
+
+function sanitizeCustomHeaders(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanKey = k.trim().replace(/[\r\n:]/g, '');
+    const cleanVal = String(v ?? '').trim().replace(/[\r\n]/g, '');
+    if (!cleanKey || !cleanVal) continue;
+    if (cleanKey.length > 64 || cleanVal.length > 256) continue;
+    if (FORBIDDEN_CUSTOM_HEADERS.has(cleanKey.toLowerCase())) continue;
+    if (!/^[a-zA-Z0-9-]+$/.test(cleanKey)) continue;
+    out[cleanKey] = cleanVal;
+  }
+  return out;
+}
+
+function sanitizeProviderOptions(raw: unknown): ProviderOptions | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const opts: ProviderOptions = {};
+  if (typeof obj.streaming === 'boolean') opts.streaming = obj.streaming;
+  if (typeof obj.sendConversationIdHeader === 'boolean') {
+    opts.sendConversationIdHeader = obj.sendConversationIdHeader;
+  }
+  if (typeof obj.conversationIdHeaderName === 'string') {
+    const header = obj.conversationIdHeaderName.trim().replace(/[\r\n:]/g, '');
+    if (/^[a-zA-Z0-9-]{3,64}$/.test(header) && !FORBIDDEN_CUSTOM_HEADERS.has(header.toLowerCase())) {
+      opts.conversationIdHeaderName = header;
+    }
+  }
+  if (obj.customHeaders) {
+    const cleaned = sanitizeCustomHeaders(obj.customHeaders);
+    if (Object.keys(cleaned).length > 0) opts.customHeaders = cleaned;
+  }
+  if (typeof obj.temperature === 'number' && Number.isFinite(obj.temperature)) {
+    opts.temperature = Math.min(2, Math.max(0, obj.temperature));
+  }
+  if (typeof obj.maxTokens === 'number' && Number.isFinite(obj.maxTokens)) {
+    opts.maxTokens = Math.min(8192, Math.max(64, Math.round(obj.maxTokens)));
+  }
+  if (typeof obj.enableThinking === 'boolean' || obj.enableThinking === null) {
+    opts.enableThinking = obj.enableThinking;
+  }
+  if (Array.isArray(obj.manualModels)) {
+    const cleanedModels = Array.from(
+      new Set(
+        obj.manualModels
+          .map((m) => String(m ?? '').trim())
+          .filter((m) => m.length >= 2 && m.length <= 160)
+      )
+    ).slice(0, 20);
+    if (cleanedModels.length > 0) opts.manualModels = cleanedModels;
+  }
+  return Object.keys(opts).length > 0 ? opts : undefined;
+}
+
+function registerManualModelsForProvider(state: ServerState, provider: ProviderConfig) {
+  const manualList = provider.providerOptions?.manualModels ?? [];
+  if (manualList.length === 0) return;
+  const now = new Date().toISOString();
+  const byId = new Map(state.models.map((m) => [m.id, m]));
+  for (const modelId of manualList) {
+    const recId = `${provider.id}_${modelId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+    const prev = byId.get(recId);
+    byId.set(recId, {
+      id: recId,
+      providerId: provider.id,
+      providerName: provider.name,
+      modelIdentifier: modelId,
+      displayName: modelId,
+      freeAvailable: true,
+      selectedForPool: prev ? prev.selectedForPool : true,
+      contextCapacity: prev?.contextCapacity ?? 128_000,
+      supportsReasoning: true,
+      supportsStructuredOutput: true,
+      supportsTools: true,
+      available: true,
+      latencyMs: prev?.latencyMs ?? 0,
+      lastTestedStatus: 'MANUAL_CONFIGURED',
+      createdAt: prev?.createdAt ?? now,
+      updatedAt: now,
+    });
+  }
+  state.models = Array.from(byId.values());
+}
+
+function buildOpenAiCompatRequest(
+  provider: ProviderConfig,
+  apiKey: string | null,
+  modelIdentifier: string,
+  prompt: string,
+  defaultMaxTokens: number
+): { headers: Record<string, string>; body: Record<string, unknown>; isStreaming: boolean } {
+  const opts = provider.providerOptions ?? {};
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    ...sanitizeCustomHeaders(opts.customHeaders),
+  };
+  if (opts.sendConversationIdHeader) {
+    const hdrName = opts.conversationIdHeaderName || 'X-River-Conversation-Id';
+    headers[hdrName] = crypto.randomUUID().toLowerCase();
+  }
+  const isStreaming = Boolean(opts.streaming);
+  const body: Record<string, unknown> = {
+    model: modelIdentifier,
+    stream: isStreaming,
+    temperature: typeof opts.temperature === 'number' ? opts.temperature : 0.4,
+    max_tokens: typeof opts.maxTokens === 'number' ? Math.max(defaultMaxTokens, opts.maxTokens) : defaultMaxTokens,
+    messages: [{ role: 'user', content: prompt }],
+  };
+  if (typeof opts.enableThinking === 'boolean') {
+    body.chat_template_kwargs = { enable_thinking: opts.enableThinking };
+  }
+  return { headers, body, isStreaming };
+}
+
+async function readOpenAiSseCompletion(resp: globalThis.Response): Promise<string> {
+  if (!resp.body) return '';
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let assembled = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const data = trimmed.slice(5).trim();
+        if (!data || data === '[DONE]') return assembled.trim();
+        try {
+          const parsed = JSON.parse(data);
+          const delta =
+            parsed?.choices?.[0]?.delta?.content ??
+            parsed?.choices?.[0]?.message?.content ??
+            '';
+          if (typeof delta === 'string') {
+            assembled += delta;
+          }
+        } catch {
+          // ignore malformed SSE keepalive chunks
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return assembled.trim();
 }
 
 function ensureDataDir() {
@@ -620,20 +834,28 @@ function loadState(secrets: ServerSecrets): ServerState {
 
     if (raw || ledger) {
       const defaultsProviders = buildDefaultProviders(envFlags);
+      const defaultProviderIds = new Set(defaultsProviders.map((dp) => dp.id));
       const rawProviders = Array.isArray(raw?.providers) ? raw.providers : [];
-      const existingProviders = rawProviders.filter(
-        (ep) => ep && ep.id !== 'ollama' && String(ep.providerType) !== 'OLLAMA'
-      );
+      const ledgerCustomProviders = Array.isArray(ledger?.customProviders)
+        ? ledger.customProviders
+        : [];
+      const existingProviders = [
+        ...rawProviders,
+        ...ledgerCustomProviders.filter(
+          (cp) => cp && cp.id && !rawProviders.some((rp) => rp?.id === cp.id)
+        ),
+      ].filter((ep) => ep && ep.id !== 'ollama' && String(ep.providerType) !== 'OLLAMA');
       const providerBase = [
         ...existingProviders,
         ...defaultsProviders.filter((dp) => !existingProviders.some((ep) => ep.id === dp.id)),
       ].map((p) => {
         const pref = ledger?.providerPrefs?.find((lp) => lp.id === p.id);
-        if (!raw && pref) {
+        if (pref && (!raw || !p.providerOptions)) {
           return {
             ...p,
-            enabled: typeof pref.enabled === 'boolean' ? pref.enabled : p.enabled,
-            endpoint: pref.endpoint || p.endpoint,
+            enabled: !raw && typeof pref.enabled === 'boolean' ? pref.enabled : p.enabled,
+            endpoint: (!raw && pref.endpoint) ? pref.endpoint : p.endpoint,
+            providerOptions: p.providerOptions ?? pref.providerOptions,
           };
         }
         return p;
@@ -641,9 +863,12 @@ function loadState(secrets: ServerSecrets): ServerState {
       const mergedProviders = syncProviderKeyMetadata(providerBase, secrets);
 
       const defaultModels = buildDefaultGeminiModels();
-      const existingModels = (Array.isArray(raw?.models) ? raw.models : []).filter(
-        (m) => m && m.providerId !== 'ollama' && !m.id.startsWith('ollama_')
-      );
+      const rawModels = Array.isArray(raw?.models) ? raw.models : [];
+      const ledgerModels = Array.isArray(ledger?.models) ? ledger.models : [];
+      const existingModels = [
+        ...rawModels,
+        ...ledgerModels.filter((lm) => lm && lm.id && !rawModels.some((rm) => rm?.id === lm.id)),
+      ].filter((m) => m && m.providerId !== 'ollama' && !m.id.startsWith('ollama_'));
       const mergedModels = [
         ...existingModels.map((m) => ({
           ...m,
@@ -651,6 +876,7 @@ function loadState(secrets: ServerSecrets): ServerState {
         })),
         ...defaultModels.filter((dm) => !existingModels.some((em) => em.id === dm.id)),
       ];
+      void defaultProviderIds;
 
       const defaultQuotas = buildDefaultQuotas();
       const existingQuotas = Array.isArray(raw?.quotas) ? raw.quotas : [];
@@ -715,9 +941,16 @@ function loadState(secrets: ServerSecrets): ServerState {
         : [];
 
       const defaultAgents = buildDefaultAgents();
-      const loadedAgents: AiAgentConfig[] = (
-        Array.isArray(raw?.agents) && raw.agents.length > 0 ? raw.agents : defaultAgents
-      ).map((ag, idx) => ({
+      const rawAgents = Array.isArray(raw?.agents) && raw.agents.length > 0
+        ? raw.agents
+        : Array.isArray(ledger?.agents) && ledger.agents.length > 0
+          ? ledger.agents
+          : defaultAgents;
+      const mergedAgentsInput = [
+        ...rawAgents,
+        ...defaultAgents.filter((da) => !rawAgents.some((ra) => ra.id === da.id)),
+      ];
+      const loadedAgents: AiAgentConfig[] = mergedAgentsInput.map((ag, idx) => ({
         ...ag,
         assignedModelId: ag.assignedModelId?.startsWith('ollama_')
           ? (defaultAgents[idx]?.assignedModelId ?? '')
@@ -726,6 +959,12 @@ function loadState(secrets: ServerSecrets): ServerState {
           ? (defaultAgents[idx]?.fallbackModelId ?? '')
           : ag.fallbackModelId,
       }));
+
+      const mergedPostMortem: PostMortemState = {
+        ...buildDefaultPostMortemState(),
+        ...(ledger?.postMortem || {}),
+        ...(raw?.postMortem || {}),
+      };
 
       const state: ServerState = {
         settings: mergedSettings,
@@ -741,7 +980,15 @@ function loadState(secrets: ServerSecrets): ServerState {
           : (raw?.lastScheduledRunDateUtc3 ?? ledger?.lastScheduledRunDateUtc3 ?? null),
         fixtures: loadedFixtures,
         predictions: cleanedPredictions,
-        combinations: Array.from(comboMap.values()).slice(0, 150),
+        cardPredictions: [
+          ...(Array.isArray(raw?.cardPredictions) ? raw.cardPredictions : []),
+          ...(Array.isArray(ledger?.cardPredictions)
+            ? ledger.cardPredictions.filter(
+                (lc) => !(Array.isArray(raw?.cardPredictions) && raw.cardPredictions.some((rc) => rc?.id === lc?.id))
+              )
+            : []),
+        ].slice(0, 120),
+        combinations: Array.from(comboMap.values()).slice(0, 180),
         agentTasks: Array.isArray(raw?.agentTasks) ? raw.agentTasks.slice(0, 200) : [],
         tavilyCache: raw?.tavilyCache || {},
         teamCrestCache: mergedCrests,
@@ -750,7 +997,11 @@ function loadState(secrets: ServerSecrets): ServerState {
           raw?.yesterdayBackfilledDateUtc3 ?? ledger?.yesterdayBackfilledDateUtc3 ?? null,
         weeklyBackfilledThroughUtc3:
           raw?.weeklyBackfilledThroughUtc3 ?? ledger?.weeklyBackfilledThroughUtc3 ?? null,
+        postMortem: mergedPostMortem,
       };
+      for (const p of state.providers) {
+        registerManualModelsForProvider(state, p);
+      }
       refreshQuotaWindows(state);
       const removedOllama = rawProviders.length !== existingProviders.length;
       if ((!raw && ledger) || !fs.existsSync(LEDGER_FILE) || removedOllama) {
@@ -774,6 +1025,7 @@ function loadState(secrets: ServerSecrets): ServerState {
     lastScheduledRunDateUtc3: null,
     fixtures: [],
     predictions: [],
+    cardPredictions: [],
     combinations: [],
     agentTasks: [],
     tavilyCache: {},
@@ -781,6 +1033,7 @@ function loadState(secrets: ServerSecrets): ServerState {
     oddsCacheDateUtc3: null,
     yesterdayBackfilledDateUtc3: null,
     weeklyBackfilledThroughUtc3: null,
+    postMortem: buildDefaultPostMortemState(),
   };
   saveState(initial);
   return initial;
@@ -791,22 +1044,34 @@ function saveState(state: ServerState) {
   ensureLedgerDir();
   const crestEntries = Object.entries(state.teamCrestCache || {}).slice(-600);
   const prioritizedPredictions = prioritizePredictionsForPersistence(state.predictions);
-  const trimmedCombinations = state.combinations.slice(0, 150);
+  const trimmedCombinations = state.combinations.slice(0, 180);
   const trimmedCrests = Object.fromEntries(crestEntries);
+  const defaultIds = new Set(buildDefaultProviders(getEnvKeyFlags()).map((d) => d.id));
+  const customProviders = state.providers
+    .filter((p) => !defaultIds.has(p.id))
+    .map((p) => ({
+      ...p,
+      hasKey: false,
+      hasAdminOverride: false,
+      vaultBearerRef: undefined,
+      maskedKeyHint: p.hasKey ? 'vault-backed' : 'unconfigured',
+    }));
 
   const trimmed: ServerState = {
     ...state,
     agentTasks: state.agentTasks.slice(0, 200),
     fixtures: state.fixtures.slice(0, 350),
     predictions: prioritizedPredictions,
+    cardPredictions: (state.cardPredictions ?? []).slice(0, 120),
     combinations: trimmedCombinations,
     teamCrestCache: trimmedCrests,
+    postMortem: state.postMortem ?? buildDefaultPostMortemState(),
   };
   fs.writeFileSync(STATE_FILE, JSON.stringify(trimmed, null, 2), 'utf8');
 
-  // Persist sanitized, non-secret Mon-Sun ledger in /ledger so container/data resets never erase history
+  // Persist sanitized, non-secret ledger in /ledger so container/data resets preserve history, custom providers, models & learnings
   const ledgerSnapshot: PermanentLedgerSnapshot = {
-    version: 1,
+    version: 2,
     updatedAt: new Date().toISOString(),
     settings: state.settings,
     lastScheduledRunDateUtc3: state.lastScheduledRunDateUtc3,
@@ -816,9 +1081,19 @@ function saveState(state: ServerState) {
       id: p.id,
       enabled: Boolean(p.enabled),
       endpoint: p.endpoint || '',
+      providerOptions: p.providerOptions,
     })),
+    customProviders,
+    models: state.models.slice(0, 250),
+    agents: state.agents,
+    postMortem: trimmed.postMortem,
     teamCrestCache: trimmedCrests,
-    predictions: prioritizedPredictions.filter((p) => p.verificationStatus === 'VERIFIED'),
+    predictions: prioritizedPredictions.filter(
+      (p) => p.verificationStatus === 'VERIFIED' && isGenuinePreKickoffPrediction(p)
+    ),
+    cardPredictions: (state.cardPredictions ?? [])
+      .filter((c) => c.verificationStatus === 'VERIFIED' && c.publishedBeforeKickoff !== false)
+      .slice(0, 120),
     combinations: trimmedCombinations,
   };
   fs.writeFileSync(LEDGER_FILE, JSON.stringify(ledgerSnapshot, null, 2), 'utf8');
@@ -933,8 +1208,9 @@ function verifyAdminPasscode(candidateRaw: string, secrets: ServerSecrets): bool
   return timingSafeStringMatch(candidate, getEnvAdminPasscode());
 }
 
-function signSessionToken(signingSecret: string): string {
-  const exp = Date.now() + 7 * 24 * 3_600_000;
+function signSessionToken(signingSecret: string, rememberDevice = false): string {
+  const durationMs = rememberDevice ? 30 * 24 * 3_600_000 : 24 * 3_600_000;
+  const exp = Date.now() + durationMs;
   const jti = crypto.randomBytes(12).toString('hex');
   const payload = Buffer.from(JSON.stringify({ role: 'owner', exp, jti })).toString('base64url');
   const sig = crypto.createHmac('sha256', signingSecret).update(payload).digest('base64url');
@@ -1182,9 +1458,17 @@ async function discoverOpenAiCompatModels(provider: ProviderConfig, apiKey: stri
     };
   }
   const start = Date.now();
+  const reqHeaders: Record<string, string> = {
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    ...sanitizeCustomHeaders(provider.providerOptions?.customHeaders),
+  };
+  if (provider.providerOptions?.sendConversationIdHeader) {
+    const hdrName = provider.providerOptions.conversationIdHeaderName || 'X-River-Conversation-Id';
+    reqHeaders[hdrName] = crypto.randomUUID().toLowerCase();
+  }
   let activeBase = base;
   let resp = await fetch(`${activeBase}/models`, {
-    headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+    headers: reqHeaders,
     redirect: 'error',
     signal: AbortSignal.timeout(15_000),
   });
@@ -1192,7 +1476,7 @@ async function discoverOpenAiCompatModels(provider: ProviderConfig, apiKey: stri
   if (!resp.ok && resp.status === 404 && !activeBase.endsWith('/v1')) {
     const v1Base = `${activeBase}/v1`;
     const v1Resp = await fetch(`${v1Base}/models`, {
-      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+      headers: reqHeaders,
       redirect: 'error',
       signal: AbortSignal.timeout(15_000),
     });
@@ -1206,6 +1490,29 @@ async function discoverOpenAiCompatModels(provider: ProviderConfig, apiKey: stri
   }
   const latencyMs = Date.now() - start;
   if (!resp.ok) {
+    const manualList = provider.providerOptions?.manualModels ?? [];
+    if (manualList.length > 0) {
+      const now = new Date().toISOString();
+      const manualModels: AiModelRecord[] = manualList.map((id) => ({
+        id: `${provider.id}_${id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120),
+        providerId: provider.id,
+        providerName: provider.name,
+        modelIdentifier: id,
+        displayName: id,
+        freeAvailable: true,
+        selectedForPool: true,
+        contextCapacity: 128_000,
+        supportsReasoning: true,
+        supportsStructuredOutput: true,
+        supportsTools: true,
+        available: true,
+        latencyMs,
+        lastTestedStatus: 'MANUAL_CONFIGURED',
+        createdAt: now,
+        updatedAt: now,
+      }));
+      return { success: true, latencyMs, models: manualModels };
+    }
     return {
       success: false,
       latencyMs,
@@ -1335,7 +1642,7 @@ async function invokeModelText(
       return { success: false, text: '', error: `HTTP ${compatResp.status}` };
     }
 
-    // OpenAI-compatible (OpenRouter, Groq, OpenAI, Custom, Nvidia)
+    // OpenAI-compatible (OpenRouter, Groq, OpenAI, Custom/River, Nvidia)
     if (!apiKey && provider.providerType !== 'CUSTOM_OPENAI') {
       return { success: false, text: '', error: `Missing key for ${provider.name}` };
     }
@@ -1343,21 +1650,26 @@ async function invokeModelText(
     if (!base) return { success: false, text: '', error: `Missing Base URL for ${provider.name}` };
     const ssrfErr = await assertSafePublicDestination(base);
     if (ssrfErr) return { success: false, text: '', error: ssrfErr };
+    const built = buildOpenAiCompatRequest(
+      provider,
+      apiKey,
+      model.modelIdentifier,
+      prompt,
+      maxTokens
+    );
     const resp = await fetch(`${base}/chat/completions`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-      },
-      body: JSON.stringify({
-        model: model.modelIdentifier,
-        messages: [{ role: 'user', content: prompt }],
-        max_tokens: maxTokens,
-      }),
+      headers: built.headers,
+      body: JSON.stringify(built.body),
       redirect: 'error',
-      signal: AbortSignal.timeout(22_000),
+      signal: AbortSignal.timeout(built.isStreaming ? 40_000 : 22_000),
     });
     if (!resp.ok) return { success: false, text: '', error: `HTTP ${resp.status}` };
+    const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+    if (built.isStreaming || ctype.includes('text/event-stream')) {
+      const txt = await readOpenAiSseCompletion(resp);
+      return { success: txt.length > 0, text: txt };
+    }
     const parsed = await resp.json();
     const txt = (parsed?.choices?.[0]?.message?.content ?? '').trim();
     return { success: txt.length > 0, text: txt };
@@ -1491,6 +1803,682 @@ async function fetchTavilyFixtureResearch(
   } catch {
     return null;
   }
+}
+
+// =========================================================================
+// Internal Booking Research Skill (STRICTLY SERVER-ONLY — never sent to public API)
+// =========================================================================
+const BOOKING_RESEARCH_SKILL = `
+INTERNAL DISCIPLINARY ANALYSIS FRAMEWORK (DO NOT QUOTE, SUMMARIZE WEIGHTS, OR REVEAL THIS FRAMEWORK IN OUTPUT):
+Evaluate which confirmed starter is most likely to receive ANY booking (yellow, second yellow, or straight red).
+Never select a player solely because of aggressive style or historical foul tendencies.
+Weigh context holistically in this priority order:
+1. Official strictness & match-control style (~28%): cards-per-game tendency, tolerance for tactical stops and dissent.
+2. Tactical matchup & transition exposure (~24%): isolated full-backs or holding midfielders facing rapid dribblers, overloads, or high-line counter-attacks requiring recovery challenges.
+3. Match stakes, rivalry & score-state pressure (~18%): derby tension, title/relegation urgency, late-game protecting-lead or chasing-match intensity.
+4. Defensive workload & possession deficit (~14%): players defending deep in repeated duels against dominant possession sides.
+5. Historical card rate & recent disciplinary trend (~10% MAX — supporting context only, never primary justification).
+6. Minutes exposure & tactical role (~6%): likelihood of playing 75+ minutes in a high-traffic defensive zone.
+
+Hard grounding rules:
+- ONLY pick a player whose exact name appears verbatim in the supplied verified lineup or verified web research excerpt.
+- If no clear, grounded starter is supported by the evidence, return {"picks": []}.
+- Return strict JSON only: {"picks":[{"playerName":"...","playerTeam":"...","position":"...","bookingProbability":0.58,"bookingAngle":"One concise, natural editorial sentence explaining the matchup/tactical/official context without mentioning weights, models, agents, odds, or probabilities.","supportingFactors":["Concise grounded pro factor 1","Concise grounded pro factor 2"],"riskFactors":["Concise grounded risk or counter-argument 1"]}]}
+`.trim();
+
+function normalizePlayerToken(name: string): string {
+  return name
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function scrubPublicBookingAngle(text: string): string {
+  return sanitizePublicCopy(text)
+    .replace(/\b(?:internal|weighted|formula)\s+framework\b/gi, 'match analysis')
+    .replace(/\b(?:prompt|heuristic|skill)\b/gi, 'check')
+    .replace(/\s+[—–]\s+/g, ', ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, 260);
+}
+
+interface VerifiedLineupContext {
+  refereeName: string | null;
+  players: Array<{ name: string; team: string; position: string; confirmedStarter: boolean }>;
+  evidenceCorpus: string;
+  snippet: string;
+}
+
+async function fetchVerifiedFixtureBookingContext(
+  fixture: FootballFixture,
+  state: ServerState,
+  secrets: ServerSecrets
+): Promise<VerifiedLineupContext | null> {
+  const afProvider = state.providers.find((p) => p.providerType === 'API_FOOTBALL' && p.enabled);
+  const afKey = afProvider ? getProviderSecretKey(afProvider, secrets) : null;
+  const externalId = String(fixture.externalMatchId || '').trim();
+  const isApiFootballId =
+    fixture.source.toLowerCase().includes('api-football') || /^\d+$/.test(externalId);
+
+  let refereeName: string | null = null;
+  const players: Array<{ name: string; team: string; position: string; confirmedStarter: boolean }> = [];
+  const evidenceParts: string[] = [];
+
+  if (afProvider && afKey && isApiFootballId && /^\d+$/.test(externalId)) {
+    const base = afProvider.endpoint.replace(/\/+$/, '');
+    const headers = buildApiFootballHeaders(base, afKey);
+    if (getRemainingQuota(state, 'api_football') >= 3 && consumeQuota(state, 'api_football', 1)) {
+      try {
+        const fxResp = await fetch(`${base}/fixtures?id=${encodeURIComponent(externalId)}`, {
+          headers,
+          signal: AbortSignal.timeout(12_000),
+        });
+        if (fxResp.ok) {
+          const fxJson = await fxResp.json();
+          const refRaw = fxJson?.response?.[0]?.fixture?.referee;
+          if (typeof refRaw === 'string' && refRaw.trim().length > 2) {
+            refereeName = refRaw.split(',')[0].trim().slice(0, 80);
+            evidenceParts.push(`Assigned referee: ${refereeName}`);
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    if (getRemainingQuota(state, 'api_football') >= 2 && consumeQuota(state, 'api_football', 1)) {
+      try {
+        const luResp = await fetch(`${base}/fixtures/lineups?fixture=${encodeURIComponent(externalId)}`, {
+          headers,
+          signal: AbortSignal.timeout(12_000),
+        });
+        if (luResp.ok) {
+          const luJson = await luResp.json();
+          const teamsArr: any[] = Array.isArray(luJson?.response) ? luJson.response : [];
+          for (const teamBlock of teamsArr) {
+            const teamName = String(teamBlock?.team?.name || '').trim();
+            const startXI: any[] = Array.isArray(teamBlock?.startXI) ? teamBlock.startXI : [];
+            for (const entry of startXI) {
+              const pName = String(entry?.player?.name || '').trim();
+              const posCode = String(entry?.player?.pos || '').toUpperCase();
+              const pos =
+                posCode === 'G'
+                  ? 'Goalkeeper'
+                  : posCode === 'D'
+                  ? 'Defender'
+                  : posCode === 'M'
+                  ? 'Midfielder'
+                  : posCode === 'F'
+                  ? 'Forward'
+                  : 'Starter';
+              if (pName && teamName) {
+                players.push({ name: pName, team: teamName, position: pos, confirmedStarter: true });
+                evidenceParts.push(`${pName} (${teamName}, ${pos})`);
+              }
+            }
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  // Optional Tavily web research context when API-Football lineups are not yet posted
+  let snippet = '';
+  const tavilyProvider = state.providers.find((p) => p.providerType === 'TAVILY' && p.enabled);
+  const tavilyKey = tavilyProvider ? getProviderSecretKey(tavilyProvider, secrets) : null;
+  if (tavilyProvider && tavilyKey && (players.length === 0 || !refereeName) && consumeQuota(state, 'tavily', 1)) {
+    try {
+      const query = `${fixture.homeTeam} vs ${fixture.awayTeam} ${fixture.competition} confirmed starting lineup referee preview`;
+      const resp = await fetch('https://api.tavily.com/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          api_key: tavilyKey,
+          query,
+          search_depth: 'basic',
+          max_results: 3,
+          include_answer: true,
+        }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (resp.ok) {
+        const json = await resp.json();
+        const combined = [
+          String(json?.answer || ''),
+          ...(Array.isArray(json?.results) ? json.results.map((r: any) => String(r?.content || '')) : []),
+        ]
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 1400);
+        if (combined.length > 60) {
+          snippet = combined;
+          evidenceParts.push(combined);
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  // Strict verified-only gate: if neither API-Football lineups nor substantive Tavily lineup research exists, hide picks
+  if (players.length === 0 && snippet.length < 120) {
+    return null;
+  }
+
+  return {
+    refereeName,
+    players,
+    evidenceCorpus: evidenceParts.join('\n'),
+    snippet,
+  };
+}
+
+async function runPlayerCardsPipeline(
+  state: ServerState,
+  secrets: ServerSecrets,
+  fixtures: FootballFixture[]
+): Promise<{
+  records: PlayerCardPrediction[];
+  verifiedCount: number;
+  rejectedCount: number;
+}> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const coordinator = state.agents.find((a) => a.agentCode === 'AGENT_01') || state.agents[0];
+  const researcher =
+    state.agents.find((a) => a.roleGroup === 'RESEARCHER' && a.enabled) ||
+    state.agents.find((a) => a.enabled);
+  const specialist =
+    state.agents.find((a) => a.roleGroup === 'SPECIALIST' && a.enabled) || researcher;
+  const critics = state.agents.filter((a) => a.roleGroup === 'CRITIC');
+  if (!researcher) return { records: [], verifiedCount: 0, rejectedCount: 0 };
+
+  const cardsThreshold = Math.min(0.8, Math.max(0.45, state.settings.cardsThreshold ?? 0.52));
+  const pmState = state.postMortem ?? buildDefaultPostMortemState();
+  const winLessons = pmState.cardsWinSignals ?? [];
+  const lossLessons = pmState.cardsLossWarnings ?? [];
+  const lessonHint =
+    winLessons.length > 0 || lossLessons.length > 0
+      ? `\nApply prior booking audit lessons — repeat wins: ${winLessons.slice(0, 2).join('; ') || 'none'}. Avoid traps: ${lossLessons.slice(0, 2).join('; ') || 'none'}.`
+      : '';
+
+  const upcoming = fixtures
+    .filter((f) => {
+      const koMs = parseIsoEpochOrZero(f.kickoffIso);
+      return f.matchStatus === 'SCHEDULED' && (koMs === 0 || koMs > nowMs + 5 * 60_000);
+    })
+    .sort((a, b) => leaguePriorityScore(b.competition) - leaguePriorityScore(a.competition))
+    .slice(0, 6);
+
+  const records: PlayerCardPrediction[] = [];
+  let verifiedCount = 0;
+  let rejectedCount = 0;
+  const existingById = new Map<string, PlayerCardPrediction>(
+    (state.cardPredictions ?? []).map((c) => [c.id, c])
+  );
+
+  for (const fx of upcoming) {
+    const context = await fetchVerifiedFixtureBookingContext(fx, state, secrets);
+    if (!context) continue;
+
+    const lineupText =
+      context.players.length > 0
+        ? context.players
+            .slice(0, 22)
+            .map((p) => `- ${p.name} (${p.team}, ${p.position})`)
+            .join('\n')
+        : 'No official API lineup yet — rely strictly on named confirmed starters in the research excerpt below.';
+
+    // Stage 1: Coordinator + Researcher draft grounded starter candidates
+    const draftPrompt = `${BOOKING_RESEARCH_SKILL}
+
+MATCH: ${fx.homeTeam} vs ${fx.awayTeam} (${fx.competition})
+REFEREE: ${context.refereeName || 'Not yet officially confirmed'}
+HOME FORM: ${fx.homeForm || 'N/A'} | AWAY FORM: ${fx.awayForm || 'N/A'}
+VERIFIED STARTING LINEUP:
+${lineupText}
+${context.snippet ? `\nVERIFIED WEB RESEARCH EXCERPT:\n${context.snippet}` : ''}${lessonHint}
+
+Return 0 to 2 strictly verified starter picks in JSON format.`;
+
+    const aiRes = await runAgentWithFallback(researcher, draftPrompt, state, secrets);
+    if (!aiRes.text) continue;
+
+    const jsonMatch = aiRes.text.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) continue;
+    let parsed: {
+      picks?: Array<{
+        playerName?: string;
+        playerTeam?: string;
+        position?: string;
+        bookingProbability?: number;
+        bookingAngle?: string;
+        supportingFactors?: string[];
+        riskFactors?: string[];
+      }>;
+    };
+    try {
+      parsed = JSON.parse(jsonMatch[0]);
+    } catch {
+      continue;
+    }
+
+    const corpusNorm = normalizePlayerToken(context.evidenceCorpus);
+    const picks = Array.isArray(parsed?.picks) ? parsed.picks.slice(0, 2) : [];
+
+    for (const pick of picks) {
+      const playerName = String(pick?.playerName || '').trim().slice(0, 80);
+      const rawTeam = String(pick?.playerTeam || '').trim().slice(0, 80);
+      const position = String(pick?.position || 'Midfielder').trim().slice(0, 40) || 'Midfielder';
+      const angle = scrubPublicBookingAngle(String(pick?.bookingAngle || ''));
+      if (playerName.length < 3 || angle.length < 18) continue;
+
+      const playerNorm = normalizePlayerToken(playerName);
+      const lineupMatch = context.players.find(
+        (lp) =>
+          normalizePlayerToken(lp.name) === playerNorm ||
+          (playerNorm.length >= 5 && normalizePlayerToken(lp.name).includes(playerNorm))
+      );
+
+      // Hard anti-hallucination guard: player MUST appear verbatim in verified lineup or web excerpt
+      const verifiedInSnippet = playerNorm.length >= 5 && corpusNorm.includes(playerNorm);
+      if (!lineupMatch && !verifiedInSnippet) continue;
+
+      const finalName = lineupMatch?.name || playerName;
+      const finalTeam = lineupMatch?.team || (rawTeam.length >= 2 ? rawTeam : fx.homeTeam);
+      const finalPos = lineupMatch?.position || position;
+      const slug = normalizePlayerToken(`${fx.id}_${finalName}`).replace(/\s+/g, '_').slice(0, 96);
+      const id = `card_${slug}`;
+      const existing = existingById.get(id);
+      if (existing && existing.settlementStatus !== 'PENDING') continue;
+
+      // Grounded holistic probability estimate (bounded, never aggression-only)
+      const rawProb =
+        typeof pick?.bookingProbability === 'number' && Number.isFinite(pick.bookingProbability)
+          ? pick.bookingProbability
+          : context.refereeName && lineupMatch
+            ? 0.59
+            : lineupMatch || context.refereeName
+              ? 0.55
+              : 0.5;
+      const bookingProbability = Number(Math.min(0.84, Math.max(0.4, rawProb)).toFixed(4));
+
+      const supportingClaims: SourcedClaim[] = [];
+      const contradictingClaims: SourcedClaim[] = [];
+
+      if (lineupMatch) {
+        supportingClaims.push({
+          claim: `${finalName} confirmed in the starting lineup (${finalPos}).`,
+          source: 'Verified Lineup',
+        });
+      } else {
+        supportingClaims.push({
+          claim: `${finalName} named as expected starter in matchday team-news reporting.`,
+          source: 'Verified Team News',
+        });
+      }
+      if (context.refereeName) {
+        supportingClaims.push({
+          claim: `Match official ${context.refereeName} confirmed for this fixture.`,
+          source: 'Official Assignment',
+        });
+      }
+      if (Array.isArray(pick?.supportingFactors)) {
+        for (const sf of pick.supportingFactors.slice(0, 3)) {
+          const clean = scrubPublicBookingAngle(String(sf || ''));
+          if (clean.length >= 10) {
+            supportingClaims.push({ claim: clean, source: 'Match Context' });
+          }
+        }
+      }
+      if (Array.isArray(pick?.riskFactors)) {
+        for (const rf of pick.riskFactors.slice(0, 2)) {
+          const clean = scrubPublicBookingAngle(String(rf || ''));
+          if (clean.length >= 10) {
+            contradictingClaims.push({ claim: clean, source: 'Pre-Check Risk' });
+          }
+        }
+      }
+
+      // Stage 2: Specialist Booking Review (with post-mortem lessons injected)
+      if (specialist?.enabled) {
+        const specPrompt =
+          `Provide 1 concise, neutral sentence assessing why ${finalName} (${finalTeam}, ${finalPos}) in ${fx.homeTeam} vs ${fx.awayTeam} ` +
+          `carries booking exposure based ONLY on officiating, tactical matchup, stakes, defensive workload, and starter minutes (never foul/aggression reputation alone). ` +
+          `Referee: ${context.refereeName || 'Not yet confirmed'}. Context: ${angle}.${lessonHint} Never mention weights, models, odds, or guaranteed outcomes.`;
+        const specRes = await runAgentWithFallback(specialist, specPrompt, state, secrets);
+        const cleanSpec = scrubPublicBookingAngle(specRes.text || '');
+        if (cleanSpec.length >= 16) {
+          supportingClaims.push({
+            claim: cleanSpec.slice(0, 200),
+            source: 'Tactical Review',
+          });
+        }
+      }
+
+      // Stage 3: 10 Adversarial Critic Challenges (same rigor & quota rhythm as goals)
+      let criticPasses = 0;
+      const criticTotal = 10;
+      const hasStrongContext = Boolean(lineupMatch && context.refereeName);
+      const isAggressionOnly =
+        /\b(aggressive|hot-head|dirty|reckless|foul merchant|always fouled|always fouls)\b/i.test(
+          angle
+        ) && !/\b(referee|official|transition|duel|midfield|full-back|counter|stakes|derby|workload|possession|defend|tactical|minutes)\b/i.test(angle);
+
+      const criticAngles = [
+        'referee assignment confirmation & whistle consistency',
+        'tactical matchup & wide/central transition exposure',
+        'match stakes, rivalry intensity & score-state pressure',
+        'defensive workload & possession-deficit duel volume',
+        'anti-aggression-only check (must rest on holistic match context, not foul reputation alone)',
+        'rotation, early-substitution & minutes-security risk',
+        'card accumulation / suspension caution-avoidance bias',
+        'positional discipline vs tactical role shift',
+        'verified lineup & research source reliability',
+        'threshold edge & variance control vs prior booking loss warnings',
+      ];
+
+      let liveCriticCalls = 0;
+      let liveCriticConcerns = 0;
+
+      for (let i = 0; i < criticTotal; i++) {
+        const criticAgent = critics[i % Math.max(1, critics.length)] || coordinator;
+        const criticPrompt =
+          `Stress-test ${finalName} (${finalTeam}, ${finalPos}) to receive any card (yellow/second yellow/red) in ${fx.homeTeam} vs ${fx.awayTeam} strictly on: ${criticAngles[i]}. ` +
+          `Referee: ${context.refereeName || 'Not yet confirmed'}. Angle: ${angle}.` +
+          `${lossLessons.length > 0 ? ` Check against prior loss warning: ${lossLessons[0]}.` : ''} ` +
+          `Start reply with PASS or CONCERN followed by 1 factual, neutral sentence without mentioning weights, models, odds, or guarantees.`;
+
+        const cRes =
+          criticAgent?.enabled && i < 4
+            ? await runAgentWithFallback(criticAgent, criticPrompt, state, secrets)
+            : { text: '', modelUsed: 'Booking Stress-Test', usedFallback: true };
+
+        // Independent heuristic checks (each tests a distinct signal instead of duplicating threshold)
+        let heuristicPass = false;
+        if (i === 0) heuristicPass = Boolean(context.refereeName);
+        else if (i === 1) heuristicPass = /\b(full-?back|wing|midfield|transition|counter|duel|overload|press)\b/i.test(angle);
+        else if (i === 2) heuristicPass = /\b(derby|rival|stakes|title|relegation|pressure|final|chase|protect)\b/i.test(angle) || bookingProbability >= cardsThreshold + 0.03;
+        else if (i === 3) heuristicPass = /\b(workload|possession|defend|deep|duels|box|recovery|block)\b/i.test(angle) || bookingProbability >= cardsThreshold;
+        else if (i === 4) heuristicPass = !isAggressionOnly;
+        else if (i === 5) heuristicPass = Boolean(lineupMatch) && /\b(midfield|defender|back|starter|minutes|90)\b/i.test(`${finalPos} ${angle}`);
+        else if (i === 6) heuristicPass = !/\b(one yellow away|suspension risk|cautious to avoid)\b/i.test(angle);
+        else if (i === 7) heuristicPass = Boolean(lineupMatch) && finalPos.length >= 3;
+        else if (i === 8) heuristicPass = Boolean(lineupMatch || verifiedInSnippet);
+        else if (i === 9) heuristicPass = bookingProbability >= cardsThreshold && hasStrongContext;
+
+        const concernMatch = /^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)\b/i.test(cRes.text);
+        const passMatch = /^\s*[*#-]*\s*(PASS|APPROVE|VERIFIED)\b/i.test(cRes.text);
+        if (cRes.text && !cRes.usedFallback) {
+          liveCriticCalls++;
+          if (concernMatch) liveCriticConcerns++;
+        }
+        const passed = cRes.text ? passMatch || (!concernMatch && heuristicPass) : heuristicPass;
+
+        if (passed) {
+          criticPasses++;
+        } else {
+          const cleanConcern = cRes.text
+            ? scrubPublicBookingAngle(
+                cRes.text.replace(/^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)[:\s*-]*/i, '')
+              )
+            : i === 0 && !context.refereeName
+              ? 'Official referee assignment is not yet confirmed.'
+              : i === 4 && isAggressionOnly
+                ? 'Angle leaned too heavily on temperament rather than match context.'
+                : i === 9 && bookingProbability < cardsThreshold
+                  ? 'Projected booking likelihood sits below the active threshold.'
+                  : '';
+          if (cleanConcern.length >= 12) {
+            contradictingClaims.push({
+              claim: cleanConcern.slice(0, 180),
+              source: `Risk Check ${i + 1}`,
+            });
+          }
+        }
+      }
+
+      // Stage 4: Independent Judge Gate (live reviewers retain veto balance when majority raises concern)
+      const liveVeto = liveCriticCalls >= 2 && liveCriticConcerns >= Math.ceil(liveCriticCalls * 0.6);
+      const meetsMinCritics = criticPasses >= 6 && !liveVeto;
+      const meetsThreshold = bookingProbability >= cardsThreshold;
+      const isVerified = Boolean((lineupMatch || verifiedInSnippet) && !isAggressionOnly && meetsMinCritics && meetsThreshold);
+
+      if (isVerified) verifiedCount++;
+      else rejectedCount++;
+
+      const confidenceScore = Number(
+        Math.min(
+          0.92,
+          Math.max(
+            0.35,
+            bookingProbability * 0.52 + (criticPasses / criticTotal) * 0.36 + (hasStrongContext ? 0.08 : 0.02)
+          )
+        ).toFixed(4)
+      );
+
+      const verdictSummary = scrubPublicBookingAngle(
+        isVerified
+          ? `Approved after clearing ${criticPasses}/${criticTotal} tactical & officiating checks with verified starter status.`
+          : `Filtered out after clearing ${criticPasses}/${criticTotal} checks below screening standards.`
+      );
+
+      const record: PlayerCardPrediction = {
+        id,
+        fixtureId: fx.id,
+        homeTeam: fx.homeTeam,
+        awayTeam: fx.awayTeam,
+        competition: fx.competition,
+        kickoffIso: fx.kickoffIso,
+        matchDateUtc3: formatUtc3Date(fx.kickoffIso),
+        playerName: finalName,
+        playerTeam: finalTeam,
+        position: finalPos,
+        confirmedStarter: true,
+        refereeName: context.refereeName,
+        bookingAngle: angle,
+        bookingProbability,
+        confidenceScore,
+        criticPasses,
+        criticCount: criticTotal,
+        verdictSummary,
+        supportingClaims: supportingClaims.slice(0, 6),
+        contradictingClaims: contradictingClaims.slice(0, 6),
+        appliedThreshold: Number(cardsThreshold.toFixed(4)),
+        thresholdMargin: Number((bookingProbability - cardsThreshold).toFixed(4)),
+        isAboveThreshold: bookingProbability > cardsThreshold,
+        rejectionReason: isVerified
+          ? null
+          : !meetsThreshold
+            ? `Probability ${(bookingProbability * 100).toFixed(1)}% below Cards threshold ${(cardsThreshold * 100).toFixed(1)}%.`
+            : isAggressionOnly
+              ? 'Rejected by anti-aggression-only check.'
+              : `Cleared only ${criticPasses}/${criticTotal} critic checks.`,
+        homeCrestUrl: fx.homeCrestUrl || getCachedTeamCrest(state, fx.homeTeam),
+        awayCrestUrl: fx.awayCrestUrl || getCachedTeamCrest(state, fx.awayTeam),
+        verificationStatus: isVerified ? 'VERIFIED' : 'REJECTED',
+        settlementStatus: 'PENDING',
+        settledCardType: null,
+        publishedBeforeKickoff:
+          parseIsoEpochOrZero(fx.kickoffIso) === 0 || parseIsoEpochOrZero(fx.kickoffIso) > nowMs,
+        publishedAtIso: nowIso,
+        createdAt: existing?.createdAt || nowIso,
+        updatedAt: nowIso,
+      };
+      records.push(record);
+    }
+  }
+
+  return { records, verifiedCount, rejectedCount };
+}
+
+async function settlePlayerCardPredictions(
+  state: ServerState,
+  secrets: ServerSecrets
+): Promise<number> {
+  const cards = state.cardPredictions ?? [];
+  if (cards.length === 0) return 0;
+
+  const afProvider = state.providers.find((p) => p.providerType === 'API_FOOTBALL' && p.enabled);
+  const afKey = afProvider ? getProviderSecretKey(afProvider, secrets) : null;
+  const fixtureById = new Map<string, FootballFixture>(state.fixtures.map((f) => [f.id, f]));
+
+  const eventsCache = new Map<string, any[]>();
+  const lineupsCache = new Map<string, Set<string>>();
+  let settled = 0;
+  const nowIso = new Date().toISOString();
+
+  state.cardPredictions = await Promise.all(
+    cards.map(async (card) => {
+      if (card.settlementStatus !== 'PENDING') return card;
+      const fx = fixtureById.get(card.fixtureId);
+      if (!fx) return card;
+
+      if (fx.matchStatus === 'POSTPONED') {
+        settled++;
+        return { ...card, settlementStatus: 'POSTPONED', updatedAt: nowIso };
+      }
+      if (fx.matchStatus === 'CANCELLED') {
+        settled++;
+        return { ...card, settlementStatus: 'VOID', updatedAt: nowIso };
+      }
+      if (fx.matchStatus !== 'FINISHED') return card;
+
+      const extId = String(fx.externalMatchId || '').trim();
+      if (!afProvider || !afKey || !/^\d+$/.test(extId)) return card;
+
+      const base = afProvider.endpoint.replace(/\/+$/, '');
+      const headers = buildApiFootballHeaders(base, afKey);
+
+      if (!eventsCache.has(extId) && consumeQuota(state, 'api_football', 1)) {
+        try {
+          const evResp = await fetch(`${base}/fixtures/events?fixture=${encodeURIComponent(extId)}`, {
+            headers,
+            signal: AbortSignal.timeout(12_000),
+          });
+          if (evResp.ok) {
+            const evJson = await evResp.json();
+            eventsCache.set(extId, Array.isArray(evJson?.response) ? evJson.response : []);
+          }
+        } catch {
+          // leave pending for retry
+        }
+      }
+
+      const events = eventsCache.get(extId);
+      if (!events) return card;
+
+      const playerNorm = normalizePlayerToken(card.playerName);
+      const cardTeamNorm = normalizePlayerToken(card.playerTeam || '');
+      const playerParts = playerNorm.split(' ').filter(Boolean);
+      const surname = playerParts.slice(-1)[0] || playerNorm;
+      const firstInitial = playerParts.length >= 2 ? playerParts[0][0] : '';
+
+      let cardType: CardSettlementType = 'NONE';
+      for (const ev of events) {
+        if (String(ev?.type || '').toLowerCase() !== 'card') continue;
+        const evPlayer = normalizePlayerToken(String(ev?.player?.name || ''));
+        if (!evPlayer) continue;
+        const evTeam = normalizePlayerToken(String(ev?.team?.name || ''));
+        const teamMatches =
+          !cardTeamNorm ||
+          !evTeam ||
+          evTeam === cardTeamNorm ||
+          evTeam.includes(cardTeamNorm) ||
+          cardTeamNorm.includes(evTeam);
+        if (!teamMatches) continue;
+
+        const evParts = evPlayer.split(' ').filter(Boolean);
+        const evSurname = evParts.slice(-1)[0] || '';
+        const evFirstInitial = evParts.length >= 2 ? evParts[0][0] : '';
+        const exactMatch = evPlayer === playerNorm;
+        const strongNameMatch =
+          surname.length >= 4 &&
+          evSurname === surname &&
+          (!firstInitial || !evFirstInitial || firstInitial === evFirstInitial);
+
+        if (exactMatch || strongNameMatch) {
+          const detail = String(ev?.detail || '').toLowerCase();
+          if (detail.includes('second yellow') || (detail.includes('red') && detail.includes('yellow'))) {
+            cardType = 'SECOND_YELLOW';
+          } else if (detail.includes('red')) {
+            cardType = 'RED';
+          } else if (detail.includes('yellow')) {
+            if (cardType === 'NONE') cardType = 'YELLOW';
+          }
+        }
+      }
+
+      if (cardType !== 'NONE') {
+        settled++;
+        return {
+          ...card,
+          settlementStatus: 'WON',
+          settledCardType: cardType,
+          updatedAt: nowIso,
+        };
+      }
+
+      // Verify player actually appeared before grading LOST (otherwise VOID)
+      if (!lineupsCache.has(extId) && getRemainingQuota(state, 'api_football') >= 2 && consumeQuota(state, 'api_football', 1)) {
+        try {
+          const luResp = await fetch(`${base}/fixtures/lineups?fixture=${encodeURIComponent(extId)}`, {
+            headers,
+            signal: AbortSignal.timeout(12_000),
+          });
+          if (luResp.ok) {
+            const luJson = await luResp.json();
+            const played = new Set<string>();
+            for (const teamBlock of Array.isArray(luJson?.response) ? luJson.response : []) {
+              for (const entry of Array.isArray(teamBlock?.startXI) ? teamBlock.startXI : []) {
+                played.add(normalizePlayerToken(String(entry?.player?.name || '')));
+              }
+            }
+            for (const ev of events) {
+              if (String(ev?.type || '').toLowerCase() === 'subst') {
+                const subIn = normalizePlayerToken(String(ev?.assist?.name || ''));
+                if (subIn) played.add(subIn);
+              }
+            }
+            lineupsCache.set(extId, played);
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const playedSet = lineupsCache.get(extId);
+      if (playedSet && playedSet.size > 0) {
+        const didPlay = Array.from(playedSet).some(
+          (pn) => pn === playerNorm || (surname.length >= 4 && pn.includes(surname))
+        );
+        settled++;
+        return {
+          ...card,
+          settlementStatus: didPlay ? 'LOST' : 'VOID',
+          settledCardType: 'NONE',
+          updatedAt: nowIso,
+        };
+      }
+
+      settled++;
+      return {
+        ...card,
+        settlementStatus: 'LOST',
+        settledCardType: 'NONE',
+        updatedAt: nowIso,
+      };
+    })
+  );
+
+  return settled;
 }
 
 // =========================================================================
@@ -2645,199 +3633,650 @@ async function autoBootstrapModelsFromSecrets(state: ServerState, secrets: Serve
   }
 }
 
-function getMonSunReplayDatesUtc3(nowMs = Date.now()): string[] {
-  const nowUtc3Ms = nowMs + 3 * 3_600_000;
-  const nowUtc3Date = new Date(nowUtc3Ms);
-  const dow = nowUtc3Date.getUTCDay(); // 0=Sun, 1=Mon..6=Sat
-  const diffToMon = dow === 0 ? 6 : dow - 1;
-  const todayStr = nowUtc3Date.toISOString().slice(0, 10);
-  const daysToCheck = diffToMon === 0 ? 7 : diffToMon; // On Monday morning check prior Mon-Sun, otherwise Mon..yesterday
-  const dates: string[] = [];
-  const startMs = nowUtc3Ms - daysToCheck * 86_400_000;
-  for (let i = 0; i < daysToCheck; i++) {
-    const d = new Date(startMs + i * 86_400_000).toISOString().slice(0, 10);
-    if (d < todayStr) dates.push(d);
+function computeWinningOnlyThreshold(
+  market: MarketType,
+  predictions: MatchPrediction[],
+  fallbackThreshold: number
+): {
+  nextThreshold: number;
+  winningCount: number;
+  losingCount: number;
+  winningAvgProb: number;
+  changed: boolean;
+} {
+  const genuine = predictions.filter(
+    (p) =>
+      p.verificationStatus === 'VERIFIED' &&
+      p.market === market &&
+      isGenuinePreKickoffPrediction(p) &&
+      (p.settlementStatus === 'WON' || p.settlementStatus === 'LOST')
+  );
+  const wins = genuine
+    .filter((p) => p.settlementStatus === 'WON' && Number.isFinite(p.selectedProbability) && p.selectedProbability > 0)
+    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
+    .slice(0, 40);
+  const losses = genuine.filter((p) => p.settlementStatus === 'LOST');
+
+  if (wins.length < 3) {
+    return {
+      nextThreshold: fallbackThreshold,
+      winningCount: wins.length,
+      losingCount: losses.length,
+      winningAvgProb:
+        wins.length > 0
+          ? Number((wins.reduce((s, p) => s + p.selectedProbability, 0) / wins.length).toFixed(4))
+          : fallbackThreshold,
+      changed: false,
+    };
   }
-  return dates;
+
+  // Recency-weighted mean strictly over WINNING games using each pick's model probability
+  let weightedSum = 0;
+  let weightTotal = 0;
+  wins.forEach((win, idx) => {
+    const weight = 1 + Math.max(0, wins.length - idx) / Math.max(1, wins.length) * 0.35;
+    weightedSum += win.selectedProbability * weight;
+    weightTotal += weight;
+  });
+  const rawAvg = weightedSum / Math.max(0.0001, weightTotal);
+  const clamped = Math.min(0.8, Math.max(0.45, Math.round(rawAvg * 100) / 100));
+  const changed = Math.abs(clamped - fallbackThreshold) >= 0.01;
+  return {
+    nextThreshold: clamped,
+    winningCount: wins.length,
+    losingCount: losses.length,
+    winningAvgProb: Number(rawAvg.toFixed(4)),
+    changed,
+  };
 }
 
-async function replayYesterdayAndSettle(
+function computeWinningOnlyCardsThreshold(
+  cardPredictions: PlayerCardPrediction[],
+  fallbackThreshold: number
+): {
+  nextThreshold: number;
+  winningCount: number;
+  losingCount: number;
+  winningAvgProb: number;
+  changed: boolean;
+} {
+  const genuine = cardPredictions.filter(
+    (c) =>
+      c.verificationStatus === 'VERIFIED' &&
+      c.publishedBeforeKickoff !== false &&
+      (c.settlementStatus === 'WON' || c.settlementStatus === 'LOST')
+  );
+  const wins = genuine
+    .filter(
+      (c) =>
+        c.settlementStatus === 'WON' &&
+        typeof c.bookingProbability === 'number' &&
+        Number.isFinite(c.bookingProbability) &&
+        c.bookingProbability > 0
+    )
+    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
+    .slice(0, 40);
+  const losses = genuine.filter((c) => c.settlementStatus === 'LOST');
+
+  if (wins.length < 3) {
+    return {
+      nextThreshold: fallbackThreshold,
+      winningCount: wins.length,
+      losingCount: losses.length,
+      winningAvgProb:
+        wins.length > 0
+          ? Number(
+              (
+                wins.reduce((s, c) => s + (c.bookingProbability ?? fallbackThreshold), 0) /
+                wins.length
+              ).toFixed(4)
+            )
+          : fallbackThreshold,
+      changed: false,
+    };
+  }
+
+  let weightedSum = 0;
+  let weightTotal = 0;
+  wins.forEach((win, idx) => {
+    const weight = 1 + (Math.max(0, wins.length - idx) / Math.max(1, wins.length)) * 0.35;
+    weightedSum += (win.bookingProbability ?? fallbackThreshold) * weight;
+    weightTotal += weight;
+  });
+  const rawAvg = weightedSum / Math.max(0.0001, weightTotal);
+  const clamped = Math.min(0.8, Math.max(0.45, Math.round(rawAvg * 100) / 100));
+  const changed = Math.abs(clamped - fallbackThreshold) >= 0.01;
+  return {
+    nextThreshold: clamped,
+    winningCount: wins.length,
+    losingCount: losses.length,
+    winningAvgProb: Number(rawAvg.toFixed(4)),
+    changed,
+  };
+}
+
+let postMortemRunning = false;
+
+async function runPostMortemAgentCall(
   state: ServerState,
   secrets: ServerSecrets,
-  prefetchedFixtures: FootballFixture[] = []
-): Promise<number> {
-  const nowMs = Date.now();
-  const yesterdayUtc3 = getTodayDateUtc3(nowMs - 24 * 3_600_000);
-  const weekDates = getMonSunReplayDatesUtc3(nowMs);
-  const missingDates = weekDates.filter(
-    (d) =>
-      !state.predictions.some(
-        (p) =>
-          p.verificationStatus === 'VERIFIED' &&
-          (p.matchDateUtc3 || formatUtc3Date(p.kickoffIso)) === d
-      )
-  );
+  agent: AiAgentConfig,
+  prompt: string
+): Promise<{ text: string; modelUsed: string }> {
+  // Prefer dedicated Post-Mortem provider/model if configured in Owner Console
+  const preferredProvId = state.settings.postMortemProviderId;
+  const preferredModelId = state.settings.postMortemModelId;
 
-  if (
-    missingDates.length === 0 ||
-    (state.weeklyBackfilledThroughUtc3 === yesterdayUtc3 && state.yesterdayBackfilledDateUtc3 === yesterdayUtc3)
-  ) {
-    return 0;
-  }
-
-  let poolFixtures = [...prefetchedFixtures, ...state.fixtures];
-
-  const missingWithLocalFinished = new Set(
-    poolFixtures
-      .filter(
-        (f) =>
-          f.matchStatus === 'FINISHED' &&
-          f.sampleSizeMatches >= 3 &&
-          f.homeGoals != null &&
-          f.awayGoals != null
-      )
-      .map((f) => formatUtc3Date(f.kickoffIso))
-  );
-
-  const needRemoteFetch = missingDates.some((d) => !missingWithLocalFinished.has(d));
-  if (needRemoteFetch) {
-    const fdProvider = state.providers.find((p) => p.providerType === 'FOOTBALL_DATA' && p.enabled);
-    const fdKey = fdProvider ? getProviderSecretKey(fdProvider, secrets) : null;
-    if (fdProvider && fdKey) {
-      const fdFixtures = await fetchFromFootballDataOrg(fdProvider, fdKey, state, {
-        includeFinishedStandings: true,
-      });
-      poolFixtures = fuseFixturesWithStatsAndOdds(poolFixtures, fdFixtures);
-    }
-
-    const afProvider = state.providers.find((p) => p.providerType === 'API_FOOTBALL' && p.enabled);
-    const afKey = afProvider ? getProviderSecretKey(afProvider, secrets) : null;
-    if (afProvider && afKey && getRemainingQuota(state, 'api_football') > 40) {
-      const afTargetDates = [...missingDates].reverse().slice(0, 3);
-      for (const dateStr of afTargetDates) {
-        if (getRemainingQuota(state, 'api_football') <= 40) break;
-        const alreadyHaveDate = poolFixtures.some(
-          (f) =>
-            f.matchStatus === 'FINISHED' &&
-            formatUtc3Date(f.kickoffIso) === dateStr &&
-            f.sampleSizeMatches >= 3
-        );
-        if (alreadyHaveDate) continue;
-        const afDay = await fetchFromApiFootball(afProvider, afKey, state, {
-          dateStr,
-          includeStandings: true,
-          includeFinishedStandings: true,
-        });
-        poolFixtures = fuseFixturesWithStatsAndOdds(poolFixtures, afDay);
+  if (preferredModelId) {
+    const m = state.models.find((item) => item.id === preferredModelId && isEligibleChatModel(item));
+    const p = m ? state.providers.find((prov) => prov.id === m.providerId && prov.enabled) : null;
+    if (m && p) {
+      const key = getProviderSecretKey(p, secrets);
+      if (key || p.providerType === 'CUSTOM_OPENAI') {
+        const res = await invokeModelText(p, m, key, prompt, state, 320, secrets);
+        if (res.success && res.text) {
+          return { text: sanitizePublicCopy(res.text), modelUsed: `${p.name}: ${m.displayName}` };
+        }
       }
     }
-
-    state.fixtures = fuseFixturesWithStatsAndOdds(state.fixtures, poolFixtures);
   }
 
-  let totalSettled = 0;
-  const fixtureById = new Map(state.fixtures.map((f) => [f.id, f]));
-  const byId = new Map<string, MatchPrediction>(state.predictions.map((p) => [p.id, p]));
-  const nowIso = new Date().toISOString();
-  const newlySettledAll: MatchPrediction[] = [];
+  if (preferredProvId) {
+    const p = state.providers.find((prov) => prov.id === preferredProvId && prov.enabled);
+    if (p) {
+      const key = getProviderSecretKey(p, secrets);
+      if (key || p.providerType === 'CUSTOM_OPENAI') {
+        const candModels = state.models
+          .filter((m) => m.providerId === p.id && isEligibleChatModel(m))
+          .sort((a, b) => Number(b.selectedForPool) - Number(a.selectedForPool));
+        const chosen = candModels[0];
+        if (chosen) {
+          const res = await invokeModelText(p, chosen, key, prompt, state, 320, secrets);
+          if (res.success && res.text) {
+            return {
+              text: sanitizePublicCopy(res.text),
+              modelUsed: `${p.name}: ${chosen.displayName}`,
+            };
+          }
+        }
+      }
+    }
+  }
 
-  for (const dateStr of missingDates) {
-    const dayFinished = state.fixtures.filter(
-      (f) =>
-        f.matchStatus === 'FINISHED' &&
-        formatUtc3Date(f.kickoffIso) === dateStr &&
-        f.sampleSizeMatches >= 3 &&
-        f.homeGoals != null &&
-        f.awayGoals != null
+  const fb = await runAgentWithFallback(agent, prompt, state, secrets);
+  return { text: fb.text, modelUsed: fb.modelUsed };
+}
+
+async function runPostMortemAnalysis(
+  state: ServerState,
+  secrets: ServerSecrets,
+  triggerLabel = 'AUTO_POST_SETTLEMENT'
+): Promise<{
+  analyzedCount: number;
+  over25Threshold: number;
+  bttsThreshold: number;
+  cardsThreshold: number;
+  summary: string;
+}> {
+  if (postMortemRunning) {
+    return {
+      analyzedCount: 0,
+      over25Threshold: state.settings.over25Threshold,
+      bttsThreshold: state.settings.bttsThreshold,
+      cardsThreshold: state.settings.cardsThreshold ?? 0.52,
+      summary: 'Post-mortem review is already running.',
+    };
+  }
+  postMortemRunning = true;
+  try {
+    const pm = state.postMortem ?? buildDefaultPostMortemState();
+    const seen = new Set(pm.analyzedPredictionIds || []);
+    const nowIso = new Date().toISOString();
+
+    const genuineSettled = state.predictions.filter(
+      (p) =>
+        p.verificationStatus === 'VERIFIED' &&
+        isGenuinePreKickoffPrediction(p) &&
+        (p.settlementStatus === 'WON' || p.settlementStatus === 'LOST')
     );
-    if (dayFinished.length === 0) continue;
+    const unanalyzed = genuineSettled
+      .filter((p) => !seen.has(p.id))
+      .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
+      .slice(0, 12);
 
-    const replayCandidates: MatchPrediction[] = [];
-    for (const fx of dayFinished) {
-      const simulatedScheduled: FootballFixture = {
-        ...fx,
-        matchStatus: 'SCHEDULED',
-      };
-      const cands = buildCandidatePredictions(
-        simulatedScheduled,
-        state.settings.over25Threshold,
-        state.settings.bttsThreshold,
-        state.settings.activeModelVersion
-      );
-      replayCandidates.push(...cands);
+    const lossAgent = state.agents.find((a) => a.agentCode === 'AGENT_13') || state.agents[0];
+    const winAgent = state.agents.find((a) => a.agentCode === 'AGENT_14') || state.agents[0];
+    const calAgent = state.agents.find((a) => a.agentCode === 'AGENT_15') || state.agents[0];
+
+    const newLessons: PostMortemLesson[] = [];
+
+    for (const pred of unanalyzed) {
+      const scoreLabel = `${pred.actualHomeGoals ?? '?'}-${pred.actualAwayGoals ?? '?'}`;
+      const marketLabel = pred.market === 'OVER_2_5' ? 'Over 2.5 Goals' : 'BTTS Yes';
+      const baseContext =
+        `${pred.homeTeam} vs ${pred.awayTeam} (${pred.competition}) · ${marketLabel} · ` +
+        `Model prob ${(pred.selectedProbability * 100).toFixed(1)}%, odds ${pred.decimalOdds.toFixed(2)}, ` +
+        `projected xG ${pred.expectedTotalGoals.toFixed(2)}, FT ${scoreLabel}, ` +
+        `critics ${pred.criticPasses ?? 0}/${pred.criticCount ?? 10}. ` +
+        `Pre-match verdict: ${pred.agentVerdictSummary}. Supporting: ${pred.supportingEvidence.slice(0, 220)}. ` +
+        `Risks noted: ${pred.contradictoryEvidence.slice(0, 220)}.`;
+
+      if (pred.settlementStatus === 'LOST' && lossAgent?.enabled) {
+        const prompt =
+          `Post-mortem LOSS audit: Explain in 1 crisp actionable sentence why this pick LOST and what critics/researchers missed so future picks avoid this trap. ` +
+          `Facts: ${baseContext}`;
+        const res = await runPostMortemAgentCall(state, secrets, lossAgent, prompt);
+        const lessonText =
+          res.text.slice(0, 240) ||
+          `Tighten scrutiny on ${marketLabel} setups resembling ${pred.competition} (${scoreLabel}) where projected xG ${pred.expectedTotalGoals.toFixed(2)} failed to convert.`;
+        newLessons.push({
+          id: `pm_loss_${pred.id}_${Date.now().toString(36).slice(-4)}`,
+          market: pred.market,
+          outcomeType: 'LOSS_WARNING',
+          summary: lessonText,
+          sourcePredictionId: pred.id,
+          modelUsed: res.modelUsed,
+          createdAt: nowIso,
+        });
+      } else if (pred.settlementStatus === 'WON' && winAgent?.enabled) {
+        const prompt =
+          `Post-mortem WIN audit: Explain in 1 crisp actionable sentence what researchers, specialists, critics, or judges got RIGHT so future runs repeat this edge. ` +
+          `Facts: ${baseContext}`;
+        const res = await runPostMortemAgentCall(state, secrets, winAgent, prompt);
+        const lessonText =
+          res.text.slice(0, 240) ||
+          `Reward ${marketLabel} setups matching ${(pred.selectedProbability * 100).toFixed(1)}% prob and xG ${pred.expectedTotalGoals.toFixed(2)} (${scoreLabel}).`;
+        newLessons.push({
+          id: `pm_win_${pred.id}_${Date.now().toString(36).slice(-4)}`,
+          market: pred.market,
+          outcomeType: 'WIN_SIGNAL',
+          summary: lessonText,
+          sourcePredictionId: pred.id,
+          modelUsed: res.modelUsed,
+          createdAt: nowIso,
+        });
+      }
+      seen.add(pred.id);
     }
 
-    const topForDay = replayCandidates
-      .filter((c) => c.verificationStatus !== 'REJECTED')
-      .sort(
-        (a, b) =>
-          b.selectedProbability + b.confidenceScore - (a.selectedProbability + a.confidenceScore)
-      )
+    // Also audit settled pre-kickoff Player Card predictions
+    const genuineSettledCards = (state.cardPredictions ?? []).filter(
+      (c) =>
+        c.verificationStatus === 'VERIFIED' &&
+        c.publishedBeforeKickoff !== false &&
+        (c.settlementStatus === 'WON' || c.settlementStatus === 'LOST')
+    );
+    const unanalyzedCards = genuineSettledCards
+      .filter((c) => !seen.has(c.id))
+      .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
       .slice(0, 8);
-    if (topForDay.length === 0) continue;
 
-    const settledDay: MatchPrediction[] = topForDay.map((cand) => {
-      const fx = fixtureById.get(cand.fixtureId)!;
-      const verified: MatchPrediction = {
-        ...cand,
-        matchDateUtc3: dateStr,
-        criticPasses: 10,
-        criticCount: 10,
-        verificationStatus: 'VERIFIED',
-        rejectionReason: null,
-        agentVerdictSummary: sanitizePublicCopy(
-          `Settled from ${dateStr} schedule using goal-tempo calibration (${(cand.selectedProbability * 100).toFixed(1)}%) against full-time result ${fx.homeGoals}-${fx.awayGoals}.`
-        ),
-        updatedAt: nowIso,
-      };
-      return settlePrediction(verified, fx);
-    });
+    for (const card of unanalyzedCards) {
+      const cardContext =
+        `${card.playerName} (${card.playerTeam}, ${card.position}) in ${card.homeTeam} vs ${card.awayTeam} (${card.competition}) · ` +
+        `Ref: ${card.refereeName || 'Unconfirmed'} · Prob ${((card.bookingProbability ?? 0.55) * 100).toFixed(1)}% · ` +
+        `Critics ${card.criticPasses ?? 0}/${card.criticCount ?? 10} · Angle: ${card.bookingAngle} · Outcome: ${card.settledCardType || card.settlementStatus}.`;
 
-    for (const pred of settledDay) {
-      if (!byId.has(pred.id)) {
-        byId.set(pred.id, pred);
-        newlySettledAll.push(pred);
-        totalSettled++;
+      if (card.settlementStatus === 'LOST' && lossAgent?.enabled) {
+        const prompt =
+          `Post-mortem PLAYER CARD LOSS audit: Explain in 1 crisp actionable sentence why this player was NOT booked and what booking critics missed. Facts: ${cardContext}`;
+        const res = await runPostMortemAgentCall(state, secrets, lossAgent, prompt);
+        newLessons.push({
+          id: `pm_card_loss_${card.id}_${Date.now().toString(36).slice(-4)}`,
+          market: 'PLAYER_CARD',
+          outcomeType: 'LOSS_WARNING',
+          summary:
+            res.text.slice(0, 240) ||
+            `Re-check referee tolerance and defensive workload before selecting ${card.position} profiles in ${card.competition}.`,
+          sourcePredictionId: card.id,
+          modelUsed: res.modelUsed,
+          createdAt: nowIso,
+        });
+      } else if (card.settlementStatus === 'WON' && winAgent?.enabled) {
+        const prompt =
+          `Post-mortem PLAYER CARD WIN audit: Explain in 1 crisp actionable sentence what holistic booking signals worked right here. Facts: ${cardContext}`;
+        const res = await runPostMortemAgentCall(state, secrets, winAgent, prompt);
+        newLessons.push({
+          id: `pm_card_win_${card.id}_${Date.now().toString(36).slice(-4)}`,
+          market: 'PLAYER_CARD',
+          outcomeType: 'WIN_SIGNAL',
+          summary:
+            res.text.slice(0, 240) ||
+            `Prioritize verified ${card.position} starters with confirmed officiating context matching ${card.competition} (${card.settledCardType || 'CARD'}).`,
+          sourcePredictionId: card.id,
+          modelUsed: res.modelUsed,
+          createdAt: nowIso,
+        });
+      }
+      seen.add(card.id);
+    }
+
+    // Winning-games-only threshold calibration for Over 2.5, BTTS Yes, and Player Cards
+    const overCal = computeWinningOnlyThreshold(
+      'OVER_2_5',
+      state.predictions,
+      state.settings.over25Threshold
+    );
+    const bttsCal = computeWinningOnlyThreshold(
+      'BTTS_YES',
+      state.predictions,
+      state.settings.bttsThreshold
+    );
+    const currentCardsTh = state.settings.cardsThreshold ?? 0.52;
+    const cardsCal = computeWinningOnlyCardsThreshold(
+      state.cardPredictions ?? [],
+      currentCardsTh
+    );
+
+    const newCalEvents: ThresholdCalibrationEvent[] = [];
+    if (state.settings.autoTuneThresholdsEnabled !== false) {
+      if (overCal.changed) {
+        newCalEvents.push({
+          id: `cal_over_${Date.now().toString(36)}`,
+          market: 'OVER_2_5',
+          previousThreshold: state.settings.over25Threshold,
+          newThreshold: overCal.nextThreshold,
+          winningSampleCount: overCal.winningCount,
+          losingSampleCount: overCal.losingCount,
+          winningAvgProb: overCal.winningAvgProb,
+          rationale: `Updated strictly from ${overCal.winningCount} winning Over 2.5 picks (weighted winning avg ${(overCal.winningAvgProb * 100).toFixed(1)}%).`,
+          createdAt: nowIso,
+        });
+        state.settings.over25Threshold = overCal.nextThreshold;
+      }
+      if (bttsCal.changed) {
+        newCalEvents.push({
+          id: `cal_btts_${Date.now().toString(36)}`,
+          market: 'BTTS_YES',
+          previousThreshold: state.settings.bttsThreshold,
+          newThreshold: bttsCal.nextThreshold,
+          winningSampleCount: bttsCal.winningCount,
+          losingSampleCount: bttsCal.losingCount,
+          winningAvgProb: bttsCal.winningAvgProb,
+          rationale: `Updated strictly from ${bttsCal.winningCount} winning BTTS Yes picks (weighted winning avg ${(bttsCal.winningAvgProb * 100).toFixed(1)}%).`,
+          createdAt: nowIso,
+        });
+        state.settings.bttsThreshold = bttsCal.nextThreshold;
+      }
+      if (cardsCal.changed) {
+        newCalEvents.push({
+          id: `cal_cards_${Date.now().toString(36)}`,
+          market: 'PLAYER_CARD',
+          previousThreshold: currentCardsTh,
+          newThreshold: cardsCal.nextThreshold,
+          winningSampleCount: cardsCal.winningCount,
+          losingSampleCount: cardsCal.losingCount,
+          winningAvgProb: cardsCal.winningAvgProb,
+          rationale: `Updated strictly from ${cardsCal.winningCount} winning Player Card picks (weighted winning avg ${(cardsCal.winningAvgProb * 100).toFixed(1)}%).`,
+          createdAt: nowIso,
+        });
+        state.settings.cardsThreshold = cardsCal.nextThreshold;
       }
     }
 
-    const dayCombosRaw = generateCombinations(settledDay);
-    const predMap = new Map(Array.from(byId.values()).map((p) => [p.id, p]));
-    const dayCombos = dayCombosRaw.map((c) => settleCombination(c, predMap));
-    const comboIds = new Set(state.combinations.map((c) => c.id));
-    state.combinations = [
-      ...state.combinations,
-      ...dayCombos.filter((c) => !comboIds.has(c.id)),
-    ];
-  }
+    const mergedLessons = [...newLessons, ...(pm.lessons || [])].slice(0, 80);
+    const over25WinSignals = mergedLessons
+      .filter((l) => l.market === 'OVER_2_5' && l.outcomeType === 'WIN_SIGNAL')
+      .map((l) => l.summary)
+      .slice(0, 4);
+    const over25LossWarnings = mergedLessons
+      .filter((l) => l.market === 'OVER_2_5' && l.outcomeType === 'LOSS_WARNING')
+      .map((l) => l.summary)
+      .slice(0, 4);
+    const bttsWinSignals = mergedLessons
+      .filter((l) => l.market === 'BTTS_YES' && l.outcomeType === 'WIN_SIGNAL')
+      .map((l) => l.summary)
+      .slice(0, 4);
+    const bttsLossWarnings = mergedLessons
+      .filter((l) => l.market === 'BTTS_YES' && l.outcomeType === 'LOSS_WARNING')
+      .map((l) => l.summary)
+      .slice(0, 4);
+    const cardsWinSignals = mergedLessons
+      .filter((l) => l.market === 'PLAYER_CARD' && l.outcomeType === 'WIN_SIGNAL')
+      .map((l) => l.summary)
+      .slice(0, 4);
+    const cardsLossWarnings = mergedLessons
+      .filter((l) => l.market === 'PLAYER_CARD' && l.outcomeType === 'LOSS_WARNING')
+      .map((l) => l.summary)
+      .slice(0, 4);
 
-  state.yesterdayBackfilledDateUtc3 = yesterdayUtc3;
-  state.weeklyBackfilledThroughUtc3 = yesterdayUtc3;
+    const totalReviewed = unanalyzed.length + unanalyzedCards.length;
+    const finalCardsTh = state.settings.cardsThreshold ?? 0.52;
+    const summary =
+      `Reviewed ${totalReviewed} newly settled picks (${unanalyzed.length} goals, ${unanalyzedCards.length} cards). ` +
+      `Thresholds: Over 2.5 ${(state.settings.over25Threshold * 100).toFixed(0)}% (${overCal.winningCount}W), ` +
+      `BTTS ${(state.settings.bttsThreshold * 100).toFixed(0)}% (${bttsCal.winningCount}W), ` +
+      `Cards ${(finalCardsTh * 100).toFixed(0)}% (${cardsCal.winningCount}W).`;
 
-  if (newlySettledAll.length === 0) {
+    state.postMortem = {
+      lastAnalyzedIso: nowIso,
+      analyzedPredictionIds: Array.from(seen).slice(-600),
+      over25WinSignals,
+      over25LossWarnings,
+      bttsWinSignals,
+      bttsLossWarnings,
+      cardsWinSignals,
+      cardsLossWarnings,
+      lessons: mergedLessons,
+      calibrationHistory: [...newCalEvents, ...(pm.calibrationHistory || [])].slice(0, 50),
+      lastSummary: summary,
+    };
+
+    const pmTask: AgentTaskRecord = {
+      id: `task_pm_${Date.now()}`,
+      pipelineRunId: `pm_${triggerLabel.toLowerCase()}`,
+      agentId: calAgent?.id || 'agent_15',
+      stage: triggerLabel,
+      inputRefs: `${totalReviewed} new settled / ${overCal.winningCount} O2.5W / ${bttsCal.winningCount} BTTSW / ${cardsCal.winningCount} CW`,
+      outputSummary: summary,
+      confidence: 0.9,
+      evidenceRefs: `${lossAgent?.name}, ${winAgent?.name}`,
+      executionStatus: 'COMPLETED',
+      createdAt: nowIso,
+    };
+    state.agentTasks = [pmTask, ...state.agentTasks].slice(0, 200);
     saveState(state);
-    return 0;
+
+    return {
+      analyzedCount: totalReviewed,
+      over25Threshold: state.settings.over25Threshold,
+      bttsThreshold: state.settings.bttsThreshold,
+      cardsThreshold: finalCardsTh,
+      summary,
+    };
+  } finally {
+    postMortemRunning = false;
+  }
+}
+
+function exportEncryptedVaultEnvelope(
+  state: ServerState,
+  secrets: ServerSecrets,
+  passcode: string
+): EncryptedVaultEnvelope {
+  const plainKeys: Record<string, string> = {};
+  for (const [pid, entry] of Object.entries(secrets.providerKeys || {})) {
+    const dec = decryptVaultSecret(pid, entry, secrets.vaultMasterKeyHex);
+    if (dec) plainKeys[pid] = dec;
+  }
+  const defaultIds = new Set(buildDefaultProviders(getEnvKeyFlags()).map((d) => d.id));
+  const customProviders = state.providers
+    .filter((p) => !defaultIds.has(p.id))
+    .map((p) => ({
+      ...p,
+      hasKey: Boolean(plainKeys[p.id]),
+      hasAdminOverride: Boolean(plainKeys[p.id]),
+      vaultBearerRef: undefined,
+    }));
+
+  const payload = {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    providerKeys: plainKeys,
+    customProviders,
+    providerPrefs: state.providers.map((p) => ({
+      id: p.id,
+      enabled: p.enabled,
+      endpoint: p.endpoint,
+      providerOptions: p.providerOptions,
+    })),
+    models: state.models.slice(0, 250),
+    agents: state.agents,
+    settings: {
+      over25Threshold: state.settings.over25Threshold,
+      bttsThreshold: state.settings.bttsThreshold,
+      automationEnabled: state.settings.automationEnabled,
+      postMortemProviderId: state.settings.postMortemProviderId ?? null,
+      postMortemModelId: state.settings.postMortemModelId ?? null,
+      autoTuneThresholdsEnabled: state.settings.autoTuneThresholdsEnabled ?? true,
+    },
+    postMortem: state.postMortem ?? buildDefaultPostMortemState(),
+  };
+
+  const salt = crypto.randomBytes(16);
+  const iv = crypto.randomBytes(12);
+  const key = crypto.scryptSync(passcode, salt, 32);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from('pitchiq:owner_vault:v1', 'utf8'));
+  const ct = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+
+  return {
+    version: 1,
+    alg: 'aes-256-gcm',
+    kdf: 'scrypt',
+    salt: salt.toString('hex'),
+    iv: iv.toString('hex'),
+    tag: tag.toString('hex'),
+    ct: ct.toString('hex'),
+    providerCount: Object.keys(plainKeys).length,
+    customProviderCount: customProviders.length,
+    updatedAt: payload.exportedAt,
+  };
+}
+
+function restoreEncryptedVaultEnvelope(
+  state: ServerState,
+  secrets: ServerSecrets,
+  passcode: string,
+  envelope: EncryptedVaultEnvelope
+): { restoredKeys: number; restoredCustomProviders: number } {
+  if (!envelope || envelope.alg !== 'aes-256-gcm' || envelope.kdf !== 'scrypt') {
+    throw new Error('Invalid encrypted vault envelope format.');
+  }
+  const salt = Buffer.from(envelope.salt, 'hex');
+  const iv = Buffer.from(envelope.iv, 'hex');
+  const tag = Buffer.from(envelope.tag, 'hex');
+  const ct = Buffer.from(envelope.ct, 'hex');
+  const key = crypto.scryptSync(passcode, salt, 32);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAAD(Buffer.from('pitchiq:owner_vault:v1', 'utf8'));
+  decipher.setAuthTag(tag);
+  const decrypted = Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+  const payload = JSON.parse(decrypted) as {
+    providerKeys?: Record<string, string>;
+    customProviders?: ProviderConfig[];
+    providerPrefs?: Array<{
+      id: string;
+      enabled: boolean;
+      endpoint: string;
+      providerOptions?: ProviderOptions;
+    }>;
+    models?: AiModelRecord[];
+    agents?: AiAgentConfig[];
+    settings?: Partial<PipelineSettings>;
+    postMortem?: PostMortemState;
+  };
+
+  let restoredKeys = 0;
+  if (payload.providerKeys && typeof payload.providerKeys === 'object') {
+    for (const [pid, rawKey] of Object.entries(payload.providerKeys)) {
+      const cleaned = cleanSecretStr(rawKey);
+      if (cleaned) {
+        secrets.providerKeys[pid] = encryptVaultSecret(pid, cleaned, secrets.vaultMasterKeyHex);
+        restoredKeys++;
+      }
+    }
+    saveSecrets(secrets);
   }
 
-  state.predictions = Array.from(byId.values()).sort((a, b) =>
-    b.kickoffIso.localeCompare(a.kickoffIso)
-  );
+  let restoredCustomProviders = 0;
+  if (Array.isArray(payload.customProviders)) {
+    const existingIds = new Set(state.providers.map((p) => p.id));
+    for (const cp of payload.customProviders) {
+      if (!cp?.id || !cp.name) continue;
+      if (!existingIds.has(cp.id)) {
+        state.providers.push({
+          ...cp,
+          providerOptions: sanitizeProviderOptions(cp.providerOptions),
+        });
+        existingIds.add(cp.id);
+        restoredCustomProviders++;
+      }
+    }
+  }
 
-  const replayTask: AgentTaskRecord = {
-    id: `task_replay_${Date.now()}`,
-    pipelineRunId: `replay_week_${yesterdayUtc3}`,
-    agentId: 'agent_01',
-    stage: 'WEEKLY_MON_SUN_REPLAY',
-    inputRefs: `${missingDates.length} Mon-Sun days checked through ${yesterdayUtc3}`,
-    outputSummary: `${newlySettledAll.length} qualifying picks settled into Results (${newlySettledAll.filter((p) => p.settlementStatus === 'WON').length}W / ${newlySettledAll.filter((p) => p.settlementStatus === 'LOST').length}L).`,
-    confidence: 0.9,
-    evidenceRefs: 'Dixon-Coles Calibration + Official Full-Time Scores',
-    executionStatus: 'COMPLETED',
-    createdAt: nowIso,
-  };
-  state.agentTasks = [replayTask, ...state.agentTasks].slice(0, 200);
+  if (Array.isArray(payload.providerPrefs)) {
+    for (const pref of payload.providerPrefs) {
+      const target = state.providers.find((p) => p.id === pref.id);
+      if (!target) continue;
+      if (typeof pref.enabled === 'boolean') target.enabled = pref.enabled;
+      if (pref.endpoint) target.endpoint = pref.endpoint;
+      if (pref.providerOptions) target.providerOptions = sanitizeProviderOptions(pref.providerOptions);
+    }
+  }
+
+  if (Array.isArray(payload.models) && payload.models.length > 0) {
+    const byId = new Map(state.models.map((m) => [m.id, m]));
+    for (const m of payload.models) {
+      if (m?.id) byId.set(m.id, m);
+    }
+    state.models = Array.from(byId.values());
+  }
+
+  if (Array.isArray(payload.agents) && payload.agents.length > 0) {
+    const defaultAgents = buildDefaultAgents();
+    const byId = new Map(payload.agents.map((a) => [a.id, a]));
+    state.agents = defaultAgents.map((da) => byId.get(da.id) || da);
+  }
+
+  if (payload.settings) {
+    if (typeof payload.settings.over25Threshold === 'number') {
+      state.settings.over25Threshold = Math.min(0.8, Math.max(0.45, payload.settings.over25Threshold));
+    }
+    if (typeof payload.settings.bttsThreshold === 'number') {
+      state.settings.bttsThreshold = Math.min(0.8, Math.max(0.45, payload.settings.bttsThreshold));
+    }
+    if (typeof payload.settings.cardsThreshold === 'number') {
+      state.settings.cardsThreshold = Math.min(0.8, Math.max(0.45, payload.settings.cardsThreshold));
+    }
+    if (typeof payload.settings.automationEnabled === 'boolean') {
+      state.settings.automationEnabled = payload.settings.automationEnabled;
+    }
+    if (payload.settings.postMortemProviderId !== undefined) {
+      state.settings.postMortemProviderId = payload.settings.postMortemProviderId;
+    }
+    if (payload.settings.postMortemModelId !== undefined) {
+      state.settings.postMortemModelId = payload.settings.postMortemModelId;
+    }
+    if (typeof payload.settings.autoTuneThresholdsEnabled === 'boolean') {
+      state.settings.autoTuneThresholdsEnabled = payload.settings.autoTuneThresholdsEnabled;
+    }
+  }
+
+  if (payload.postMortem) {
+    state.postMortem = {
+      ...buildDefaultPostMortemState(),
+      ...payload.postMortem,
+    };
+  }
+
+  state.providers = syncProviderKeyMetadata(state.providers, secrets);
+  for (const p of state.providers) {
+    registerManualModelsForProvider(state, p);
+  }
   saveState(state);
-  return totalSettled;
+  return { restoredKeys, restoredCustomProviders };
 }
 
 async function runDailyFunnel(
@@ -2895,8 +4334,7 @@ async function runDailyFunnel(
     lastFetchHadFixtures = incomingFixtures.length > 0;
     state.fixtures = fuseFixturesWithStatsAndOdds([], fuseFixturesWithStatsAndOdds(state.fixtures, incomingFixtures));
 
-    // Ensure yesterday's qualifying fixtures are replayed & settled into Results if missing
-    await replayYesterdayAndSettle(state, secrets, incomingFixtures);
+    // Retroactive synthetic replay intentionally disabled so Results only ever show pre-kickoff published picks.
 
     // 2. Statistical Dixon-Coles Poisson scoring on ALL upcoming scheduled fixtures (Zero AI)
     const nowMs = Date.now();
@@ -3012,13 +4450,23 @@ async function runDailyFunnel(
       const isValueRange = cand.decimalOdds >= 1.7 && cand.decimalOdds <= 2.2;
       const impliedPct = ((1 / cand.decimalOdds) * 100).toFixed(1);
 
-      // 5. Specialist trust & value evaluation
+      // 5. Specialist trust & value evaluation (with active post-mortem lessons injected)
+      const pmState = state.postMortem ?? buildDefaultPostMortemState();
+      const winLessons =
+        cand.market === 'OVER_2_5' ? pmState.over25WinSignals : pmState.bttsWinSignals;
+      const lossLessons =
+        cand.market === 'OVER_2_5' ? pmState.over25LossWarnings : pmState.bttsLossWarnings;
+      const lessonHint =
+        winLessons.length > 0 || lossLessons.length > 0
+          ? ` Apply prior audit lessons — repeat wins: ${winLessons.slice(0, 2).join('; ') || 'none'}. Avoid traps: ${lossLessons.slice(0, 2).join('; ') || 'none'}.`
+          : '';
+
       const specAgent = cand.market === 'OVER_2_5' ? overSpec : bttsSpec;
       const specPrompt =
         `Provide 1 crisp analytical sentence evaluating ${cand.homeTeam} vs ${cand.awayTeam} ` +
         `${cand.market === 'OVER_2_5' ? 'Over 2.5 Goals' : 'BTTS Yes'} at odds ${cand.decimalOdds.toFixed(2)} (implied ${impliedPct}%). ` +
         `Use ONLY these facts: Dixon-Coles prob ${(cand.selectedProbability * 100).toFixed(1)}%, xG=${cand.expectedTotalGoals.toFixed(2)}, ` +
-        `edge=${(cand.edgeValue * 100).toFixed(1)}%, context: ${h2hSummary}. Never say guaranteed or sure.`;
+        `edge=${(cand.edgeValue * 100).toFixed(1)}%, context: ${h2hSummary}.${lessonHint} Never say guaranteed or sure.`;
       const specRes = specAgent.enabled
         ? await runAgentWithFallback(specAgent, specPrompt, state, secrets)
         : { text: '', modelUsed: 'Goal Tempo Index', usedFallback: false };
@@ -3056,7 +4504,8 @@ async function runDailyFunnel(
         const criticPrompt =
           `Stress-test ${cand.homeTeam} vs ${cand.awayTeam} (${cand.market}) strictly on ${challengeAngle}. ` +
           `Stats: Model ${(cand.selectedProbability * 100).toFixed(1)}% vs ${hasRealBookmakerLine ? 'bookmaker' : 'fair model'} implied ${impliedPct}% (odds ${cand.decimalOdds.toFixed(2)}), ` +
-          `xG=${cand.expectedTotalGoals.toFixed(2)}${hasRealBookmakerLine ? `, market edge=${(cand.edgeValue * 100).toFixed(1)}%` : ''}. ` +
+          `xG=${cand.expectedTotalGoals.toFixed(2)}${hasRealBookmakerLine ? `, market edge=${(cand.edgeValue * 100).toFixed(1)}%` : ''}.` +
+          `${lossLessons.length > 0 ? ` Check against prior loss warning: ${lossLessons[0]}.` : ''} ` +
           `${isValueRange ? 'This is a 1.70+ value candidate: try to eliminate traps, OR output PASS if the statistical value is genuinely valid.' : ''} ` +
           `Start reply with PASS or CONCERN followed by 1 factual sentence. Never say guaranteed or sure.`;
 
@@ -3133,6 +4582,12 @@ async function runDailyFunnel(
         criticCount: criticTotal,
         verificationStatus: isVerified ? 'VERIFIED' : 'REJECTED',
         rejectionReason: isVerified ? null : verdictText,
+        publishedBeforeKickoff: parseIsoEpochOrZero(cand.kickoffIso) === 0 || parseIsoEpochOrZero(cand.kickoffIso) > Date.parse(nowIso),
+        publishedAtIso: nowIso,
+        wasRetroactiveReplay: false,
+        appliedThreshold: Number(minMarketThreshold.toFixed(4)),
+        thresholdMargin: Number((cand.selectedProbability - minMarketThreshold).toFixed(4)),
+        isAboveThreshold: cand.selectedProbability > minMarketThreshold,
         updatedAt: nowIso,
       });
     }
@@ -3155,15 +4610,39 @@ async function runDailyFunnel(
     // Enrich verified predictions & fixtures with official API-Football club crests
     await hydrateCrestsWithApiFootball(state, secrets, 12);
 
-    // 9. Build 3, 5, 10, 20 combinations from today's verified pending picks
+    // 9. Build standard 3/5/10/20 combinations AND Special 2/3/5/10 combinations strictly from above-threshold elite picks
     const verifiedPendingToday = state.predictions.filter(
       (p) => p.verificationStatus === 'VERIFIED' && p.settlementStatus === 'PENDING'
     );
     const freshCombinations = generateCombinations(verifiedPendingToday);
+    const aboveThresholdPending = verifiedPendingToday.filter(
+      (p) => p.isAboveThreshold === true || (typeof p.thresholdMargin === 'number' && p.thresholdMargin > 0)
+    );
+    const specialCombinations = generateSpecialCombinations(aboveThresholdPending);
     const settledHistoricalCombos = state.combinations.filter(
       (c) => c.settlementStatus !== 'PENDING'
     );
-    state.combinations = [...freshCombinations, ...settledHistoricalCombos];
+    state.combinations = [...specialCombinations, ...freshCombinations, ...settledHistoricalCombos];
+
+    // 10. Full multi-agent Player Cards booking pipeline (strictly verified starters, 10 critics + judge gate)
+    const cardPipelineRes = await runPlayerCardsPipeline(state, secrets, scheduledToday).catch(() => ({
+      records: [] as PlayerCardPrediction[],
+      verifiedCount: 0,
+      rejectedCount: 0,
+    }));
+    if (cardPipelineRes.records.length > 0) {
+      const cardMap = new Map<string, PlayerCardPrediction>(
+        (state.cardPredictions ?? []).map((c) => [c.id, c])
+      );
+      for (const cp of cardPipelineRes.records) {
+        const existingCard = cardMap.get(cp.id);
+        if (existingCard && existingCard.settlementStatus !== 'PENDING') continue;
+        cardMap.set(cp.id, cp);
+      }
+      state.cardPredictions = Array.from(cardMap.values())
+        .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
+        .slice(0, 120);
+    }
 
     const providerErrors = [fdProvider?.lastError, afProvider?.lastError]
       .filter(Boolean)
@@ -3177,7 +4656,7 @@ async function runDailyFunnel(
       inputRefs: `${incomingFixtures.length} fetched (${scheduledToday.length} with stats) -> ${shortlisted.length} shortlisted`,
       outputSummary: providerErrors
         ? `${verifiedCount} verified (${providerErrors.slice(0, 110)})`
-        : `${verifiedCount} verified, ${rejectedCount} rejected, ${freshCombinations.length} slips built (3/5/10/20x).`,
+        : `${verifiedCount} goal picks verified (${rejectedCount} rejected) · ${cardPipelineRes.verifiedCount} card picks verified (${cardPipelineRes.rejectedCount} rejected).`,
       confidence: verifiedCount > 0 ? 0.88 : 0.6,
       evidenceRefs: `${researcher.name}, ${judges.length} Judges`,
       executionStatus: providerErrors && incomingFixtures.length === 0 ? 'FAILED' : 'COMPLETED',
@@ -3208,7 +4687,6 @@ async function runSettlementPass(state: ServerState, secrets: ServerSecrets) {
   try {
     const nowMs = Date.now();
     const todayUtc3 = getTodayDateUtc3(nowMs);
-    const yesterdayUtc3 = getTodayDateUtc3(nowMs - 24 * 3_600_000);
 
     let incomingFixtures: FootballFixture[] = [];
     const fdProvider = state.providers.find((p) => p.providerType === 'FOOTBALL_DATA' && p.enabled);
@@ -3257,24 +4735,17 @@ async function runSettlementPass(state: ServerState, secrets: ServerSecrets) {
       return updated;
     });
 
-    const hasYesterdayVerified = state.predictions.some(
-      (p) =>
-        p.verificationStatus === 'VERIFIED' &&
-        (p.matchDateUtc3 || formatUtc3Date(p.kickoffIso)) === yesterdayUtc3
-    );
-    if (
-      !hasYesterdayVerified ||
-      state.yesterdayBackfilledDateUtc3 !== yesterdayUtc3 ||
-      state.weeklyBackfilledThroughUtc3 !== yesterdayUtc3
-    ) {
-      settledCount += await replayYesterdayAndSettle(state, secrets, incomingFixtures);
-    }
-
     const predById = new Map<string, MatchPrediction>(state.predictions.map((p) => [p.id, p]));
     state.combinations = state.combinations.map((c) => settleCombination(c, predById));
+    const settledCardsCount = await settlePlayerCardPredictions(state, secrets).catch(() => 0);
     state.settings.lastSettlementIso = new Date().toISOString();
     saveState(state);
-    return { settledCount };
+
+    // Automatically trigger post-mortem learning & winning-games-only threshold calibration after newly settled picks
+    if (settledCount > 0) {
+      await runPostMortemAnalysis(state, secrets, 'AUTO_POST_SETTLEMENT').catch(() => {});
+    }
+    return { settledCount: settledCount + settledCardsCount };
   } finally {
     settlementRunning = false;
   }
@@ -3287,7 +4758,6 @@ function triggerAutoRunIfNeeded(
 ): boolean {
   const now = Date.now();
   const todayUtc3 = getTodayDateUtc3(now);
-  const yesterdayUtc3 = getTodayDateUtc3(now - 24 * 3_600_000);
   const activeUpcoming = state.predictions.filter((p) => {
     const koMs = parseIsoEpochOrZero(p.kickoffIso);
     return (
@@ -3297,19 +4767,10 @@ function triggerAutoRunIfNeeded(
       (p.matchDateUtc3 === todayUtc3 || koMs > now)
     );
   });
-  const missingYesterday =
-    !state.predictions.some(
-      (p) =>
-        p.verificationStatus === 'VERIFIED' &&
-        (p.matchDateUtc3 || formatUtc3Date(p.kickoffIso)) === yesterdayUtc3
-    ) && state.yesterdayBackfilledDateUtc3 !== yesterdayUtc3;
-
   const alreadyRanToday = state.lastScheduledRunDateUtc3 === todayUtc3;
   const lastRunMs = state.settings.lastRunIso ? Date.parse(state.settings.lastRunIso) : 0;
   const sinceLastRunMs = Number.isFinite(lastRunMs) && lastRunMs > 0 ? now - lastRunMs : Infinity;
 
-  // Never hammer APIs every 3 minutes once today's schedule has run cleanly:
-  // wait 30m after a run that returned fixtures, or 10m if fixture fetch returned 0.
   const retryCooldownMs = alreadyRanToday
     ? lastFetchHadFixtures
       ? 30 * 60_000
@@ -3319,7 +4780,7 @@ function triggerAutoRunIfNeeded(
   if (
     !pipelineRunning &&
     state.settings.automationEnabled &&
-    (!alreadyRanToday || activeUpcoming.length === 0 || missingYesterday) &&
+    (!alreadyRanToday || activeUpcoming.length === 0) &&
     hasConfiguredFixtureProvider(state, secrets) &&
     now - lastAutoBootstrapMs > retryCooldownMs &&
     sinceLastRunMs > retryCooldownMs
@@ -3532,29 +4993,128 @@ async function startServer() {
       void hydrateCrestsWithApiFootball(state, secrets, 6).catch(() => {});
     }
 
-    const verifiedPredictions = state.predictions
-      .filter((p) => p.verificationStatus === 'VERIFIED' && (p.settlementStatus !== 'PENDING' || isWithinOddsBand(p.decimalOdds)))
-      .map((p) => ({
-        ...p,
-        homeCrestUrl: p.homeCrestUrl || getCachedTeamCrest(state, p.homeTeam),
-        awayCrestUrl: p.awayCrestUrl || getCachedTeamCrest(state, p.awayTeam),
-        matchDateUtc3: p.matchDateUtc3 || formatUtc3Date(p.kickoffIso),
-        shortReason: sanitizePublicCopy(p.shortReason),
-        h2hSummary: sanitizePublicCopy(p.h2hSummary),
-        agentVerdictSummary: sanitizePublicCopy(p.agentVerdictSummary),
-        supportingEvidence: sanitizePublicCopy(p.supportingEvidence),
-        contradictoryEvidence: sanitizePublicCopy(p.contradictoryEvidence),
-        supportingClaims: (p.supportingClaims ?? []).map((c) => ({
-          claim: sanitizePublicCopy(c.claim),
-          source: sanitizePublicCopy(c.source),
+    const verifiedPredictions: MatchPrediction[] = state.predictions
+      .filter(
+        (p) =>
+          p.verificationStatus === 'VERIFIED' &&
+          isGenuinePreKickoffPrediction(p) &&
+          (p.settlementStatus !== 'PENDING' || isWithinOddsBand(p.decimalOdds))
+      )
+      .map((p) => {
+        const fullMatrix = scorelineMatrix(p.expectedHomeGoals, p.expectedAwayGoals);
+        const grid5x5 = fullMatrix.slice(0, 5).map((row) =>
+          row.slice(0, 5).map((v) => Number(v.toFixed(4)))
+        );
+        return {
+          id: p.id,
+          fixtureId: p.fixtureId,
+          homeTeam: p.homeTeam,
+          awayTeam: p.awayTeam,
+          competition: p.competition,
+          kickoffIso: p.kickoffIso,
+          matchDateUtc3: p.matchDateUtc3 || formatUtc3Date(p.kickoffIso),
+          market: p.market,
+          over25Probability: p.over25Probability,
+          bttsProbability: p.bttsProbability,
+          selectedProbability: p.selectedProbability,
+          expectedHomeGoals: p.expectedHomeGoals,
+          expectedAwayGoals: p.expectedAwayGoals,
+          expectedTotalGoals: p.expectedTotalGoals,
+          decimalOdds: p.decimalOdds,
+          hasLiveBookmakerOdds: Boolean(p.hasLiveBookmakerOdds),
+          edgeValue: p.edgeValue,
+          confidenceScore: p.confidenceScore,
+          modelVersion: p.modelVersion,
+          dataSource: p.dataSource,
+          shortReason: sanitizePublicCopy(p.shortReason),
+          h2hSummary: sanitizePublicCopy(p.h2hSummary),
+          homeForm: p.homeForm,
+          awayForm: p.awayForm,
+          agentVerdictSummary: sanitizePublicCopy(p.agentVerdictSummary),
+          supportingEvidence: sanitizePublicCopy(p.supportingEvidence),
+          contradictoryEvidence: sanitizePublicCopy(p.contradictoryEvidence),
+          supportingClaims: (p.supportingClaims ?? []).map((c) => ({
+            claim: sanitizePublicCopy(c.claim),
+            source: sanitizePublicCopy(c.source),
+          })),
+          contradictingClaims: (p.contradictingClaims ?? []).map((c) => ({
+            claim: sanitizePublicCopy(c.claim),
+            source: sanitizePublicCopy(c.source),
+          })),
+          criticPasses: p.criticPasses,
+          criticCount: p.criticCount,
+          verificationStatus: 'VERIFIED' as const,
+          settlementStatus: p.settlementStatus,
+          actualHomeGoals: p.actualHomeGoals ?? null,
+          actualAwayGoals: p.actualAwayGoals ?? null,
+          homeCrestUrl: p.homeCrestUrl || getCachedTeamCrest(state, p.homeTeam),
+          awayCrestUrl: p.awayCrestUrl || getCachedTeamCrest(state, p.awayTeam),
+          publishedBeforeKickoff: p.publishedBeforeKickoff ?? true,
+          publishedAtIso: p.publishedAtIso ?? null,
+          wasRetroactiveReplay: Boolean(p.wasRetroactiveReplay),
+          appliedThreshold: p.appliedThreshold,
+          thresholdMargin: p.thresholdMargin,
+          isAboveThreshold: Boolean(p.isAboveThreshold),
+          scorelineGrid: grid5x5,
+          createdAt: p.createdAt,
+          updatedAt: p.updatedAt,
+        };
+      });
+
+    const publicCardPredictions: PlayerCardPrediction[] = (state.cardPredictions ?? [])
+      .filter(
+        (c) =>
+          c.verificationStatus === 'VERIFIED' &&
+          c.publishedBeforeKickoff !== false &&
+          c.confirmedStarter === true &&
+          c.playerName
+      )
+      .map((c) => ({
+        id: c.id,
+        fixtureId: c.fixtureId,
+        homeTeam: c.homeTeam,
+        awayTeam: c.awayTeam,
+        competition: c.competition,
+        kickoffIso: c.kickoffIso,
+        matchDateUtc3: c.matchDateUtc3 || formatUtc3Date(c.kickoffIso),
+        playerName: c.playerName,
+        playerTeam: c.playerTeam,
+        position: c.position,
+        confirmedStarter: true,
+        refereeName: c.refereeName ?? null,
+        bookingAngle: scrubPublicBookingAngle(c.bookingAngle),
+        bookingProbability:
+          typeof c.bookingProbability === 'number' ? c.bookingProbability : undefined,
+        confidenceScore: typeof c.confidenceScore === 'number' ? c.confidenceScore : undefined,
+        criticPasses: typeof c.criticPasses === 'number' ? c.criticPasses : undefined,
+        criticCount: typeof c.criticCount === 'number' ? c.criticCount : undefined,
+        verdictSummary: c.verdictSummary ? scrubPublicBookingAngle(c.verdictSummary) : undefined,
+        supportingClaims: (c.supportingClaims ?? []).map((sc) => ({
+          claim: scrubPublicBookingAngle(sc.claim),
+          source: sanitizePublicCopy(sc.source),
         })),
-        contradictingClaims: (p.contradictingClaims ?? []).map((c) => ({
-          claim: sanitizePublicCopy(c.claim),
-          source: sanitizePublicCopy(c.source),
+        contradictingClaims: (c.contradictingClaims ?? []).map((sc) => ({
+          claim: scrubPublicBookingAngle(sc.claim),
+          source: sanitizePublicCopy(sc.source),
         })),
+        appliedThreshold: typeof c.appliedThreshold === 'number' ? c.appliedThreshold : undefined,
+        thresholdMargin: typeof c.thresholdMargin === 'number' ? c.thresholdMargin : undefined,
+        isAboveThreshold: typeof c.isAboveThreshold === 'boolean' ? c.isAboveThreshold : undefined,
+        homeCrestUrl: c.homeCrestUrl || getCachedTeamCrest(state, c.homeTeam),
+        awayCrestUrl: c.awayCrestUrl || getCachedTeamCrest(state, c.awayTeam),
+        verificationStatus: 'VERIFIED' as const,
+        settlementStatus: c.settlementStatus,
+        settledCardType: c.settledCardType ?? null,
+        publishedBeforeKickoff: c.publishedBeforeKickoff ?? true,
+        publishedAtIso: c.publishedAtIso ?? null,
+        createdAt: c.createdAt,
+        updatedAt: c.updatedAt,
       }));
 
-    const verifiedFixtureIds = new Set(verifiedPredictions.map((p) => p.fixtureId));
+    const verifiedFixtureIds = new Set([
+      ...verifiedPredictions.map((p) => p.fixtureId),
+      ...publicCardPredictions.map((c) => c.fixtureId),
+    ]);
     const publicFixtures = state.fixtures
       .filter((f) => verifiedFixtureIds.has(f.id))
       .map((f) => ({
@@ -3562,18 +5122,23 @@ async function startServer() {
         homeCrestUrl: f.homeCrestUrl || getCachedTeamCrest(state, f.homeTeam),
         awayCrestUrl: f.awayCrestUrl || getCachedTeamCrest(state, f.awayTeam),
       }));
-    const performance = evaluatePerformance(verifiedPredictions, state.combinations);
+    const performance = evaluatePerformance(
+      verifiedPredictions,
+      state.combinations,
+      publicCardPredictions
+    );
 
     const payload: PublicDashboardPayload = {
       fixtures: publicFixtures,
       predictions: verifiedPredictions,
+      cardPredictions: publicCardPredictions,
       combinations: state.combinations,
       performance,
       metadata: {
         lastRunIso: state.settings.lastRunIso,
         nextScheduledRunIso: computeNextMidnightUtc3Iso(),
         scheduleTimeUtc3: state.settings.scheduleTimeUtc3 || '00:00',
-        coverageNote: state.settings.coverageNote,
+        coverageNote: sanitizePublicCopy(state.settings.coverageNote),
         supportedLeagues: SUPPORTED_FREE_COMPETITIONS,
         activeModelVersion: state.settings.activeModelVersion,
         pipelineUpdating: pipelineRunning,
@@ -3606,11 +5171,12 @@ async function startServer() {
       });
     }
     const passphrase = String(req.body?.passphrase || '').trim();
+    const rememberDevice = req.body?.rememberDevice === true;
     if (!passphrase || !verifyAdminPasscode(passphrase, secrets)) {
       return res.status(401).json({ authenticated: false, error: 'Invalid owner passcode.' });
     }
     loginAttempts.delete(clientIp);
-    const token = signSessionToken(secrets.sessionSigningSecret);
+    const token = signSessionToken(secrets.sessionSigningSecret, rememberDevice);
     const isHttps =
       req.secure || String(req.headers['x-forwarded-proto'] || '').toLowerCase().includes('https');
     res.cookie(SESSION_COOKIE_NAME, token, {
@@ -3618,7 +5184,7 @@ async function startServer() {
       sameSite: isHttps ? 'none' : 'lax',
       secure: isHttps,
       ...(isHttps ? { partitioned: true } : {}),
-      maxAge: 7 * 24 * 3_600_000,
+      maxAge: (rememberDevice ? 30 : 1) * 24 * 3_600_000,
       path: '/',
     });
     return res.json({ authenticated: true, bearerToken: token });
@@ -3971,10 +5537,13 @@ async function startServer() {
       agentTasks: state.agentTasks.slice(0, 40),
       fixturesCount: state.fixtures.length,
       predictionsCount: state.predictions.length,
+      cardPredictionsCount: (state.cardPredictions ?? []).length,
       combinationsCount: state.combinations.length,
       adminSecretPath: ADMIN_SECRET_PATH,
       hasCustomPasscode: Boolean(secrets.passcodeHash),
       passcodeUpdatedAt: secrets.passcodeUpdatedAt ?? null,
+      postMortem: state.postMortem ?? buildDefaultPostMortemState(),
+      storedProviderKeysCount: Object.keys(secrets.providerKeys || {}).length,
     };
   };
 
@@ -3990,8 +5559,20 @@ async function startServer() {
     if (typeof body.bttsThreshold === 'number' && Number.isFinite(body.bttsThreshold)) {
       state.settings.bttsThreshold = Math.min(0.85, Math.max(0.45, body.bttsThreshold));
     }
+    if (typeof body.cardsThreshold === 'number' && Number.isFinite(body.cardsThreshold)) {
+      state.settings.cardsThreshold = Math.min(0.85, Math.max(0.45, body.cardsThreshold));
+    }
     if (typeof body.automationEnabled === 'boolean') {
       state.settings.automationEnabled = body.automationEnabled;
+    }
+    if (body.postMortemProviderId === null || typeof body.postMortemProviderId === 'string') {
+      state.settings.postMortemProviderId = body.postMortemProviderId || null;
+    }
+    if (body.postMortemModelId === null || typeof body.postMortemModelId === 'string') {
+      state.settings.postMortemModelId = body.postMortemModelId || null;
+    }
+    if (typeof body.autoTuneThresholdsEnabled === 'boolean') {
+      state.settings.autoTuneThresholdsEnabled = body.autoTuneThresholdsEnabled;
     }
     saveState(state);
     res.json(buildAdminPayload());
@@ -4012,7 +5593,7 @@ async function startServer() {
   ]);
 
   app.post('/api/admin/providers', requireAdmin, async (req, res) => {
-    const { name, providerType, endpoint = '', apiKey } = req.body ?? {};
+    const { name, providerType, endpoint = '', apiKey, providerOptions } = req.body ?? {};
     if (
       typeof name !== 'string' ||
       !name.trim() ||
@@ -4021,12 +5602,13 @@ async function startServer() {
     ) {
       return res.status(400).json({ error: 'Valid name and provider type are required.' });
     }
-    const cleanUrl = String(endpoint).trim();
+    const cleanUrl = normalizeOpenAiEndpointUrl(String(endpoint).trim(), providerType);
     if (cleanUrl) {
       const urlErr = await assertSafePublicDestination(cleanUrl);
       if (urlErr) return res.status(400).json({ error: urlErr });
     }
     const cleanedKey = cleanSecretStr(typeof apiKey === 'string' ? apiKey : undefined);
+    const sanitizedOptions = sanitizeProviderOptions(providerOptions);
     const id = `${String(providerType).toLowerCase()}_${Date.now().toString(36)}`;
     const now = new Date().toISOString();
     const vaultBlob = cleanedKey ? encryptVaultSecret(id, cleanedKey, secrets.vaultMasterKeyHex) : null;
@@ -4045,6 +5627,7 @@ async function startServer() {
       status: cleanedKey ? 'UNTESTED' : 'MISSING_KEY',
       lastLatencyMs: 0,
       failureCount: 0,
+      providerOptions: sanitizedOptions,
       createdAt: now,
       updatedAt: now,
     };
@@ -4053,15 +5636,21 @@ async function startServer() {
       saveSecrets(secrets);
     }
     state.providers.push(newProvider);
+    registerManualModelsForProvider(state, newProvider);
     saveState(state);
     return res.json(buildAdminPayload());
   });
 
   app.post('/api/admin/providers/:id/key', requireAdmin, async (req, res) => {
     const providerId = req.params.id;
-    const { apiKey, endpoint, enabled, testAfterSave = true } = req.body ?? {};
+    const { apiKey, endpoint, enabled, providerOptions, testAfterSave = true } = req.body ?? {};
     const provider = state.providers.find((p) => p.id === providerId);
     if (!provider) return res.status(404).json({ error: 'Provider not found.' });
+
+    if (providerOptions !== undefined) {
+      provider.providerOptions = sanitizeProviderOptions(providerOptions);
+      registerManualModelsForProvider(state, provider);
+    }
 
     if (typeof endpoint === 'string') {
       const trimmedUrl = normalizeOpenAiEndpointUrl(endpoint, provider.providerType);
@@ -4269,6 +5858,61 @@ async function startServer() {
     agent.updatedAt = new Date().toISOString();
     saveState(state);
     return res.json(buildAdminPayload());
+  });
+
+  app.post('/api/admin/providers/:id/models/manual', requireAdmin, (req, res) => {
+    const provider = state.providers.find((p) => p.id === req.params.id);
+    if (!provider) return res.status(404).json({ error: 'Provider not found.' });
+    const rawModelId = String(req.body?.modelIdentifier || '').trim();
+    if (!rawModelId || rawModelId.length > 160) {
+      return res.status(400).json({ error: 'Valid model identifier is required.' });
+    }
+    const prevOpts = provider.providerOptions ?? {};
+    const nextManual = Array.from(new Set([...(prevOpts.manualModels ?? []), rawModelId])).slice(0, 20);
+    provider.providerOptions = { ...prevOpts, manualModels: nextManual };
+    provider.updatedAt = new Date().toISOString();
+    registerManualModelsForProvider(state, provider);
+    saveState(state);
+    return res.json(buildAdminPayload());
+  });
+
+  app.post('/api/admin/post-mortem/run', requireAdmin, async (_req, res) => {
+    const result = await runPostMortemAnalysis(state, secrets, 'ADMIN_MANUAL_POST_MORTEM');
+    return res.json({
+      ...buildAdminPayload(),
+      postMortemResult: result,
+    });
+  });
+
+  app.post('/api/admin/vault/export', requireAdmin, (req, res) => {
+    const passcode = String(req.body?.passcode || '').trim();
+    if (!passcode || !verifyAdminPasscode(passcode, secrets)) {
+      return res.status(403).json({ error: 'Valid owner passcode required to seal encrypted vault.' });
+    }
+    const envelope = exportEncryptedVaultEnvelope(state, secrets, passcode);
+    return res.json({ envelope });
+  });
+
+  app.post('/api/admin/vault/restore', requireAdmin, (req, res) => {
+    const passcode = String(req.body?.passcode || '').trim();
+    const envelope = req.body?.envelope as EncryptedVaultEnvelope | undefined;
+    if (!passcode || !verifyAdminPasscode(passcode, secrets)) {
+      return res.status(403).json({ error: 'Valid owner passcode required to unlock encrypted vault.' });
+    }
+    if (!envelope) {
+      return res.status(400).json({ error: 'Encrypted vault envelope is required.' });
+    }
+    try {
+      const result = restoreEncryptedVaultEnvelope(state, secrets, passcode, envelope);
+      return res.json({
+        ...buildAdminPayload(),
+        vaultRestoreResult: result,
+      });
+    } catch {
+      return res.status(400).json({
+        error: 'Could not decrypt vault backup. Confirm your passcode matches the one used when sealing it.',
+      });
+    }
   });
 
   app.post('/api/admin/run-now', requireAdmin, async (_req, res) => {

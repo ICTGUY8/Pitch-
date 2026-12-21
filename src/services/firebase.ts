@@ -21,9 +21,11 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import type {
+  EncryptedVaultEnvelope,
   FootballFixture,
   MatchPrediction,
   OddsCombination,
+  PlayerCardPrediction,
   PublicDashboardPayload,
 } from '../types/pitch';
 import { sanitizePublicCopy } from '../utils/formatting';
@@ -198,6 +200,7 @@ function safeDocId(rawId: string): string {
 export interface CloudSyncSummary {
   syncedAtIso: string;
   predictionsSynced: number;
+  cardPredictionsSynced: number;
   combinationsSynced: number;
   fixturesSynced: number;
 }
@@ -218,28 +221,35 @@ export async function syncPublicDashboardToFirestore(
 
   // Keep verified predictions (bounded to 120 most recent/active so sync is fast & quota-friendly)
   const verifiedPreds = payload.predictions
-    .filter(
-      (p) =>
-        p.verificationStatus === 'VERIFIED' &&
-        Number.isFinite(p.decimalOdds) &&
-        p.decimalOdds >= 1.44 &&
-        p.decimalOdds <= 2.25
-    )
+    .filter((p) => p.verificationStatus === 'VERIFIED' && Number.isFinite(p.decimalOdds))
     .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
     .slice(0, 120);
 
+  const verifiedCards = (payload.cardPredictions ?? [])
+    .filter((c) => c.verificationStatus === 'VERIFIED' && c.playerName && c.fixtureId)
+    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
+    .slice(0, 80);
+
   const activePredIds = new Set(verifiedPreds.map((p) => safeDocId(p.id)));
+  const activeCardIds = new Set(verifiedCards.map((c) => safeDocId(c.id)));
   const activeComboIds = new Set(payload.combinations.slice(0, 48).map((c) => safeDocId(c.id)));
 
-  // Prune stale PENDING predictions / PENDING combos in Firestore so retired slates don't linger
+  // Prune stale PENDING docs in Firestore so retired slates don't linger
   const staleDeletes: Array<{ col: string; id: string }> = [];
   try {
-    const [existingPendingPreds, existingPendingCombos] = await Promise.all([
+    const [existingPendingPreds, existingPendingCards, existingPendingCombos] = await Promise.all([
       getDocs(
         query(
           collection(db, 'public_predictions'),
           where('settlementStatus', '==', 'PENDING'),
           limit(150)
+        )
+      ),
+      getDocs(
+        query(
+          collection(db, 'public_card_predictions'),
+          where('settlementStatus', '==', 'PENDING'),
+          limit(100)
         )
       ),
       getDocs(
@@ -255,6 +265,11 @@ export async function syncPublicDashboardToFirestore(
         staleDeletes.push({ col: 'public_predictions', id: d.id });
       }
     }
+    for (const d of existingPendingCards.docs) {
+      if (!activeCardIds.has(d.id)) {
+        staleDeletes.push({ col: 'public_card_predictions', id: d.id });
+      }
+    }
     for (const d of existingPendingCombos.docs) {
       if (!activeComboIds.has(d.id)) {
         staleDeletes.push({ col: 'public_combinations', id: d.id });
@@ -264,7 +279,10 @@ export async function syncPublicDashboardToFirestore(
     // non-fatal if initial cleanup query returns empty
   }
 
-  const fixtureIdsNeeded = new Set(verifiedPreds.map((p) => p.fixtureId));
+  const fixtureIdsNeeded = new Set([
+    ...verifiedPreds.map((p) => p.fixtureId),
+    ...verifiedCards.map((c) => c.fixtureId),
+  ]);
   const fixturesToSync = payload.fixtures
     .filter((f) => fixtureIdsNeeded.has(f.id))
     .slice(0, 100);
@@ -376,10 +394,91 @@ export async function syncPublicDashboardToFirestore(
         actualAwayGoals: p.actualAwayGoals ?? null,
         homeCrestUrl: p.homeCrestUrl ? clampStr(p.homeCrestUrl, 512) : null,
         awayCrestUrl: p.awayCrestUrl ? clampStr(p.awayCrestUrl, 512) : null,
+        publishedBeforeKickoff: p.publishedBeforeKickoff ?? true,
+        publishedAtIso: p.publishedAtIso ? clampStr(p.publishedAtIso, 64) : null,
+        wasRetroactiveReplay: Boolean(p.wasRetroactiveReplay),
+        appliedThreshold: typeof p.appliedThreshold === 'number' ? p.appliedThreshold : 0.52,
+        thresholdMargin: typeof p.thresholdMargin === 'number' ? p.thresholdMargin : 0,
+        isAboveThreshold: Boolean(p.isAboveThreshold),
         ownerUid,
         syncedAt: serverTimestamp(),
         createdAt: clampStr(p.createdAt, 64, nowIso),
         updatedAt: clampStr(p.updatedAt, 64, nowIso),
+      },
+    });
+  }
+
+  for (const c of verifiedCards) {
+    const id = safeDocId(c.id);
+    const cardSupporting = Array.isArray(c.supportingClaims)
+      ? c.supportingClaims.slice(0, 6).map((sc) => ({
+          claim: clampStr(sanitizePublicCopy(sc.claim || ''), 240),
+          source: clampStr(sanitizePublicCopy(sc.source || ''), 120),
+        }))
+      : [];
+    const cardRisks = Array.isArray(c.contradictingClaims)
+      ? c.contradictingClaims.slice(0, 6).map((sc) => ({
+          claim: clampStr(sanitizePublicCopy(sc.claim || ''), 240),
+          source: clampStr(sanitizePublicCopy(sc.source || ''), 120),
+        }))
+      : [];
+    ops.push({
+      kind: 'set',
+      path: 'public_card_predictions',
+      id,
+      data: {
+        id,
+        fixtureId: safeDocId(c.fixtureId),
+        homeTeam: clampStr(c.homeTeam, 128),
+        awayTeam: clampStr(c.awayTeam, 128),
+        competition: clampStr(c.competition, 128),
+        kickoffIso: clampStr(c.kickoffIso, 64),
+        matchDateUtc3: clampStr(c.matchDateUtc3, 32),
+        playerName: clampStr(c.playerName, 128),
+        playerTeam: clampStr(c.playerTeam, 128),
+        position: clampStr(c.position, 64, 'Midfielder'),
+        confirmedStarter: Boolean(c.confirmedStarter),
+        refereeName: c.refereeName ? clampStr(c.refereeName, 128) : null,
+        bookingAngle: clampStr(sanitizePublicCopy(c.bookingAngle), 600),
+        bookingProbability:
+          typeof c.bookingProbability === 'number' && Number.isFinite(c.bookingProbability)
+            ? Math.max(0, Math.min(1, c.bookingProbability))
+            : 0.56,
+        confidenceScore:
+          typeof c.confidenceScore === 'number' && Number.isFinite(c.confidenceScore)
+            ? Math.max(0, Math.min(1, c.confidenceScore))
+            : 0.62,
+        criticPasses:
+          typeof c.criticPasses === 'number' && Number.isFinite(c.criticPasses)
+            ? Math.max(0, Math.min(10, Math.round(c.criticPasses)))
+            : 0,
+        criticCount:
+          typeof c.criticCount === 'number' && Number.isFinite(c.criticCount)
+            ? Math.max(0, Math.min(10, Math.round(c.criticCount)))
+            : 10,
+        verdictSummary: clampStr(sanitizePublicCopy(c.verdictSummary || ''), 600),
+        supportingClaims: cardSupporting,
+        contradictingClaims: cardRisks,
+        appliedThreshold:
+          typeof c.appliedThreshold === 'number' && Number.isFinite(c.appliedThreshold)
+            ? Math.max(0, Math.min(1, c.appliedThreshold))
+            : 0.52,
+        thresholdMargin:
+          typeof c.thresholdMargin === 'number' && Number.isFinite(c.thresholdMargin)
+            ? Math.max(-1, Math.min(1, c.thresholdMargin))
+            : 0,
+        isAboveThreshold: Boolean(c.isAboveThreshold),
+        homeCrestUrl: c.homeCrestUrl ? clampStr(c.homeCrestUrl, 512) : null,
+        awayCrestUrl: c.awayCrestUrl ? clampStr(c.awayCrestUrl, 512) : null,
+        verificationStatus: 'VERIFIED',
+        settlementStatus: c.settlementStatus,
+        settledCardType: c.settledCardType ?? null,
+        publishedBeforeKickoff: c.publishedBeforeKickoff ?? true,
+        publishedAtIso: c.publishedAtIso ? clampStr(c.publishedAtIso, 64) : null,
+        ownerUid,
+        syncedAt: serverTimestamp(),
+        createdAt: clampStr(c.createdAt, 64, nowIso),
+        updatedAt: clampStr(c.updatedAt, 64, nowIso),
       },
     });
   }
@@ -394,6 +493,7 @@ export async function syncPublicDashboardToFirestore(
       data: {
         id,
         targetGroup: clampStr(String(c.targetGroup), 16),
+        combinationKind: c.combinationKind === 'SPECIAL' ? 'SPECIAL' : 'STANDARD',
         rangeGroup: clampStr(c.rangeGroup, 64),
         combinedOdds: c.combinedOdds,
         jointProbability: c.jointProbability,
@@ -425,6 +525,7 @@ export async function syncPublicDashboardToFirestore(
       activeModelVersion: clampStr(payload.metadata.activeModelVersion, 64, 'v3.3-auto'),
       syncedAtIso: nowIso,
       predictionsCount: verifiedPreds.length,
+      cardPredictionsCount: verifiedCards.length,
       settledCount,
       combinationsCount: combosToSync.length,
       ownerUid,
@@ -432,28 +533,38 @@ export async function syncPublicDashboardToFirestore(
     },
   });
 
-  // Execute in chunks of 280 ops (Firestore writeBatch max is 500)
-  for (let i = 0; i < ops.length; i += 280) {
-    const chunk = ops.slice(i, i + 280);
-    const batch = writeBatch(db);
-    for (const op of chunk) {
-      const ref = doc(db, op.path, op.id);
-      if (op.kind === 'delete') {
-        batch.delete(ref);
-      } else {
-        batch.set(ref, op.data);
+  // Group and commit per collection so any error reports the exact failing collection/doc
+  const byCollection = new Map<string, BatchOp[]>();
+  for (const op of ops) {
+    const bucket = byCollection.get(op.path) ?? [];
+    bucket.push(op);
+    byCollection.set(op.path, bucket);
+  }
+
+  for (const [colPath, colOps] of byCollection.entries()) {
+    for (let i = 0; i < colOps.length; i += 250) {
+      const chunk = colOps.slice(i, i + 250);
+      const batch = writeBatch(db);
+      for (const op of chunk) {
+        const ref = doc(db, op.path, op.id);
+        if (op.kind === 'delete') {
+          batch.delete(ref);
+        } else {
+          batch.set(ref, op.data);
+        }
       }
-    }
-    try {
-      await batch.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, chunk[0]?.path ?? 'public_metadata');
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, colPath);
+      }
     }
   }
 
   return {
     syncedAtIso: nowIso,
     predictionsSynced: verifiedPreds.length,
+    cardPredictionsSynced: verifiedCards.length,
     combinationsSynced: combosToSync.length,
     fixturesSynced: fixturesToSync.length,
   };
@@ -462,13 +573,20 @@ export async function syncPublicDashboardToFirestore(
 export async function loadPublicFirestoreDashboard(): Promise<Partial<PublicDashboardPayload> | null> {
   if (!db) return null;
   try {
-    const [fixSnap, predSnap, comboSnap, metaSnap] = await Promise.all([
+    const [fixSnap, predSnap, cardSnap, comboSnap, metaSnap] = await Promise.all([
       getDocs(query(collection(db, 'public_fixtures'), limit(120))),
       getDocs(
         query(
           collection(db, 'public_predictions'),
           where('verificationStatus', '==', 'VERIFIED'),
           limit(150)
+        )
+      ),
+      getDocs(
+        query(
+          collection(db, 'public_card_predictions'),
+          where('verificationStatus', '==', 'VERIFIED'),
+          limit(80)
         )
       ),
       getDocs(query(collection(db, 'public_combinations'), limit(50))),
@@ -483,19 +601,29 @@ export async function loadPublicFirestoreDashboard(): Promise<Partial<PublicDash
       id: d.id,
       ...(d.data() as Record<string, unknown>),
     })) as MatchPrediction[];
+    const cardPredictions = cardSnap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Record<string, unknown>),
+    })) as PlayerCardPrediction[];
     const combinations = comboSnap.docs.map((d) => ({
       id: d.id,
       ...(d.data() as Record<string, unknown>),
     })) as OddsCombination[];
     const metaDoc = metaSnap.docs[0]?.data() as Record<string, unknown> | undefined;
 
-    if (fixtures.length === 0 && predictions.length === 0 && combinations.length === 0) {
+    if (
+      fixtures.length === 0 &&
+      predictions.length === 0 &&
+      cardPredictions.length === 0 &&
+      combinations.length === 0
+    ) {
       return null;
     }
 
     return {
       fixtures,
       predictions,
+      cardPredictions,
       combinations,
       metadata: metaDoc
         ? {
@@ -542,4 +670,60 @@ export function subscribePublicMetadataChanges(onSyncSignal: (syncedAtIso: strin
       console.warn('Firestore metadata listener paused:', error instanceof Error ? error.message : error);
     }
   );
+}
+
+export async function saveOwnerVaultToFirestore(envelope: EncryptedVaultEnvelope): Promise<void> {
+  if (!db || !auth) throw new Error('Firebase is not initialized.');
+  const user = auth.currentUser;
+  if (!isVerifiedOwnerUser(user)) {
+    throw new Error(`Sign in with ${OWNER_EMAIL} to save encrypted vault backup.`);
+  }
+  const ref = doc(db, 'owner_vault', 'current');
+  const batch = writeBatch(db);
+  batch.set(ref, {
+    version: envelope.version,
+    alg: 'aes-256-gcm',
+    kdf: 'scrypt',
+    salt: envelope.salt,
+    iv: envelope.iv,
+    tag: envelope.tag,
+    ct: envelope.ct,
+    providerCount: envelope.providerCount,
+    customProviderCount: envelope.customProviderCount,
+    updatedAt: envelope.updatedAt,
+    ownerUid: user.uid,
+    syncedAt: serverTimestamp(),
+  });
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'owner_vault/current');
+  }
+}
+
+export async function loadOwnerVaultFromFirestore(): Promise<EncryptedVaultEnvelope | null> {
+  if (!db || !auth) return null;
+  const user = auth.currentUser;
+  if (!isVerifiedOwnerUser(user)) return null;
+  try {
+    const snap = await getDocFromServer(doc(db, 'owner_vault', 'current'));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    if (d.alg !== 'aes-256-gcm' || d.kdf !== 'scrypt' || typeof d.ct !== 'string') return null;
+    return {
+      version: Number(d.version || 1),
+      alg: 'aes-256-gcm',
+      kdf: 'scrypt',
+      salt: String(d.salt || ''),
+      iv: String(d.iv || ''),
+      tag: String(d.tag || ''),
+      ct: String(d.ct || ''),
+      providerCount: Number(d.providerCount || 0),
+      customProviderCount: Number(d.customProviderCount || 0),
+      updatedAt: String(d.updatedAt || ''),
+    };
+  } catch (error) {
+    console.warn('Owner vault read skipped:', error instanceof Error ? error.message : error);
+    return null;
+  }
 }

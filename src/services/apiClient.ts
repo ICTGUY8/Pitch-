@@ -1,37 +1,19 @@
 import type {
   AdminDashboardPayload,
+  EncryptedVaultEnvelope,
+  ProviderOptions,
   ProviderType,
   PublicDashboardPayload,
 } from '../types/pitch';
 
-const ADMIN_BEARER_KEY = 'pitchiq_ops_bearer_v1';
 let adminBearerToken: string | null = null;
 
 function readSessionBearer(): string | null {
-  if (adminBearerToken) return adminBearerToken;
-  try {
-    const saved = sessionStorage.getItem(ADMIN_BEARER_KEY);
-    if (saved) {
-      adminBearerToken = saved;
-      return saved;
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return null;
+  return adminBearerToken;
 }
 
 function storeSessionBearer(token: string | null) {
   adminBearerToken = token;
-  try {
-    if (token) {
-      sessionStorage.setItem(ADMIN_BEARER_KEY, token);
-    } else {
-      sessionStorage.removeItem(ADMIN_BEARER_KEY);
-    }
-  } catch {
-    // ignore storage errors
-  }
 }
 
 function adminHeaders(withJson = false): Record<string, string> {
@@ -79,13 +61,14 @@ export async function checkAdminSession(): Promise<{
 }
 
 export async function loginAdmin(
-  passphrase: string
+  passphrase: string,
+  rememberDevice = false
 ): Promise<{ authenticated: boolean; error?: string }> {
   const resp = await fetch('/api/admin/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'PitchIQ-Admin' },
     credentials: 'include',
-    body: JSON.stringify({ passphrase }),
+    body: JSON.stringify({ passphrase, rememberDevice }),
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
@@ -139,7 +122,11 @@ export async function fetchAdminState(): Promise<AdminDashboardPayload> {
 export async function updatePipelineSettingsApi(payload: {
   over25Threshold?: number;
   bttsThreshold?: number;
+  cardsThreshold?: number;
   automationEnabled?: boolean;
+  postMortemProviderId?: string | null;
+  postMortemModelId?: string | null;
+  autoTuneThresholdsEnabled?: boolean;
 }): Promise<AdminDashboardPayload> {
   const resp = await fetch('/api/admin/settings', {
     method: 'POST',
@@ -157,6 +144,7 @@ export async function addAdminProviderApi(payload: {
   providerType: ProviderType;
   endpoint: string;
   apiKey?: string;
+  providerOptions?: ProviderOptions;
 }): Promise<AdminDashboardPayload> {
   const resp = await fetch('/api/admin/providers', {
     method: 'POST',
@@ -179,7 +167,13 @@ export interface ProviderTestResult {
 
 export async function saveProviderConfigApi(
   providerId: string,
-  payload: { apiKey?: string; endpoint?: string; enabled?: boolean; testAfterSave?: boolean }
+  payload: {
+    apiKey?: string;
+    endpoint?: string;
+    enabled?: boolean;
+    providerOptions?: ProviderOptions;
+    testAfterSave?: boolean;
+  }
 ): Promise<AdminDashboardPayload & { testResult?: ProviderTestResult }> {
   const resp = await fetch(`/api/admin/providers/${encodeURIComponent(providerId)}/key`, {
     method: 'POST',
@@ -191,6 +185,22 @@ export async function saveProviderConfigApi(
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) throw new Error(data?.error || 'Failed to update provider');
   return data as AdminDashboardPayload & { testResult?: ProviderTestResult };
+}
+
+export async function addManualModelForProviderApi(
+  providerId: string,
+  modelIdentifier: string
+): Promise<AdminDashboardPayload> {
+  const resp = await fetch(`/api/admin/providers/${encodeURIComponent(providerId)}/models/manual`, {
+    method: 'POST',
+    headers: adminHeaders(true),
+    credentials: 'include',
+    body: JSON.stringify({ modelIdentifier }),
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Failed to add model');
+  return data as AdminDashboardPayload;
 }
 
 export async function testProviderConnectionApi(
@@ -346,4 +356,68 @@ export async function manualSettlePredictionApi(payload: {
   if (resp.status === 401) storeSessionBearer(null);
   if (!resp.ok) throw new Error('Manual settlement failed');
   return (await resp.json()) as AdminDashboardPayload;
+}
+
+export async function triggerPostMortemRunApi(): Promise<
+  AdminDashboardPayload & {
+    postMortemResult?: {
+      analyzedCount: number;
+      over25Threshold: number;
+      bttsThreshold: number;
+      cardsThreshold?: number;
+      summary: string;
+    };
+  }
+> {
+  const resp = await fetch('/api/admin/post-mortem/run', {
+    method: 'POST',
+    headers: adminHeaders(false),
+    credentials: 'include',
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  if (!resp.ok) throw new Error('Post-mortem analysis failed');
+  return (await resp.json()) as AdminDashboardPayload & {
+    postMortemResult?: {
+      analyzedCount: number;
+      over25Threshold: number;
+      bttsThreshold: number;
+      cardsThreshold?: number;
+      summary: string;
+    };
+  };
+}
+
+export async function exportEncryptedVaultApi(passcode: string): Promise<EncryptedVaultEnvelope> {
+  const resp = await fetch('/api/admin/vault/export', {
+    method: 'POST',
+    headers: adminHeaders(true),
+    credentials: 'include',
+    body: JSON.stringify({ passcode }),
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Failed to export encrypted vault');
+  return data.envelope as EncryptedVaultEnvelope;
+}
+
+export async function restoreEncryptedVaultApi(
+  passcode: string,
+  envelope: EncryptedVaultEnvelope
+): Promise<
+  AdminDashboardPayload & {
+    vaultRestoreResult?: { restoredKeys: number; restoredCustomProviders: number };
+  }
+> {
+  const resp = await fetch('/api/admin/vault/restore', {
+    method: 'POST',
+    headers: adminHeaders(true),
+    credentials: 'include',
+    body: JSON.stringify({ passcode, envelope }),
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Failed to restore encrypted vault');
+  return data as AdminDashboardPayload & {
+    vaultRestoreResult?: { restoredKeys: number; restoredCustomProviders: number };
+  };
 }
