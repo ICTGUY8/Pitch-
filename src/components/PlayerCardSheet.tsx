@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ShieldCheck,
   Sparkles,
+  Target,
   UserCheck,
   X,
 } from 'lucide-react';
@@ -21,6 +22,7 @@ import {
   sanitizePublicCopy,
 } from '../utils/formatting';
 import { TeamCrestBadge } from './TeamCrestBadge';
+import { PlayerAvatar } from './PlayerAvatar';
 import { ConfidenceRing } from './ConfidenceRing';
 import { PlayerCardIcon, ScoreAssistIcon, TacticalShieldIcon } from './PitchIcons';
 
@@ -45,7 +47,18 @@ function settledCardLabel(type?: CardSettlementType | null): string {
   }
 }
 
-function settledAttackerLabel(type?: AttackerSettlementType | null): string {
+function settledAttackerLabel(
+  type?: AttackerSettlementType | null,
+  isShotsMarket = false,
+  actualShotsOnTarget?: number | null
+): string {
+  if (isShotsMarket) {
+    const sotSuffix =
+      typeof actualShotsOnTarget === 'number' ? ` (${actualShotsOnTarget} SoT)` : '';
+    if (type === 'TWO_PLUS_SOT') return `2+ Shots on Target${sotSuffix}`;
+    if (type === 'NONE') return `Under 2 Shots on Target${sotSuffix}`;
+    return 'Awaiting Full Time';
+  }
   switch (type) {
     case 'GOAL_AND_ASSIST':
       return 'Goal & Assist';
@@ -53,6 +66,8 @@ function settledAttackerLabel(type?: AttackerSettlementType | null): string {
       return 'Scored a Goal';
     case 'ASSIST':
       return 'Registered an Assist';
+    case 'TWO_PLUS_SOT':
+      return '2+ Shots on Target';
     case 'NONE':
       return 'No Goal or Assist';
     default:
@@ -62,8 +77,9 @@ function settledAttackerLabel(type?: AttackerSettlementType | null): string {
 
 function formatLineupStatus(pick: {
   confirmedStarter?: boolean;
-  lineupStatus?: 'CONFIRMED' | 'PROJECTED';
+  lineupStatus?: 'CONFIRMED' | 'PROJECTED' | 'SUPERSEDED';
 }): string {
+  if (pick.lineupStatus === 'SUPERSEDED') return 'Replaced by Official XI';
   if (pick.lineupStatus === 'PROJECTED' && !pick.confirmedStarter) {
     return 'Projected Starter';
   }
@@ -92,6 +108,9 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
   if (!card && !attacker) return null;
 
   const isAttackerMode = Boolean(attacker && !card);
+  const isShotsMarket = Boolean(
+    isAttackerMode && attacker?.marketType === 'SHOTS_ON_TARGET_2_PLUS'
+  );
   const active = (isAttackerMode ? attacker : card)!;
   const isSettled = active.settlementStatus !== 'PENDING';
   const isWon = active.settlementStatus === 'WON';
@@ -111,39 +130,101 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
     ? (attacker as PlayerAttackerPrediction).attackerRole || active.position
     : (card as PlayerCardPrediction).refereeName || 'Not yet posted';
 
+  const activeTeamCrest =
+    active.playerTeam.toLowerCase() === active.homeTeam.toLowerCase()
+      ? active.homeCrestUrl
+      : active.playerTeam.toLowerCase() === active.awayTeam.toLowerCase()
+        ? active.awayCrestUrl
+        : active.homeCrestUrl || active.awayCrestUrl;
+
+  const modelProb = isAttackerMode
+    ? (attacker as PlayerAttackerPrediction).goalAssistProbability
+    : (card as PlayerCardPrediction).bookingProbability;
+
+  const statItems: Array<{ label: string; value: string }> = [];
+  if (typeof modelProb === 'number') {
+    statItems.push({
+      label: isShotsMarket ? '2+ SoT Prob' : isAttackerMode ? 'G/A Prob' : 'Booking Prob',
+      value: `${Math.round(Math.min(1, Math.max(0, modelProb)) * 100)}%`,
+    });
+  }
+  if (typeof active.appliedThreshold === 'number') {
+    statItems.push({
+      label: 'Threshold',
+      value: `${Math.round(active.appliedThreshold * 100)}%`,
+    });
+  }
+  if (isAttackerMode && attacker) {
+    if (typeof attacker.shotsOnTargetAvg === 'number') {
+      statItems.push({ label: 'SoT / Game', value: attacker.shotsOnTargetAvg.toFixed(2) });
+    }
+    if (typeof attacker.shotsTotalAvg === 'number') {
+      statItems.push({ label: 'Shots / Game', value: attacker.shotsTotalAvg.toFixed(2) });
+    }
+    if (typeof attacker.seasonGoals === 'number' || typeof attacker.seasonAssists === 'number') {
+      statItems.push({
+        label: 'Season G / A',
+        value: `${attacker.seasonGoals ?? 0}G · ${attacker.seasonAssists ?? 0}A`,
+      });
+    }
+    if (typeof attacker.actualShotsOnTarget === 'number') {
+      statItems.push({ label: 'Actual SoT', value: `${attacker.actualShotsOnTarget}` });
+    }
+  } else if (card) {
+    if (typeof card.yellowCardsSeason === 'number') {
+      statItems.push({ label: 'Season Yellows', value: `${card.yellowCardsSeason}` });
+    }
+    if (typeof card.foulsAvg === 'number') {
+      statItems.push({ label: 'Fouls / Game', value: card.foulsAvg.toFixed(2) });
+    }
+  }
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 backdrop-blur-sm"
       style={{ background: 'var(--backdrop)' }}
       role="dialog"
       aria-modal="true"
-      aria-label={`${active.playerName} ${isAttackerMode ? 'goal or assist' : 'booking'} preview`}
+      aria-label={`${active.playerName} ${isShotsMarket ? '2+ shots on target' : isAttackerMode ? 'goal or assist' : 'booking'} preview`}
       onClick={onClose}
     >
       <div
-        className="pitch-animate-up pitch-glass-overlay w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl p-6 sm:p-7 space-y-5 max-h-[88vh] overflow-y-auto"
+        className="pitch-animate-up pitch-glass-overlay w-full sm:max-w-xl rounded-t-3xl sm:rounded-3xl p-6 sm:p-7 space-y-5 max-h-[88vh] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4">
-          <div className="space-y-1 min-w-0">
-            <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[var(--accent)]">
-              {isAttackerMode ? (
-                <ScoreAssistIcon className="w-3.5 h-3.5 shrink-0" />
-              ) : (
-                <PlayerCardIcon className="w-3.5 h-3.5 shrink-0" />
-              )}
-              <span>
-                {isAttackerMode
-                  ? 'Score or Assist · Key Attacker'
-                  : 'To Be Carded · Any Card Counts'}
-              </span>
+          <div className="flex items-center gap-4 min-w-0">
+            <PlayerAvatar
+              playerName={active.playerName}
+              playerTeam={active.playerTeam}
+              photoUrl={active.playerPhotoUrl}
+              crestUrl={activeTeamCrest}
+              size="lg"
+            />
+            <div className="space-y-1 min-w-0">
+              <div className="inline-flex items-center gap-1.5 text-[11px] font-bold tracking-wider text-[var(--accent)]">
+                {isShotsMarket ? (
+                  <Target className="w-3.5 h-3.5 shrink-0" />
+                ) : isAttackerMode ? (
+                  <ScoreAssistIcon className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <PlayerCardIcon className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {isShotsMarket
+                    ? '2+ Shots on Target · Shot Volume'
+                    : isAttackerMode
+                      ? 'Score or Assist · Key Attacker'
+                      : 'To Be Carded · Any Card Counts'}
+                </span>
+              </div>
+              <h2 className="font-display font-extrabold text-2xl text-[var(--text-primary)] tracking-tight truncate">
+                {active.playerName}
+              </h2>
+              <p className="text-xs font-medium text-[var(--text-secondary)]">
+                {active.playerTeam} · {active.position}
+              </p>
             </div>
-            <h2 className="font-display font-extrabold text-2xl text-[var(--text-primary)] tracking-tight truncate">
-              {active.playerName}
-            </h2>
-            <p className="text-xs font-medium text-[var(--text-secondary)]">
-              {active.playerTeam} · {active.position}
-            </p>
           </div>
           <button
             type="button"
@@ -185,6 +266,34 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
           </div>
         </div>
 
+        {/* Telemetry Grid */}
+        {statItems.length > 0 && (
+          <div
+            className={`grid gap-2.5 ${
+              statItems.length === 1
+                ? 'grid-cols-1'
+                : statItems.length === 2
+                  ? 'grid-cols-2'
+                  : statItems.length === 4
+                    ? 'grid-cols-2 sm:grid-cols-4'
+                    : 'grid-cols-2 sm:grid-cols-3'
+            }`}
+          >
+            {statItems.map((st) => (
+              <div
+                key={st.label}
+                className="rounded-2xl px-3.5 py-2.5 space-y-0.5"
+                style={{ background: 'var(--surface-subtle)' }}
+              >
+                <div className="text-[11px] text-[var(--text-muted)]">{st.label}</div>
+                <div className="font-mono-num text-sm font-bold text-[var(--text-primary)]">
+                  {st.value}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* Match Context */}
         <div className="grid grid-cols-2 gap-3">
           <div
@@ -210,7 +319,9 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
             style={{ background: 'var(--surface-subtle)' }}
           >
             <div className="text-[11px] text-[var(--text-muted)] flex items-center gap-1.5">
-              {isAttackerMode ? (
+              {isShotsMarket ? (
+                <Target className="w-3.5 h-3.5 text-[var(--accent)]" />
+              ) : isAttackerMode ? (
                 <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" />
               ) : (
                 <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent)]" />
@@ -228,22 +339,26 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
           className="rounded-2xl p-4 space-y-1.5"
           style={{ background: 'var(--surface-subtle)' }}
         >
-          <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-            {isAttackerMode ? 'Attacking & Flair Note' : 'Match Note'}
+          <div className="text-[11px] font-bold tracking-wider text-[var(--text-muted)]">
+            {isShotsMarket
+              ? 'Shooting Volume & Shot Angle'
+              : isAttackerMode
+                ? 'Attacking & Flair Note'
+                : 'Match Note'}
           </div>
           <p className="text-sm leading-relaxed text-[var(--text-primary)]">
             {sanitizePublicCopy(primaryNote)}
           </p>
         </div>
 
-        {/* Recent Form Summary for Attackers */}
+        {/* Recent Form Summary for Attackers / Shots */}
         {isAttackerMode && (attacker as PlayerAttackerPrediction).recentFormSummary && (
           <div
             className="rounded-2xl p-4 space-y-1.5"
             style={{ background: 'var(--surface-subtle)' }}
           >
-            <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-              Recent Form
+            <div className="text-[11px] font-bold tracking-wider text-[var(--text-muted)]">
+              Recent Form &amp; Output
             </div>
             <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
               {sanitizePublicCopy((attacker as PlayerAttackerPrediction).recentFormSummary || '')}
@@ -264,7 +379,7 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--accent)]">
                   <TacticalShieldIcon className="w-4 h-4 shrink-0" />
-                  Desk Consensus Verdict
+                  Internal Screening Verdict
                 </div>
                 {hasCriticTally && (
                   <span className="font-mono-num text-[11px] font-bold text-[var(--text-primary)]">
@@ -361,13 +476,21 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
               </div>
               <div className="text-[11px] text-[var(--text-secondary)]">
                 {isAttackerMode
-                  ? settledAttackerLabel((attacker as PlayerAttackerPrediction).settledOutcomeType)
+                  ? settledAttackerLabel(
+                      (attacker as PlayerAttackerPrediction).settledOutcomeType,
+                      isShotsMarket,
+                      (attacker as PlayerAttackerPrediction).actualShotsOnTarget
+                    )
                   : settledCardLabel((card as PlayerCardPrediction).settledCardType)}
               </div>
             </div>
           </div>
           <span className="text-[11px] font-medium text-[var(--text-muted)] text-right">
-            {isAttackerMode ? 'Goal, Assist, or Both' : 'Yellow, 2nd Yellow, or Red'}
+            {isShotsMarket
+              ? '2+ Shots on Target'
+              : isAttackerMode
+                ? 'Goal, Assist, or Both'
+                : 'Yellow, 2nd Yellow, or Red'}
           </span>
         </div>
       </div>

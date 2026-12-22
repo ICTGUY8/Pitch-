@@ -5,8 +5,9 @@ export type MarketType = 'OVER_2_5' | 'BTTS_YES';
 export type VerificationStatus = 'PENDING_REVIEW' | 'VERIFIED' | 'REJECTED';
 export type SettlementStatus = 'PENDING' | 'WON' | 'LOST' | 'VOID' | 'POSTPONED' | 'UNVERIFIED';
 export type CardSettlementType = 'YELLOW' | 'SECOND_YELLOW' | 'RED' | 'NONE';
-export type AttackerSettlementType = 'GOAL' | 'ASSIST' | 'GOAL_AND_ASSIST' | 'NONE';
-export type PlayerLineupStatus = 'CONFIRMED' | 'PROJECTED';
+export type AttackerSettlementType = 'GOAL' | 'ASSIST' | 'GOAL_AND_ASSIST' | 'TWO_PLUS_SOT' | 'NONE';
+export type AttackerMarketType = 'SCORE_OR_ASSIST' | 'SHOTS_ON_TARGET_2_PLUS';
+export type PlayerLineupStatus = 'CONFIRMED' | 'PROJECTED' | 'SUPERSEDED';
 export type RiskRating = 'LOW' | 'MEDIUM' | 'HIGH' | 'ELEVATED';
 export type ProviderStatus = 'CONNECTED' | 'MISSING_KEY' | 'ERROR' | 'UNTESTED';
 
@@ -100,8 +101,14 @@ export interface FootballFixture {
   source: string;
   externalMatchId: string;
   competition: string;
+  competitionCode?: string | null;
   homeTeam: string;
   awayTeam: string;
+  homeTeamId?: number | null;
+  awayTeamId?: number | null;
+  apiFootballFixtureId?: number | null;
+  leagueId?: number | null;
+  leagueSeason?: number | null;
   kickoffIso: string;
   kickoffEpochMs: number;
   retrievedAtIso: string;
@@ -191,6 +198,12 @@ export interface PlayerCardPrediction {
   playerName: string;
   playerTeam: string;
   position: string;
+  playerPhotoUrl?: string | null;
+  apiPlayerId?: number | null;
+  foulsAvg?: number | null;
+  yellowCardsSeason?: number | null;
+  refereeAvgCards?: number | null;
+  supersededByPickId?: string | null;
   confirmedStarter: boolean;
   lineupStatus?: PlayerLineupStatus;
   dataBasis?: string;
@@ -230,7 +243,15 @@ export interface PlayerAttackerPrediction {
   playerTeam: string;
   position: string;
   attackerRole?: string;
-  marketType: 'SCORE_OR_ASSIST';
+  marketType: AttackerMarketType;
+  playerPhotoUrl?: string | null;
+  apiPlayerId?: number | null;
+  shotsOnTargetAvg?: number | null;
+  shotsTotalAvg?: number | null;
+  seasonGoals?: number | null;
+  seasonAssists?: number | null;
+  actualShotsOnTarget?: number | null;
+  supersededByPickId?: string | null;
   confirmedStarter: boolean;
   lineupStatus?: PlayerLineupStatus;
   dataBasis?: string;
@@ -323,6 +344,7 @@ export interface PipelineSettings {
   bttsThreshold: number;
   cardsThreshold?: number;
   attackerThreshold?: number;
+  shotsThreshold?: number;
   scheduleTimeUtc3: string;
   automationEnabled: boolean;
   activeModelVersion: string;
@@ -335,7 +357,7 @@ export interface PipelineSettings {
   autoTuneThresholdsEnabled?: boolean;
 }
 
-export type PostMortemMarket = MarketType | 'PLAYER_CARD' | 'SCORE_OR_ASSIST';
+export type PostMortemMarket = MarketType | 'PLAYER_CARD' | 'SCORE_OR_ASSIST' | 'SHOTS_ON_TARGET_2_PLUS';
 
 export interface PostMortemLesson {
   id: string;
@@ -380,6 +402,8 @@ export interface PostMortemState {
   cardsLossWarnings?: string[];
   attackerWinSignals?: string[];
   attackerLossWarnings?: string[];
+  shotsWinSignals?: string[];
+  shotsLossWarnings?: string[];
   lessons: PostMortemLesson[];
   calibrationHistory: ThresholdCalibrationEvent[];
   providerContributions?: PostMortemProviderContribution[];
@@ -431,6 +455,10 @@ export interface PerformanceSummary {
   attackerWonCount?: number;
   attackerLostCount?: number;
   attackerHitRate?: number;
+  shotsSettledCount?: number;
+  shotsWonCount?: number;
+  shotsLostCount?: number;
+  shotsHitRate?: number;
 }
 
 export interface PublicDashboardPayload {

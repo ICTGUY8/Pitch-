@@ -50,8 +50,14 @@ service cloud.firestore {
           'source',
           'externalMatchId',
           'competition',
+          'competitionCode',
           'homeTeam',
           'awayTeam',
+          'homeTeamId',
+          'awayTeamId',
+          'apiFootballFixtureId',
+          'leagueId',
+          'leagueSeason',
           'kickoffIso',
           'kickoffEpochMs',
           'retrievedAtIso',
@@ -81,6 +87,7 @@ service cloud.firestore {
         ])
         && strBound(data.id, 128)
         && strBound(data.competition, 128)
+        && (!('competitionCode' in data) || data.competitionCode == null || strBound(data.competitionCode, 32))
         && strBound(data.homeTeam, 128)
         && strBound(data.awayTeam, 128)
         && strBound(data.kickoffIso, 64)
@@ -219,6 +226,10 @@ service cloud.firestore {
           'playerName',
           'playerTeam',
           'position',
+          'playerPhotoUrl',
+          'apiPlayerId',
+          'foulsAvg',
+          'yellowCardsSeason',
           'confirmedStarter',
           'lineupStatus',
           'dataBasis',
@@ -255,8 +266,12 @@ service cloud.firestore {
         && strBound(data.playerName, 128)
         && strBound(data.playerTeam, 128)
         && strBound(data.position, 64)
+        && (!('playerPhotoUrl' in data) || data.playerPhotoUrl == null || strBound(data.playerPhotoUrl, 512))
+        && (!('apiPlayerId' in data) || data.apiPlayerId == null || data.apiPlayerId is number)
+        && (!('foulsAvg' in data) || data.foulsAvg == null || data.foulsAvg is number)
+        && (!('yellowCardsSeason' in data) || data.yellowCardsSeason == null || data.yellowCardsSeason is number)
         && data.confirmedStarter is bool
-        && (!('lineupStatus' in data) || data.lineupStatus in ['CONFIRMED', 'PROJECTED'])
+        && (!('lineupStatus' in data) || data.lineupStatus in ['CONFIRMED', 'PROJECTED', 'SUPERSEDED'])
         && (!('dataBasis' in data) || strBound(data.dataBasis, 64))
         && (!('refereeName' in data) || data.refereeName == null || strBound(data.refereeName, 128))
         && strBound(data.bookingAngle, 600)
@@ -314,6 +329,13 @@ service cloud.firestore {
           'position',
           'attackerRole',
           'marketType',
+          'playerPhotoUrl',
+          'apiPlayerId',
+          'shotsOnTargetAvg',
+          'shotsTotalAvg',
+          'seasonGoals',
+          'seasonAssists',
+          'actualShotsOnTarget',
           'confirmedStarter',
           'lineupStatus',
           'dataBasis',
@@ -351,9 +373,16 @@ service cloud.firestore {
         && strBound(data.playerTeam, 128)
         && strBound(data.position, 64)
         && (!('attackerRole' in data) || strBound(data.attackerRole, 64))
-        && data.marketType == 'SCORE_OR_ASSIST'
+        && data.marketType in ['SCORE_OR_ASSIST', 'SHOTS_ON_TARGET_2_PLUS']
+        && (!('playerPhotoUrl' in data) || data.playerPhotoUrl == null || strBound(data.playerPhotoUrl, 512))
+        && (!('apiPlayerId' in data) || data.apiPlayerId == null || data.apiPlayerId is number)
+        && (!('shotsOnTargetAvg' in data) || data.shotsOnTargetAvg == null || data.shotsOnTargetAvg is number)
+        && (!('shotsTotalAvg' in data) || data.shotsTotalAvg == null || data.shotsTotalAvg is number)
+        && (!('seasonGoals' in data) || data.seasonGoals == null || data.seasonGoals is number)
+        && (!('seasonAssists' in data) || data.seasonAssists == null || data.seasonAssists is number)
+        && (!('actualShotsOnTarget' in data) || data.actualShotsOnTarget == null || data.actualShotsOnTarget is number)
         && data.confirmedStarter is bool
-        && (!('lineupStatus' in data) || data.lineupStatus in ['CONFIRMED', 'PROJECTED'])
+        && (!('lineupStatus' in data) || data.lineupStatus in ['CONFIRMED', 'PROJECTED', 'SUPERSEDED'])
         && (!('dataBasis' in data) || strBound(data.dataBasis, 64))
         && strBound(data.flairAngle, 600)
         && (!('recentFormSummary' in data) || strBound(data.recentFormSummary, 240))
@@ -371,7 +400,7 @@ service cloud.firestore {
         && (!('awayCrestUrl' in data) || data.awayCrestUrl == null || strBound(data.awayCrestUrl, 512))
         && data.verificationStatus == 'VERIFIED'
         && data.settlementStatus in ['PENDING', 'WON', 'LOST', 'VOID', 'POSTPONED', 'UNVERIFIED']
-        && (!('settledOutcomeType' in data) || data.settledOutcomeType == null || data.settledOutcomeType in ['GOAL', 'ASSIST', 'GOAL_AND_ASSIST', 'NONE'])
+        && (!('settledOutcomeType' in data) || data.settledOutcomeType == null || data.settledOutcomeType in ['GOAL', 'ASSIST', 'GOAL_AND_ASSIST', 'TWO_PLUS_SOT', 'NONE'])
         && strBound(data.ownerUid, 128)
         && data.ownerUid == request.auth.uid
         && data.syncedAt is timestamp

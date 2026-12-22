@@ -1,4 +1,5 @@
-import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import type {
   AppErrorState,
   FootballFixture,
@@ -12,10 +13,15 @@ import type {
 } from './types/pitch';
 import { fetchPublicDashboard } from './services/apiClient';
 import {
+  countUnsyncedCloudRecords,
   loadPublicFirestoreDashboard,
+  loadPublicFirestoreDeltaSince,
+  subscribeOwnerAuth,
   subscribePublicMetadataChanges,
+  syncPublicDashboardToFirestore,
   testFirestoreConnection,
 } from './services/firebase';
+import { mergePublicCollectionsPreferSettled } from './engine/persistenceHelpers';
 import { evaluatePerformance } from './engine/performanceEvaluator';
 import { parseFriendlyError } from './utils/errorHelpers';
 import { ErrorNotice } from './components/ErrorDialog';
@@ -85,9 +91,11 @@ function readCachedHistory(): CachedPublicHistory {
     const parsed = JSON.parse(raw) as Partial<CachedPublicHistory>;
     return {
       predictions: Array.isArray(parsed.predictions) ? parsed.predictions : [],
-      cardPredictions: Array.isArray(parsed.cardPredictions) ? parsed.cardPredictions : [],
+      cardPredictions: Array.isArray(parsed.cardPredictions)
+        ? parsed.cardPredictions.filter((c) => c.lineupStatus !== 'SUPERSEDED')
+        : [],
       attackerPredictions: Array.isArray(parsed.attackerPredictions)
-        ? parsed.attackerPredictions
+        ? parsed.attackerPredictions.filter((a) => a.lineupStatus !== 'SUPERSEDED')
         : [],
       combinations: Array.isArray(parsed.combinations) ? parsed.combinations : [],
       fixtures: Array.isArray(parsed.fixtures) ? parsed.fixtures : [],
@@ -107,83 +115,72 @@ function readCachedHistory(): CachedPublicHistory {
 function savePublicHistoryCache(payload: PublicDashboardPayload) {
   try {
     const cached = readCachedHistory();
-    const predMap = new Map<string, MatchPrediction>(cached.predictions.map((p) => [p.id, p]));
-    for (const p of payload.predictions) {
-      if (p.verificationStatus === 'VERIFIED') {
-        const prev = predMap.get(p.id);
-        if (!prev || p.settlementStatus !== 'PENDING' || prev.settlementStatus === 'PENDING') {
-          predMap.set(p.id, p);
-        }
-      }
-    }
+    const merged = mergePublicCollectionsPreferSettled({
+      localFixtures: cached.fixtures,
+      incomingFixtures: payload.fixtures,
+      localPredictions: cached.predictions,
+      incomingPredictions: payload.predictions.filter((p) => p.verificationStatus === 'VERIFIED'),
+      localCards: cached.cardPredictions ?? [],
+      incomingCards: (payload.cardPredictions ?? []).filter(
+        (c) => c.verificationStatus === 'VERIFIED' && c.lineupStatus !== 'SUPERSEDED'
+      ),
+      localAttackers: cached.attackerPredictions ?? [],
+      incomingAttackers: (payload.attackerPredictions ?? []).filter(
+        (a) => a.verificationStatus === 'VERIFIED' && a.lineupStatus !== 'SUPERSEDED'
+      ),
+      localCombinations: cached.combinations,
+      incomingCombinations: payload.combinations,
+    });
 
-    const comboMap = new Map<string, OddsCombination>(
-      cached.combinations
-        .filter((c) => c.combinationKind === 'SPECIAL' || c.id.startsWith('special_'))
-        .map((c) => [c.id, c])
-    );
-    for (const c of payload.combinations) {
-      if (c.combinationKind !== 'SPECIAL' && !c.id.startsWith('special_')) continue;
-      const prev = comboMap.get(c.id);
-      if (!prev || c.settlementStatus !== 'PENDING' || prev.settlementStatus === 'PENDING') {
-        comboMap.set(c.id, c);
-      }
-    }
-
-    const fixMap = new Map<string, FootballFixture>(cached.fixtures.map((f) => [f.id, f]));
-    for (const f of payload.fixtures) {
-      fixMap.set(f.id, f);
-    }
-
-    const predictions = Array.from(predMap.values())
-      .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-      .slice(0, 1200);
-    const combinations = Array.from(comboMap.values())
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    const predictions = merged.predictions.slice(0, 2500);
+    const cardPredictions = merged.cardPredictions.slice(0, 1000);
+    const attackerPredictions = merged.attackerPredictions.slice(0, 1000);
+    const combinations = merged.combinations.slice(0, 250);
+    const keptFixtureIds = new Set<string>([
+      ...predictions.map((p) => p.fixtureId),
+      ...cardPredictions.map((c) => c.fixtureId),
+      ...attackerPredictions.map((a) => a.fixtureId),
+    ]);
+    const referencedFixtures = merged.fixtures.filter((f) => keptFixtureIds.has(f.id));
+    const unreferencedFixtures = merged.fixtures
+      .filter((f) => !keptFixtureIds.has(f.id))
       .slice(0, 150);
-    const fixtures = Array.from(fixMap.values())
-      .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-      .slice(0, 300);
+    const fixtures = [...referencedFixtures, ...unreferencedFixtures];
 
-    const cardMap = new Map<string, PlayerCardPrediction>(
-      (cached.cardPredictions ?? []).map((c) => [c.id, c])
-    );
-    for (const c of payload.cardPredictions ?? []) {
-      if (c.verificationStatus === 'VERIFIED') {
-        const prev = cardMap.get(c.id);
-        if (!prev || c.settlementStatus !== 'PENDING' || prev.settlementStatus === 'PENDING') {
-          cardMap.set(c.id, c);
-        }
-      }
+    const serialized = JSON.stringify({
+      predictions,
+      cardPredictions,
+      attackerPredictions,
+      combinations,
+      fixtures,
+      lastRunIso: payload.metadata.lastRunIso,
+    });
+
+    try {
+      localStorage.setItem(HISTORY_CACHE_KEY, serialized);
+    } catch {
+      // Fallback if localStorage quota is tight: keep settled history compactly
+      const compactPreds = predictions.slice(0, 800);
+      const compactCards = cardPredictions.slice(0, 350);
+      const compactAtts = attackerPredictions.slice(0, 350);
+      const compactCombos = combinations.slice(0, 120);
+      const compactIds = new Set<string>([
+        ...compactPreds.map((p) => p.fixtureId),
+        ...compactCards.map((c) => c.fixtureId),
+        ...compactAtts.map((a) => a.fixtureId),
+      ]);
+      localStorage.setItem(
+        HISTORY_CACHE_KEY,
+        JSON.stringify({
+          predictions: compactPreds,
+          cardPredictions: compactCards,
+          attackerPredictions: compactAtts,
+          combinations: compactCombos,
+          fixtures: merged.fixtures.filter((f) => compactIds.has(f.id)),
+          lastRunIso: payload.metadata.lastRunIso,
+        })
+      );
     }
-
-    const attackerMap = new Map<string, PlayerAttackerPrediction>(
-      (cached.attackerPredictions ?? []).map((a) => [a.id, a])
-    );
-    for (const a of payload.attackerPredictions ?? []) {
-      if (a.verificationStatus === 'VERIFIED') {
-        const prev = attackerMap.get(a.id);
-        if (!prev || a.settlementStatus !== 'PENDING' || prev.settlementStatus === 'PENDING') {
-          attackerMap.set(a.id, a);
-        }
-      }
-    }
-
-    localStorage.setItem(
-      HISTORY_CACHE_KEY,
-      JSON.stringify({
-        predictions,
-        cardPredictions: Array.from(cardMap.values())
-          .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-          .slice(0, 300),
-        attackerPredictions: Array.from(attackerMap.values())
-          .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-          .slice(0, 300),
-        combinations,
-        fixtures,
-        lastRunIso: payload.metadata.lastRunIso,
-      })
-    );
   } catch {
     // ignore storage quota errors
   }
@@ -316,13 +313,17 @@ function mergeSources(
 
   const cardMap = new Map<string, PlayerCardPrediction>();
   for (const c of cached.cardPredictions ?? []) {
-    if (c.verificationStatus !== 'VERIFIED') continue;
+    if (c.verificationStatus !== 'VERIFIED' || c.lineupStatus === 'SUPERSEDED') continue;
     const ko = Date.parse(c.kickoffIso);
     if (c.settlementStatus !== 'PENDING' || (Number.isFinite(ko) && ko >= minPendingEpoch)) {
       cardMap.set(c.id, c);
     }
   }
   for (const c of fsData?.cardPredictions ?? []) {
+    if (c.lineupStatus === 'SUPERSEDED') {
+      cardMap.delete(c.id);
+      continue;
+    }
     if (c.verificationStatus === 'VERIFIED') {
       const prev = cardMap.get(c.id);
       if (
@@ -335,6 +336,10 @@ function mergeSources(
     }
   }
   for (const c of apiData?.cardPredictions ?? []) {
+    if (c.lineupStatus === 'SUPERSEDED') {
+      cardMap.delete(c.id);
+      continue;
+    }
     if (c.verificationStatus === 'VERIFIED') {
       const prev = cardMap.get(c.id);
       if (
@@ -346,19 +351,23 @@ function mergeSources(
       }
     }
   }
-  const mergedCardPredictions = Array.from(cardMap.values()).sort((a, b) =>
-    b.kickoffIso.localeCompare(a.kickoffIso)
-  );
+  const mergedCardPredictions = Array.from(cardMap.values())
+    .filter((c) => c.lineupStatus !== 'SUPERSEDED')
+    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
 
   const attackerMap = new Map<string, PlayerAttackerPrediction>();
   for (const a of cached.attackerPredictions ?? []) {
-    if (a.verificationStatus !== 'VERIFIED') continue;
+    if (a.verificationStatus !== 'VERIFIED' || a.lineupStatus === 'SUPERSEDED') continue;
     const ko = Date.parse(a.kickoffIso);
     if (a.settlementStatus !== 'PENDING' || (Number.isFinite(ko) && ko >= minPendingEpoch)) {
       attackerMap.set(a.id, a);
     }
   }
   for (const a of fsData?.attackerPredictions ?? []) {
+    if (a.lineupStatus === 'SUPERSEDED') {
+      attackerMap.delete(a.id);
+      continue;
+    }
     if (a.verificationStatus === 'VERIFIED') {
       const prev = attackerMap.get(a.id);
       if (
@@ -371,6 +380,10 @@ function mergeSources(
     }
   }
   for (const a of apiData?.attackerPredictions ?? []) {
+    if (a.lineupStatus === 'SUPERSEDED') {
+      attackerMap.delete(a.id);
+      continue;
+    }
     if (a.verificationStatus === 'VERIFIED') {
       const prev = attackerMap.get(a.id);
       if (
@@ -382,9 +395,9 @@ function mergeSources(
       }
     }
   }
-  const mergedAttackerPredictions = Array.from(attackerMap.values()).sort((a, b) =>
-    b.kickoffIso.localeCompare(a.kickoffIso)
-  );
+  const mergedAttackerPredictions = Array.from(attackerMap.values())
+    .filter((a) => a.lineupStatus !== 'SUPERSEDED')
+    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
 
   return {
     fixtures: Array.from(fixMap.values()),
@@ -443,6 +456,16 @@ export const App: React.FC = () => {
   const [selectedCard, setSelectedCard] = useState<PlayerCardPrediction | null>(null);
   const [selectedAttacker, setSelectedAttacker] = useState<PlayerAttackerPrediction | null>(null);
   const [isScrolled, setIsScrolled] = useState(false);
+  const [ownerUser, setOwnerUser] = useState<User | null>(null);
+
+  const fsArchiveRef = useRef<Partial<PublicDashboardPayload> | null>(null);
+  const lastDeltaCursorRef = useRef<string | null>(null);
+  const autoCloudSyncInFlightRef = useRef(false);
+  const lastAutoSyncAttemptRef = useRef(0);
+
+  useEffect(() => {
+    return subscribeOwnerAuth((u) => setOwnerUser(u));
+  }, []);
 
   useEffect(() => {
     const onScroll = () => setIsScrolled(window.scrollY > 12);
@@ -481,34 +504,82 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
-  const refreshMergedDashboard = useCallback(async (includeFirestore = true) => {
-    let apiErr: unknown = null;
-    const [apiData, fsData] = await Promise.all([
-      fetchPublicDashboard().catch((err) => {
-        apiErr = err;
-        return null;
-      }),
-      includeFirestore
-        ? testFirestoreConnection()
-            .then(() => loadPublicFirestoreDashboard())
-            .catch(() => null)
-        : Promise.resolve(null),
-    ]);
-    const merged = mergeSources(apiData, fsData);
-    if (merged) {
-      savePublicHistoryCache(merged);
-      setDashboard(merged);
-      setLoadError(null);
-    } else if (apiErr || (!apiData && !fsData)) {
-      setLoadError(
-        parseFriendlyError(
-          apiErr ?? new Error('Unable to reach the matchday feed right now.'),
-          'Could not load matchday previews'
-        )
-      );
-    }
-    return merged;
-  }, []);
+  const mergeCloudDeltaIntoArchive = useCallback(
+    (delta: Partial<PublicDashboardPayload> | null) => {
+      if (!delta) return fsArchiveRef.current;
+      const cur = fsArchiveRef.current;
+      if (!cur) {
+        fsArchiveRef.current = delta;
+        return delta;
+      }
+      const combined = mergePublicCollectionsPreferSettled({
+        localFixtures: cur.fixtures ?? [],
+        incomingFixtures: delta.fixtures ?? [],
+        localPredictions: cur.predictions ?? [],
+        incomingPredictions: delta.predictions ?? [],
+        localCards: cur.cardPredictions ?? [],
+        incomingCards: delta.cardPredictions ?? [],
+        localAttackers: cur.attackerPredictions ?? [],
+        incomingAttackers: delta.attackerPredictions ?? [],
+        localCombinations: cur.combinations ?? [],
+        incomingCombinations: delta.combinations ?? [],
+      });
+      const nextArchive: Partial<PublicDashboardPayload> = {
+        ...combined,
+        metadata: delta.metadata ?? cur.metadata,
+      };
+      fsArchiveRef.current = nextArchive;
+      return nextArchive;
+    },
+    []
+  );
+
+  const refreshMergedDashboard = useCallback(
+    async (includeFirestore = true, preferDelta = false) => {
+      let apiErr: unknown = null;
+      const loadCloud = async (): Promise<Partial<PublicDashboardPayload> | null> => {
+        if (!includeFirestore) return fsArchiveRef.current;
+        if (preferDelta && fsArchiveRef.current && lastDeltaCursorRef.current) {
+          const delta = await loadPublicFirestoreDeltaSince(lastDeltaCursorRef.current).catch(
+            () => null
+          );
+          lastDeltaCursorRef.current = new Date().toISOString();
+          return mergeCloudDeltaIntoArchive(delta);
+        }
+        const ok = await testFirestoreConnection().catch(() => false);
+        if (!ok) return fsArchiveRef.current;
+        const full = await loadPublicFirestoreDashboard().catch(() => null);
+        if (full) {
+          fsArchiveRef.current = full;
+          lastDeltaCursorRef.current = new Date().toISOString();
+        }
+        return fsArchiveRef.current;
+      };
+
+      const [apiData, fsData] = await Promise.all([
+        fetchPublicDashboard().catch((err) => {
+          apiErr = err;
+          return null;
+        }),
+        loadCloud(),
+      ]);
+      const merged = mergeSources(apiData, fsData);
+      if (merged) {
+        savePublicHistoryCache(merged);
+        setDashboard(merged);
+        setLoadError(null);
+      } else if (apiErr || (!apiData && !fsData)) {
+        setLoadError(
+          parseFriendlyError(
+            apiErr ?? new Error('Unable to reach the matchday feed right now.'),
+            'Could not load matchday previews'
+          )
+        );
+      }
+      return merged;
+    },
+    [mergeCloudDeltaIntoArchive]
+  );
 
   useEffect(() => {
     if (isHiddenAdminRoute) return;
@@ -516,7 +587,7 @@ export const App: React.FC = () => {
 
     (async () => {
       try {
-        const merged = await refreshMergedDashboard(true);
+        const merged = await refreshMergedDashboard(true, false);
         if (!cancelled && merged) {
           setDashboard(merged);
         }
@@ -527,7 +598,7 @@ export const App: React.FC = () => {
 
     const unsubCloud = subscribePublicMetadataChanges(() => {
       if (!cancelled) {
-        void refreshMergedDashboard(true);
+        void refreshMergedDashboard(true, Boolean(fsArchiveRef.current));
       }
     });
 
@@ -546,16 +617,15 @@ export const App: React.FC = () => {
       try {
         const fresh = await fetchPublicDashboard().catch(() => null);
         if (cancelled) return;
-        const allEmpty =
-          !fresh ||
-          (fresh.predictions.length === 0 &&
-            (fresh.cardPredictions?.length ?? 0) === 0 &&
-            (fresh.attackerPredictions?.length ?? 0) === 0 &&
-            fresh.combinations.length === 0);
-        const fsFallback = allEmpty
-          ? await loadPublicFirestoreDashboard().catch(() => null)
-          : null;
-        const merged = mergeSources(fresh, fsFallback);
+        let fsData = fsArchiveRef.current;
+        if (!fsData) {
+          fsData = await loadPublicFirestoreDashboard().catch(() => null);
+          if (fsData) {
+            fsArchiveRef.current = fsData;
+            lastDeltaCursorRef.current = new Date().toISOString();
+          }
+        }
+        const merged = mergeSources(fresh, fsData);
         if (merged) {
           savePublicHistoryCache(merged);
           setDashboard(merged);
@@ -586,6 +656,31 @@ export const App: React.FC = () => {
       window.clearInterval(timer);
     };
   }, [isHiddenAdminRoute, pipelineUpdating]);
+
+  // Silent background owner diff-sync: commits newly settled picks to Firestore whenever an owner browser session visits
+  useEffect(() => {
+    if (isHiddenAdminRoute || !ownerUser || !dashboard) return;
+    const pending = countUnsyncedCloudRecords(dashboard);
+    if (pending.totalUnsynced === 0) return;
+    if (autoCloudSyncInFlightRef.current) return;
+    const now = Date.now();
+    if (now - lastAutoSyncAttemptRef.current < 15_000) return;
+
+    const timer = window.setTimeout(async () => {
+      if (autoCloudSyncInFlightRef.current) return;
+      autoCloudSyncInFlightRef.current = true;
+      lastAutoSyncAttemptRef.current = Date.now();
+      try {
+        await syncPublicDashboardToFirestore(dashboard, { forceFull: false });
+      } catch {
+        // Silent background attempt; manual/admin controls surface explicit errors if needed
+      } finally {
+        autoCloudSyncInFlightRef.current = false;
+      }
+    }, 1500);
+
+    return () => window.clearTimeout(timer);
+  }, [isHiddenAdminRoute, ownerUser, dashboard]);
 
   const handleChangeTheme = (nextTheme: PitchTheme) => {
     setTheme(nextTheme);

@@ -10,15 +10,20 @@ import {
 import {
   collection,
   doc,
+  getDoc,
   getDocFromServer,
   getDocs,
-  getFirestore,
+  initializeFirestore,
   limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
+  startAfter,
   where,
   writeBatch,
+  type DocumentData,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import type {
   EncryptedVaultEnvelope,
@@ -32,6 +37,12 @@ import type {
 } from '../types/pitch';
 import { sanitizePublicCopy } from '../utils/formatting';
 import { SUPPORTED_FREE_COMPETITIONS } from '../data/publicCompetitions';
+import {
+  buildRecordSyncFingerprint,
+  compactPostMortemLessonsBalanced,
+  selectDeltaRecordsForCloudSync,
+  type SyncEntityKind,
+} from '../engine/persistenceHelpers';
 
 export const OWNER_EMAIL = 'ictguy2406@gmail.com';
 
@@ -77,7 +88,13 @@ function loadFirebaseConfig() {
 
 const firebaseConfig = loadFirebaseConfig();
 const app = firebaseConfig.apiKey && firebaseConfig.projectId ? initializeApp(firebaseConfig) : null;
-export const db = app ? getFirestore(app, firebaseConfig.firestoreDatabaseId || '(default)') : null;
+export const db = app
+  ? initializeFirestore(
+      app,
+      { experimentalAutoDetectLongPolling: true },
+      firebaseConfig.firestoreDatabaseId || '(default)'
+    )
+  : null;
 export const auth = app ? getAuth(app) : null;
 
 export enum OperationType {
@@ -200,17 +217,136 @@ function safeDocId(rawId: string): string {
   return cleaned || `doc_${Date.now()}`;
 }
 
+const SYNC_MANIFEST_KEY = `pitchiq_cloud_sync_manifest_v1_${firebaseConfig.projectId || 'default'}_${firebaseConfig.firestoreDatabaseId || 'default'}`;
+const knownCloudFingerprints: Record<string, string> = {};
+
+function readCloudSyncManifest(): Record<string, string> {
+  const combined: Record<string, string> = { ...knownCloudFingerprints };
+  try {
+    const raw = localStorage.getItem(SYNC_MANIFEST_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, string>;
+      if (parsed && typeof parsed === 'object') {
+        Object.assign(combined, parsed);
+      }
+    }
+  } catch {
+    // ignore storage read errors
+  }
+  return combined;
+}
+
+function writeCloudSyncManifest(nextEntries: Record<string, string>): void {
+  Object.assign(knownCloudFingerprints, nextEntries);
+  try {
+    const current = readCloudSyncManifest();
+    const merged = { ...current, ...nextEntries };
+    const entries = Object.entries(merged);
+    const trimmed = entries.length > 8000 ? Object.fromEntries(entries.slice(-8000)) : merged;
+    localStorage.setItem(SYNC_MANIFEST_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function recordCloudSnapshotFingerprints(
+  kind: SyncEntityKind,
+  items: Array<{ id: string } & Record<string, unknown>>
+): void {
+  for (const item of items) {
+    if (!item?.id) continue;
+    knownCloudFingerprints[`${kind}:${item.id}`] = buildRecordSyncFingerprint(kind, item);
+  }
+}
+
 export interface CloudSyncSummary {
   syncedAtIso: string;
   predictionsSynced: number;
+  predictionsTotal?: number;
   cardPredictionsSynced: number;
   attackerPredictionsSynced: number;
   combinationsSynced: number;
   fixturesSynced: number;
+  skippedUnchanged?: number;
+}
+
+function collectVerifiedSyncSets(payload: PublicDashboardPayload) {
+  const verifiedPreds = payload.predictions
+    .filter((p) => p.verificationStatus === 'VERIFIED' && Number.isFinite(p.decimalOdds))
+    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
+
+  const verifiedCards = (payload.cardPredictions ?? [])
+    .filter(
+      (c) =>
+        c.verificationStatus === 'VERIFIED' &&
+        c.lineupStatus !== 'SUPERSEDED' &&
+        Boolean(c.playerName) &&
+        Boolean(c.fixtureId)
+    )
+    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
+
+  const verifiedAttackers = (payload.attackerPredictions ?? [])
+    .filter(
+      (a) =>
+        a.verificationStatus === 'VERIFIED' &&
+        a.lineupStatus !== 'SUPERSEDED' &&
+        Boolean(a.playerName) &&
+        Boolean(a.fixtureId)
+    )
+    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
+
+  const fixtureIdsNeeded = new Set([
+    ...verifiedPreds.map((p) => p.fixtureId),
+    ...verifiedCards.map((c) => c.fixtureId),
+    ...verifiedAttackers.map((a) => a.fixtureId),
+  ]);
+  const fixturesToSync = payload.fixtures.filter(
+    (f) => fixtureIdsNeeded.has(f.id) || f.matchStatus === 'FINISHED'
+  );
+  const combosToSync = payload.combinations.filter(
+    (c) =>
+      (c.combinationKind === 'SPECIAL' || c.id.startsWith('special_')) &&
+      Array.isArray(c.selections) &&
+      c.selections.length > 0
+  );
+
+  return { verifiedPreds, verifiedCards, verifiedAttackers, fixturesToSync, combosToSync };
+}
+
+export function countUnsyncedCloudRecords(payload: PublicDashboardPayload): {
+  totalUnsynced: number;
+  predictionsUnsynced: number;
+  cardsUnsynced: number;
+  attackersUnsynced: number;
+  fixturesUnsynced: number;
+  combinationsUnsynced: number;
+} {
+  const manifest = readCloudSyncManifest();
+  const { verifiedPreds, verifiedCards, verifiedAttackers, fixturesToSync, combosToSync } =
+    collectVerifiedSyncSets(payload);
+  const pDelta = selectDeltaRecordsForCloudSync('pred', verifiedPreds, manifest, false);
+  const cDelta = selectDeltaRecordsForCloudSync('card', verifiedCards, manifest, false);
+  const aDelta = selectDeltaRecordsForCloudSync('att', verifiedAttackers, manifest, false);
+  const fDelta = selectDeltaRecordsForCloudSync('fx', fixturesToSync, manifest, false);
+  const kDelta = selectDeltaRecordsForCloudSync('combo', combosToSync, manifest, false);
+  return {
+    totalUnsynced:
+      pDelta.toSync.length +
+      cDelta.toSync.length +
+      aDelta.toSync.length +
+      fDelta.toSync.length +
+      kDelta.toSync.length,
+    predictionsUnsynced: pDelta.toSync.length,
+    cardsUnsynced: cDelta.toSync.length,
+    attackersUnsynced: aDelta.toSync.length,
+    fixturesUnsynced: fDelta.toSync.length,
+    combinationsUnsynced: kDelta.toSync.length,
+  };
 }
 
 export async function syncPublicDashboardToFirestore(
-  payload: PublicDashboardPayload
+  payload: PublicDashboardPayload,
+  options?: { forceFull?: boolean }
 ): Promise<CloudSyncSummary> {
   if (!db || !auth) {
     throw new Error('Firebase is not initialized.');
@@ -222,111 +358,53 @@ export async function syncPublicDashboardToFirestore(
 
   const ownerUid = user.uid;
   const nowIso = new Date().toISOString();
+  const forceFull = Boolean(options?.forceFull);
+  const manifest = readCloudSyncManifest();
 
-  // Keep verified predictions (bounded to 120 most recent/active so sync is fast & quota-friendly)
-  const verifiedPreds = payload.predictions
-    .filter((p) => p.verificationStatus === 'VERIFIED' && Number.isFinite(p.decimalOdds))
-    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-    .slice(0, 120);
+  const { verifiedPreds, verifiedCards, verifiedAttackers, fixturesToSync: allFixtures, combosToSync: allCombos } =
+    collectVerifiedSyncSets(payload);
 
-  const verifiedCards = (payload.cardPredictions ?? [])
-    .filter((c) => c.verificationStatus === 'VERIFIED' && c.playerName && c.fixtureId)
-    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-    .slice(0, 80);
+  const fxDelta = selectDeltaRecordsForCloudSync('fx', allFixtures, manifest, forceFull);
+  const predDelta = selectDeltaRecordsForCloudSync('pred', verifiedPreds, manifest, forceFull);
+  const cardDelta = selectDeltaRecordsForCloudSync('card', verifiedCards, manifest, forceFull);
+  const attDelta = selectDeltaRecordsForCloudSync('att', verifiedAttackers, manifest, forceFull);
+  const comboDelta = selectDeltaRecordsForCloudSync('combo', allCombos, manifest, forceFull);
 
-  const verifiedAttackers = (payload.attackerPredictions ?? [])
-    .filter((a) => a.verificationStatus === 'VERIFIED' && a.playerName && a.fixtureId)
-    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-    .slice(0, 80);
+  const fixturesToSync = fxDelta.toSync;
+  const predsToSync = predDelta.toSync;
+  const cardsToSync = cardDelta.toSync;
+  const attackersToSync = attDelta.toSync;
+  const combosToSync = comboDelta.toSync;
+  const skippedUnchanged =
+    fxDelta.skippedCount +
+    predDelta.skippedCount +
+    cardDelta.skippedCount +
+    attDelta.skippedCount +
+    comboDelta.skippedCount;
 
-  const activePredIds = new Set(verifiedPreds.map((p) => safeDocId(p.id)));
-  const activeCardIds = new Set(verifiedCards.map((c) => safeDocId(c.id)));
-  const activeAttackerIds = new Set(verifiedAttackers.map((a) => safeDocId(a.id)));
-  const activeComboIds = new Set(payload.combinations.slice(0, 48).map((c) => safeDocId(c.id)));
-
-  // Prune stale PENDING docs in Firestore so retired slates don't linger
-  const staleDeletes: Array<{ col: string; id: string }> = [];
-  try {
-    const [
-      existingPendingPreds,
-      existingPendingCards,
-      existingPendingAttackers,
-      existingPendingCombos,
-    ] = await Promise.all([
-      getDocs(
-        query(
-          collection(db, 'public_predictions'),
-          where('settlementStatus', '==', 'PENDING'),
-          limit(150)
-        )
-      ),
-      getDocs(
-        query(
-          collection(db, 'public_card_predictions'),
-          where('settlementStatus', '==', 'PENDING'),
-          limit(100)
-        )
-      ),
-      getDocs(
-        query(
-          collection(db, 'public_attacker_predictions'),
-          where('settlementStatus', '==', 'PENDING'),
-          limit(100)
-        )
-      ),
-      getDocs(
-        query(
-          collection(db, 'public_combinations'),
-          where('settlementStatus', '==', 'PENDING'),
-          limit(100)
-        )
-      ),
-    ]);
-    for (const d of existingPendingPreds.docs) {
-      if (!activePredIds.has(d.id)) {
-        staleDeletes.push({ col: 'public_predictions', id: d.id });
-      }
-    }
-    for (const d of existingPendingCards.docs) {
-      if (!activeCardIds.has(d.id)) {
-        staleDeletes.push({ col: 'public_card_predictions', id: d.id });
-      }
-    }
-    for (const d of existingPendingAttackers.docs) {
-      if (!activeAttackerIds.has(d.id)) {
-        staleDeletes.push({ col: 'public_attacker_predictions', id: d.id });
-      }
-    }
-    for (const d of existingPendingCombos.docs) {
-      if (!activeComboIds.has(d.id)) {
-        staleDeletes.push({ col: 'public_combinations', id: d.id });
-      }
-    }
-  } catch {
-    // non-fatal if initial cleanup query returns empty
+  if (
+    !forceFull &&
+    fixturesToSync.length === 0 &&
+    predsToSync.length === 0 &&
+    cardsToSync.length === 0 &&
+    attackersToSync.length === 0 &&
+    combosToSync.length === 0
+  ) {
+    return {
+      syncedAtIso: nowIso,
+      predictionsSynced: 0,
+      predictionsTotal: verifiedPreds.length,
+      cardPredictionsSynced: 0,
+      attackerPredictionsSynced: 0,
+      combinationsSynced: 0,
+      fixturesSynced: 0,
+      skippedUnchanged,
+    };
   }
 
-  const fixtureIdsNeeded = new Set([
-    ...verifiedPreds.map((p) => p.fixtureId),
-    ...verifiedCards.map((c) => c.fixtureId),
-    ...verifiedAttackers.map((a) => a.fixtureId),
-  ]);
-  const fixturesToSync = payload.fixtures
-    .filter((f) => fixtureIdsNeeded.has(f.id))
-    .slice(0, 150);
-  const combosToSync = payload.combinations
-    .filter((c) => c.combinationKind === 'SPECIAL' || c.id.startsWith('special_'))
-    .slice(0, 60);
-
-  type BatchOp =
-    | { kind: 'set'; path: string; id: string; data: Record<string, unknown> }
-    | { kind: 'delete'; path: string; id: string };
+  type BatchOp = { kind: 'set'; path: string; id: string; data: Record<string, unknown> };
 
   const ops: BatchOp[] = [];
-
-  for (const del of staleDeletes) {
-    ops.push({ kind: 'delete', path: del.col, id: del.id });
-  }
 
   for (const fx of fixturesToSync) {
     const id = safeDocId(fx.id);
@@ -339,8 +417,14 @@ export async function syncPublicDashboardToFirestore(
         source: clampStr(fx.source, 128, 'Feed'),
         externalMatchId: clampStr(fx.externalMatchId, 128, id),
         competition: clampStr(fx.competition, 128, 'League'),
+        competitionCode: fx.competitionCode ? clampStr(fx.competitionCode, 32) : null,
         homeTeam: clampStr(fx.homeTeam, 128, 'Home'),
         awayTeam: clampStr(fx.awayTeam, 128, 'Away'),
+        homeTeamId: typeof fx.homeTeamId === 'number' ? fx.homeTeamId : null,
+        awayTeamId: typeof fx.awayTeamId === 'number' ? fx.awayTeamId : null,
+        apiFootballFixtureId: typeof fx.apiFootballFixtureId === 'number' ? fx.apiFootballFixtureId : null,
+        leagueId: typeof fx.leagueId === 'number' ? fx.leagueId : null,
+        leagueSeason: typeof fx.leagueSeason === 'number' ? fx.leagueSeason : null,
         kickoffIso: clampStr(fx.kickoffIso, 64, nowIso),
         kickoffEpochMs: Number.isFinite(fx.kickoffEpochMs) ? fx.kickoffEpochMs : 0,
         retrievedAtIso: clampStr(fx.retrievedAtIso, 64, nowIso),
@@ -371,7 +455,7 @@ export async function syncPublicDashboardToFirestore(
     });
   }
 
-  for (const p of verifiedPreds) {
+  for (const p of predsToSync) {
     const id = safeDocId(p.id);
     const supportingClaims = (p.supportingClaims ?? []).slice(0, 6).map((c) => ({
       claim: clampStr(sanitizePublicCopy(c.claim), 280),
@@ -438,7 +522,7 @@ export async function syncPublicDashboardToFirestore(
     });
   }
 
-  for (const c of verifiedCards) {
+  for (const c of cardsToSync) {
     const id = safeDocId(c.id);
     const cardSupporting = Array.isArray(c.supportingClaims)
       ? c.supportingClaims.slice(0, 6).map((sc) => ({
@@ -467,9 +551,13 @@ export async function syncPublicDashboardToFirestore(
         playerName: clampStr(c.playerName, 128),
         playerTeam: clampStr(c.playerTeam, 128),
         position: clampStr(c.position, 64, 'Midfielder'),
+        playerPhotoUrl: c.playerPhotoUrl ? clampStr(c.playerPhotoUrl, 512) : null,
+        apiPlayerId: typeof c.apiPlayerId === 'number' ? c.apiPlayerId : null,
+        foulsAvg: typeof c.foulsAvg === 'number' ? c.foulsAvg : null,
+        yellowCardsSeason: typeof c.yellowCardsSeason === 'number' ? c.yellowCardsSeason : null,
         confirmedStarter: Boolean(c.confirmedStarter),
         lineupStatus:
-          c.lineupStatus === 'CONFIRMED' || c.lineupStatus === 'PROJECTED'
+          c.lineupStatus === 'CONFIRMED' || c.lineupStatus === 'PROJECTED' || c.lineupStatus === 'SUPERSEDED'
             ? c.lineupStatus
             : c.confirmedStarter
               ? 'CONFIRMED'
@@ -520,7 +608,7 @@ export async function syncPublicDashboardToFirestore(
     });
   }
 
-  for (const a of verifiedAttackers) {
+  for (const a of attackersToSync) {
     const id = safeDocId(a.id);
     const attSupporting = Array.isArray(a.supportingClaims)
       ? a.supportingClaims.slice(0, 6).map((sc) => ({
@@ -550,10 +638,19 @@ export async function syncPublicDashboardToFirestore(
         playerTeam: clampStr(a.playerTeam, 128),
         position: clampStr(a.position, 64, 'Forward'),
         attackerRole: clampStr(a.attackerRole || a.position || 'Attacker', 64),
-        marketType: 'SCORE_OR_ASSIST',
+        marketType:
+          a.marketType === 'SHOTS_ON_TARGET_2_PLUS' ? 'SHOTS_ON_TARGET_2_PLUS' : 'SCORE_OR_ASSIST',
+        playerPhotoUrl: a.playerPhotoUrl ? clampStr(a.playerPhotoUrl, 512) : null,
+        apiPlayerId: typeof a.apiPlayerId === 'number' ? a.apiPlayerId : null,
+        shotsOnTargetAvg: typeof a.shotsOnTargetAvg === 'number' ? a.shotsOnTargetAvg : null,
+        shotsTotalAvg: typeof a.shotsTotalAvg === 'number' ? a.shotsTotalAvg : null,
+        seasonGoals: typeof a.seasonGoals === 'number' ? a.seasonGoals : null,
+        seasonAssists: typeof a.seasonAssists === 'number' ? a.seasonAssists : null,
+        actualShotsOnTarget:
+          typeof a.actualShotsOnTarget === 'number' ? a.actualShotsOnTarget : null,
         confirmedStarter: Boolean(a.confirmedStarter),
         lineupStatus:
-          a.lineupStatus === 'CONFIRMED' || a.lineupStatus === 'PROJECTED'
+          a.lineupStatus === 'CONFIRMED' || a.lineupStatus === 'PROJECTED' || a.lineupStatus === 'SUPERSEDED'
             ? a.lineupStatus
             : a.confirmedStarter
               ? 'CONFIRMED'
@@ -652,7 +749,7 @@ export async function syncPublicDashboardToFirestore(
       cardPredictionsCount: verifiedCards.length,
       attackerPredictionsCount: verifiedAttackers.length,
       settledCount,
-      combinationsCount: combosToSync.length,
+      combinationsCount: allCombos.length,
       ownerUid,
       syncedAt: serverTimestamp(),
     },
@@ -672,11 +769,7 @@ export async function syncPublicDashboardToFirestore(
       const batch = writeBatch(db);
       for (const op of chunk) {
         const ref = doc(db, op.path, op.id);
-        if (op.kind === 'delete') {
-          batch.delete(ref);
-        } else {
-          batch.set(ref, op.data);
-        }
+        batch.set(ref, op.data, { merge: true });
       }
       try {
         await batch.commit();
@@ -686,79 +779,180 @@ export async function syncPublicDashboardToFirestore(
     }
   }
 
+  writeCloudSyncManifest({
+    ...fxDelta.updatedFingerprints,
+    ...predDelta.updatedFingerprints,
+    ...cardDelta.updatedFingerprints,
+    ...attDelta.updatedFingerprints,
+    ...comboDelta.updatedFingerprints,
+  });
+
   return {
     syncedAtIso: nowIso,
-    predictionsSynced: verifiedPreds.length,
-    cardPredictionsSynced: verifiedCards.length,
-    attackerPredictionsSynced: verifiedAttackers.length,
+    predictionsSynced: predsToSync.length,
+    predictionsTotal: verifiedPreds.length,
+    cardPredictionsSynced: cardsToSync.length,
+    attackerPredictionsSynced: attackersToSync.length,
     combinationsSynced: combosToSync.length,
     fixturesSynced: fixturesToSync.length,
+    skippedUnchanged,
+  };
+}
+
+async function fetchPaginatedPublicCollection<T extends { id: string }>(
+  colName: string,
+  orderField: 'kickoffIso' | 'createdAt',
+  maxPages = 20,
+  pageSize = 300
+): Promise<T[]> {
+  if (!db) return [];
+  const results: T[] = [];
+  let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+  for (let page = 0; page < maxPages; page++) {
+    const q = cursor
+      ? query(
+          collection(db, colName),
+          orderBy(orderField, 'desc'),
+          startAfter(cursor),
+          limit(pageSize)
+        )
+      : query(collection(db, colName), orderBy(orderField, 'desc'), limit(pageSize));
+    const snap = await getDocs(q);
+    if (snap.empty) break;
+    for (const d of snap.docs) {
+      results.push({ id: d.id, ...(d.data() as Record<string, unknown>) } as T);
+    }
+    if (snap.docs.length < pageSize) break;
+    cursor = snap.docs[snap.docs.length - 1];
+  }
+  return results;
+}
+
+function buildPublicMetadataFromDoc(metaDoc: Record<string, unknown> | undefined) {
+  if (!metaDoc) return undefined;
+  return {
+    lastRunIso: typeof metaDoc.lastRunIso === 'string' ? metaDoc.lastRunIso : null,
+    nextScheduledRunIso:
+      typeof metaDoc.nextRunUtc3 === 'string' ? metaDoc.nextRunUtc3 : new Date().toISOString(),
+    scheduleTimeUtc3:
+      typeof metaDoc.scheduleTimeUtc3 === 'string' ? metaDoc.scheduleTimeUtc3 : '00:00',
+    coverageNote:
+      typeof metaDoc.coverageNote === 'string'
+        ? sanitizePublicCopy(metaDoc.coverageNote)
+        : 'Coverage includes major domestic divisions and continental tournaments.',
+    supportedLeagues: SUPPORTED_FREE_COMPETITIONS,
+    activeModelVersion:
+      typeof metaDoc.activeModelVersion === 'string' ? metaDoc.activeModelVersion : 'v3.3-auto',
   };
 }
 
 export async function loadPublicFirestoreDashboard(): Promise<Partial<PublicDashboardPayload> | null> {
   if (!db) return null;
   try {
-    const [fixSnap, predSnap, cardSnap, attackerSnap, comboSnap, metaSnap] = await Promise.all([
-      getDocs(query(collection(db, 'public_fixtures'), limit(200))),
-      getDocs(
-        query(
-          collection(db, 'public_predictions'),
-          where('verificationStatus', '==', 'VERIFIED'),
-          limit(500)
-        )
-      ),
-      getDocs(
-        query(
-          collection(db, 'public_card_predictions'),
-          where('verificationStatus', '==', 'VERIFIED'),
-          limit(200)
-        )
-      ),
-      getDocs(
-        query(
-          collection(db, 'public_attacker_predictions'),
-          where('verificationStatus', '==', 'VERIFIED'),
-          limit(200)
-        )
-      ),
-      getDocs(query(collection(db, 'public_combinations'), limit(80))),
-      getDocs(query(collection(db, 'public_metadata'), limit(5))),
+    const [rawFx, rawPreds, rawCards, rawAttackers, rawCombos, metaSnap] = await Promise.all([
+      fetchPaginatedPublicCollection<FootballFixture>('public_fixtures', 'kickoffIso', 20, 300),
+      fetchPaginatedPublicCollection<MatchPrediction>('public_predictions', 'kickoffIso', 25, 300),
+      fetchPaginatedPublicCollection<PlayerCardPrediction>('public_card_predictions', 'kickoffIso', 20, 300),
+      fetchPaginatedPublicCollection<PlayerAttackerPrediction>('public_attacker_predictions', 'kickoffIso', 25, 300),
+      fetchPaginatedPublicCollection<OddsCombination>('public_combinations', 'createdAt', 10, 300),
+      getDoc(doc(db, 'public_metadata', 'current')),
     ]);
 
-    const fixtures = fixSnap.docs.map((d) => ({
-      id: d.id,
-      ...(d.data() as Record<string, unknown>),
-    })) as FootballFixture[];
-    const predictions = predSnap.docs.map((d) => ({
-      id: d.id,
-      ...(d.data() as Record<string, unknown>),
-    })) as MatchPrediction[];
-    const cardPredictions = cardSnap.docs.map((d) => ({
-      id: d.id,
-      ...(d.data() as Record<string, unknown>),
-    })) as PlayerCardPrediction[];
-    const attackerPredictions = attackerSnap.docs.map((d) => ({
-      id: d.id,
-      ...(d.data() as Record<string, unknown>),
-    })) as PlayerAttackerPrediction[];
-    const combinations = comboSnap.docs
-      .map((d) => ({
-        id: d.id,
-        ...(d.data() as Record<string, unknown>),
-      }))
-      .filter((c) => {
-        const rec = c as Record<string, unknown>;
-        return rec.combinationKind === 'SPECIAL' || String(rec.id || '').startsWith('special_');
-      }) as OddsCombination[];
-    const metaDoc = metaSnap.docs[0]?.data() as Record<string, unknown> | undefined;
+    const predictions = rawPreds.filter((p) => p.verificationStatus === 'VERIFIED');
+    const cardPredictions = rawCards.filter(
+      (c) => c.verificationStatus === 'VERIFIED' && c.lineupStatus !== 'SUPERSEDED'
+    );
+    const attackerPredictions = rawAttackers.filter(
+      (a) => a.verificationStatus === 'VERIFIED' && a.lineupStatus !== 'SUPERSEDED'
+    );
+    const combinations = rawCombos.filter((c) => {
+      const rec = c as unknown as Record<string, unknown>;
+      return rec.combinationKind === 'SPECIAL' || String(rec.id || '').startsWith('special_');
+    });
+    const metaDoc = metaSnap.exists() ? (metaSnap.data() as Record<string, unknown>) : undefined;
+
+    recordCloudSnapshotFingerprints('fx', rawFx as unknown as Array<{ id: string } & Record<string, unknown>>);
+    recordCloudSnapshotFingerprints('pred', predictions as unknown as Array<{ id: string } & Record<string, unknown>>);
+    recordCloudSnapshotFingerprints('card', cardPredictions as unknown as Array<{ id: string } & Record<string, unknown>>);
+    recordCloudSnapshotFingerprints('att', attackerPredictions as unknown as Array<{ id: string } & Record<string, unknown>>);
+    recordCloudSnapshotFingerprints('combo', combinations as unknown as Array<{ id: string } & Record<string, unknown>>);
+
+    if (
+      rawFx.length === 0 &&
+      predictions.length === 0 &&
+      cardPredictions.length === 0 &&
+      attackerPredictions.length === 0 &&
+      combinations.length === 0
+    ) {
+      return null;
+    }
+
+    return {
+      fixtures: rawFx,
+      predictions,
+      cardPredictions,
+      attackerPredictions,
+      combinations,
+      metadata: buildPublicMetadataFromDoc(metaDoc),
+    };
+  } catch (error) {
+    console.warn('Firestore public read skipped or empty:', error);
+    return null;
+  }
+}
+
+export async function loadPublicFirestoreDeltaSince(
+  sinceUpdatedIso: string
+): Promise<Partial<PublicDashboardPayload> | null> {
+  if (!db || !sinceUpdatedIso) return null;
+  try {
+    const queryDelta = <T extends { id: string }>(colName: string) =>
+      getDocs(
+        query(
+          collection(db!, colName),
+          where('updatedAt', '>', sinceUpdatedIso),
+          orderBy('updatedAt', 'asc'),
+          limit(300)
+        )
+      ).then((snap) =>
+        snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T)
+      );
+
+    const [fixtures, rawPreds, rawCards, rawAttackers, rawCombos, metaSnap] = await Promise.all([
+      queryDelta<FootballFixture>('public_fixtures'),
+      queryDelta<MatchPrediction>('public_predictions'),
+      queryDelta<PlayerCardPrediction>('public_card_predictions'),
+      queryDelta<PlayerAttackerPrediction>('public_attacker_predictions'),
+      queryDelta<OddsCombination>('public_combinations'),
+      getDoc(doc(db, 'public_metadata', 'current')),
+    ]);
+
+    const predictions = rawPreds.filter((p) => p.verificationStatus === 'VERIFIED');
+    const cardPredictions = rawCards.filter(
+      (c) => c.verificationStatus === 'VERIFIED' && c.lineupStatus !== 'SUPERSEDED'
+    );
+    const attackerPredictions = rawAttackers.filter(
+      (a) => a.verificationStatus === 'VERIFIED' && a.lineupStatus !== 'SUPERSEDED'
+    );
+    const combinations = rawCombos.filter((c) => {
+      const rec = c as unknown as Record<string, unknown>;
+      return rec.combinationKind === 'SPECIAL' || String(rec.id || '').startsWith('special_');
+    });
+    const metaDoc = metaSnap.exists() ? (metaSnap.data() as Record<string, unknown>) : undefined;
+
+    recordCloudSnapshotFingerprints('fx', fixtures as unknown as Array<{ id: string } & Record<string, unknown>>);
+    recordCloudSnapshotFingerprints('pred', predictions as unknown as Array<{ id: string } & Record<string, unknown>>);
+    recordCloudSnapshotFingerprints('card', cardPredictions as unknown as Array<{ id: string } & Record<string, unknown>>);
+    recordCloudSnapshotFingerprints('att', attackerPredictions as unknown as Array<{ id: string } & Record<string, unknown>>);
+    recordCloudSnapshotFingerprints('combo', combinations as unknown as Array<{ id: string } & Record<string, unknown>>);
 
     if (
       fixtures.length === 0 &&
       predictions.length === 0 &&
       cardPredictions.length === 0 &&
       attackerPredictions.length === 0 &&
-      combinations.length === 0
+      combinations.length === 0 &&
+      !metaDoc
     ) {
       return null;
     }
@@ -769,29 +963,10 @@ export async function loadPublicFirestoreDashboard(): Promise<Partial<PublicDash
       cardPredictions,
       attackerPredictions,
       combinations,
-      metadata: metaDoc
-        ? {
-            lastRunIso: typeof metaDoc.lastRunIso === 'string' ? metaDoc.lastRunIso : null,
-            nextScheduledRunIso:
-              typeof metaDoc.nextRunUtc3 === 'string'
-                ? metaDoc.nextRunUtc3
-                : new Date().toISOString(),
-            scheduleTimeUtc3:
-              typeof metaDoc.scheduleTimeUtc3 === 'string' ? metaDoc.scheduleTimeUtc3 : '00:00',
-            coverageNote:
-              typeof metaDoc.coverageNote === 'string'
-                ? sanitizePublicCopy(metaDoc.coverageNote)
-                : 'Coverage includes major domestic divisions and continental tournaments.',
-            supportedLeagues: SUPPORTED_FREE_COMPETITIONS,
-            activeModelVersion:
-              typeof metaDoc.activeModelVersion === 'string'
-                ? metaDoc.activeModelVersion
-                : 'v3.3-auto',
-          }
-        : undefined,
+      metadata: buildPublicMetadataFromDoc(metaDoc),
     };
   } catch (error) {
-    console.warn('Firestore public read skipped or empty:', error);
+    console.warn('Firestore delta read skipped:', error);
     return null;
   }
 }
@@ -877,6 +1052,7 @@ export interface CloudPostMortemThresholds {
   bttsThreshold: number;
   cardsThreshold: number;
   attackerThreshold: number;
+  shotsThreshold?: number;
 }
 
 export async function savePostMortemMemoryToFirestore(
@@ -891,15 +1067,20 @@ export async function savePostMortemMemoryToFirestore(
   const nowIso = new Date().toISOString();
   const boundedMemory: PostMortemState = {
     ...memory,
-    analyzedPredictionIds: (memory.analyzedPredictionIds ?? []).slice(-1000),
-    lessons: (memory.lessons ?? []).slice(0, 120),
+    analyzedPredictionIds: (memory.analyzedPredictionIds ?? []).slice(-4000),
+    lessons: compactPostMortemLessonsBalanced([], memory.lessons ?? [], 150, 22),
     calibrationHistory: (memory.calibrationHistory ?? []).slice(0, 60),
     providerContributions: (memory.providerContributions ?? []).slice(0, 20),
   };
   let memoryJson = JSON.stringify(boundedMemory);
   if (memoryJson.length > 195_000) {
-    boundedMemory.lessons = boundedMemory.lessons.slice(0, 80);
+    boundedMemory.analyzedPredictionIds = boundedMemory.analyzedPredictionIds.slice(-1500);
+    boundedMemory.lessons = compactPostMortemLessonsBalanced([], boundedMemory.lessons, 95, 16);
     boundedMemory.calibrationHistory = boundedMemory.calibrationHistory.slice(0, 40);
+    memoryJson = JSON.stringify(boundedMemory);
+  }
+  if (memoryJson.length > 195_000) {
+    boundedMemory.lessons = compactPostMortemLessonsBalanced([], boundedMemory.lessons, 60, 10);
     memoryJson = JSON.stringify(boundedMemory);
   }
   const thresholdsJson = JSON.stringify(thresholds).slice(0, 4000);

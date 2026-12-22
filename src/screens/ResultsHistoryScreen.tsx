@@ -13,7 +13,13 @@ import {
   formatLocalTime,
   getLocalDateKey,
 } from '../utils/formatting';
-import { PlayerCardIcon, ScoreAssistIcon, VerifiedLedgerIcon } from '../components/PitchIcons';
+import {
+  PlayerCardIcon,
+  ScoreAssistIcon,
+  ShotsOnTargetIcon,
+  VerifiedLedgerIcon,
+} from '../components/PitchIcons';
+import { PlayerAvatar } from '../components/PlayerAvatar';
 
 interface ResultsHistoryScreenProps {
   data: PublicDashboardPayload | null;
@@ -72,6 +78,16 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
         .filter((a) => isEligibleVerifiedPlayerPick(a) && a.settlementStatus !== 'PENDING')
         .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso)),
     [data?.attackerPredictions]
+  );
+
+  const settledScoreAssist = useMemo(
+    () => settledAttackers.filter((a) => a.marketType !== 'SHOTS_ON_TARGET_2_PLUS'),
+    [settledAttackers]
+  );
+
+  const settledShotsOnTarget = useMemo(
+    () => settledAttackers.filter((a) => a.marketType === 'SHOTS_ON_TARGET_2_PLUS'),
+    [settledAttackers]
   );
 
   const weeklyMonSun = useMemo(() => {
@@ -193,8 +209,8 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                 Results History
               </h1>
               <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
-                Every pre-kickoff match, booking, and Score or Assist pick graded automatically from
-                official full-time results.
+                Every pre-kickoff match, booking, Score or Assist, and 2+ Shots on Target pick graded
+                automatically from official full-time results.
               </p>
             </div>
 
@@ -250,11 +266,25 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
               </div>
 
               <div
-                className="col-span-2 sm:col-span-2 lg:col-span-2 xl:col-span-2 rounded-2xl px-3.5 py-3 shadow-xs flex items-center justify-between"
+                className="rounded-2xl px-3.5 py-3 shadow-xs"
+                style={{ background: 'var(--surface-subtle)' }}
+              >
+                <div className="text-[11px] font-semibold text-[var(--text-muted)]">
+                  2+ Shots OT
+                </div>
+                <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)] mt-0.5">
+                  {perf && (perf.shotsSettledCount ?? 0) > 0
+                    ? `${perf.shotsHitRate ?? 0}%`
+                    : '0%'}
+                </div>
+              </div>
+
+              <div
+                className="rounded-2xl px-3.5 py-3 shadow-xs"
                 style={{ background: 'var(--accent-soft)' }}
               >
                 <div className="text-[11px] font-semibold text-[var(--accent)]">Flat ROI</div>
-                <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)]">
+                <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)] mt-0.5">
                   {perf && (perf.matchSettledCount ?? perf.settledCount) > 0
                     ? `${perf.roiPercent >= 0 ? '+' : ''}${perf.roiPercent.toFixed(1)}%`
                     : '0%'}
@@ -476,7 +506,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
           <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto">
             {data?.metadata?.pipelineUpdating
               ? 'Updating official full-time scores from recent fixtures.'
-              : 'Completed pre-kickoff match, booking, and Score or Assist picks appear here after full-time results post.'}
+              : 'Completed pre-kickoff match, booking, Score or Assist, and 2+ Shots on Target picks appear here after full-time results post.'}
           </p>
         </div>
       )}
@@ -553,35 +583,55 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
             </span>
           </div>
           <div className="pitch-glass-card rounded-2xl p-2 space-y-1">
-            {settledCards.map((card) => (
-              <button
-                key={card.id}
-                type="button"
-                onClick={() => onSelectCard?.(card)}
-                className="w-full text-left rounded-xl px-3.5 py-3 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex items-center justify-between gap-3 cursor-pointer"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
-                    {card.playerName}{' '}
-                    <span className="font-normal text-[var(--text-muted)]">· {card.playerTeam}</span>
-                  </div>
-                  <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
-                    {card.homeTeam} vs {card.awayTeam}
-                  </div>
-                </div>
-                <span
-                  style={statusStyle(card.settlementStatus)}
-                  className="px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center shrink-0"
+            {settledCards.map((card) => {
+              const crestUrl =
+                card.playerTeam === card.homeTeam
+                  ? card.homeCrestUrl
+                  : card.playerTeam === card.awayTeam
+                    ? card.awayCrestUrl
+                    : undefined;
+              return (
+                <button
+                  key={card.id}
+                  type="button"
+                  onClick={() => onSelectCard?.(card)}
+                  className="w-full text-left rounded-xl px-3.5 py-3 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex items-center justify-between gap-3 cursor-pointer"
                 >
-                  {card.settlementStatus}
-                </span>
-              </button>
-            ))}
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <PlayerAvatar
+                      playerName={card.playerName}
+                      playerTeam={card.playerTeam}
+                      photoUrl={card.playerPhotoUrl}
+                      crestUrl={crestUrl}
+                      size="sm"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
+                        {card.playerName}{' '}
+                        <span className="font-normal text-[var(--text-muted)]">· {card.playerTeam}</span>
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
+                        {card.homeTeam} vs {card.awayTeam}
+                        {card.settledCardType && card.settledCardType !== 'NONE'
+                          ? ` · ${card.settledCardType}`
+                          : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    style={statusStyle(card.settlementStatus)}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center shrink-0"
+                  >
+                    {card.settlementStatus}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </section>
       )}
 
-      {!loading && settledAttackers.length > 0 && (
+      {!loading && settledScoreAssist.length > 0 && (
         <section className="space-y-3">
           <div className="flex items-center justify-between px-1">
             <h2 className="font-display font-bold text-base text-[var(--text-primary)] flex items-center gap-2">
@@ -589,37 +639,120 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
               Score or Assist Outcomes
             </h2>
             <span className="font-mono-num text-xs font-semibold text-[var(--text-muted)]">
-              {settledAttackers.filter((a) => a.settlementStatus === 'WON').length}W ·{' '}
-              {settledAttackers.filter((a) => a.settlementStatus === 'LOST').length}L
+              {settledScoreAssist.filter((a) => a.settlementStatus === 'WON').length}W ·{' '}
+              {settledScoreAssist.filter((a) => a.settlementStatus === 'LOST').length}L
             </span>
           </div>
           <div className="pitch-glass-card rounded-2xl p-2 space-y-1">
-            {settledAttackers.map((attacker) => (
-              <button
-                key={attacker.id}
-                type="button"
-                onClick={() => onSelectAttacker?.(attacker)}
-                className="w-full text-left rounded-xl px-3.5 py-3 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex items-center justify-between gap-3 cursor-pointer"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
-                    {attacker.playerName}{' '}
-                    <span className="font-normal text-[var(--text-muted)]">
-                      · {attacker.playerTeam}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
-                    {attacker.homeTeam} vs {attacker.awayTeam}
-                  </div>
-                </div>
-                <span
-                  style={statusStyle(attacker.settlementStatus)}
-                  className="px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center shrink-0"
+            {settledScoreAssist.map((attacker) => {
+              const crestUrl =
+                attacker.playerTeam === attacker.homeTeam
+                  ? attacker.homeCrestUrl
+                  : attacker.playerTeam === attacker.awayTeam
+                    ? attacker.awayCrestUrl
+                    : undefined;
+              return (
+                <button
+                  key={attacker.id}
+                  type="button"
+                  onClick={() => onSelectAttacker?.(attacker)}
+                  className="w-full text-left rounded-xl px-3.5 py-3 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex items-center justify-between gap-3 cursor-pointer"
                 >
-                  {attacker.settlementStatus}
-                </span>
-              </button>
-            ))}
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <PlayerAvatar
+                      playerName={attacker.playerName}
+                      playerTeam={attacker.playerTeam}
+                      photoUrl={attacker.playerPhotoUrl}
+                      crestUrl={crestUrl}
+                      size="sm"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
+                        {attacker.playerName}{' '}
+                        <span className="font-normal text-[var(--text-muted)]">
+                          · {attacker.playerTeam}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
+                        {attacker.homeTeam} vs {attacker.awayTeam}
+                        {attacker.settledOutcomeType && attacker.settledOutcomeType !== 'NONE'
+                          ? ` · ${attacker.settledOutcomeType}`
+                          : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    style={statusStyle(attacker.settlementStatus)}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center shrink-0"
+                  >
+                    {attacker.settlementStatus}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {!loading && settledShotsOnTarget.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between px-1">
+            <h2 className="font-display font-bold text-base text-[var(--text-primary)] flex items-center gap-2">
+              <ShotsOnTargetIcon className="w-4 h-4 text-[var(--accent)]" />
+              2+ Shots on Target Outcomes
+            </h2>
+            <span className="font-mono-num text-xs font-semibold text-[var(--text-muted)]">
+              {settledShotsOnTarget.filter((a) => a.settlementStatus === 'WON').length}W ·{' '}
+              {settledShotsOnTarget.filter((a) => a.settlementStatus === 'LOST').length}L
+            </span>
+          </div>
+          <div className="pitch-glass-card rounded-2xl p-2 space-y-1">
+            {settledShotsOnTarget.map((shooter) => {
+              const crestUrl =
+                shooter.playerTeam === shooter.homeTeam
+                  ? shooter.homeCrestUrl
+                  : shooter.playerTeam === shooter.awayTeam
+                    ? shooter.awayCrestUrl
+                    : undefined;
+              return (
+                <button
+                  key={shooter.id}
+                  type="button"
+                  onClick={() => onSelectAttacker?.(shooter)}
+                  className="w-full text-left rounded-xl px-3.5 py-3 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex items-center justify-between gap-3 cursor-pointer"
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <PlayerAvatar
+                      playerName={shooter.playerName}
+                      playerTeam={shooter.playerTeam}
+                      photoUrl={shooter.playerPhotoUrl}
+                      crestUrl={crestUrl}
+                      size="sm"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
+                        {shooter.playerName}{' '}
+                        <span className="font-normal text-[var(--text-muted)]">
+                          · {shooter.playerTeam}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
+                        {shooter.homeTeam} vs {shooter.awayTeam}
+                        {typeof shooter.actualShotsOnTarget === 'number'
+                          ? ` · ${shooter.actualShotsOnTarget} SoT recorded`
+                          : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    style={statusStyle(shooter.settlementStatus)}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center shrink-0"
+                  >
+                    {shooter.settlementStatus}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </section>
       )}

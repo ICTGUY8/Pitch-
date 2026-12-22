@@ -9,6 +9,7 @@ import {
   CloudUpload,
   Cpu,
   Database,
+  Download,
   KeyRound,
   Lock,
   LogOut,
@@ -22,6 +23,7 @@ import {
   Sliders,
   Sparkles,
   TrendingUp,
+  Upload,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type {
@@ -39,9 +41,12 @@ import {
   clearProviderOverrideApi,
   discoverModelsForProviderApi,
   exportEncryptedVaultApi,
+  exportLedgerSnapshotApi,
   fetchAdminState,
   fetchPostMortemMemoryApi,
   fetchPublicDashboard,
+  hydrateServerFromCloudApi,
+  importLedgerSnapshotApi,
   loginAdmin,
   logoutAdmin,
   mergePostMortemMemoryApi,
@@ -58,6 +63,7 @@ import {
 } from '../services/apiClient';
 import {
   OWNER_EMAIL,
+  countUnsyncedCloudRecords,
   loadOwnerVaultFromFirestore,
   loadPostMortemMemoryFromFirestore,
   saveOwnerVaultToFirestore,
@@ -148,11 +154,15 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
   const [bttsTh, setBttsTh] = useState(0.52);
   const [cardsTh, setCardsTh] = useState(0.52);
   const [attackerTh, setAttackerTh] = useState(0.5);
+  const [shotsTh, setShotsTh] = useState(0.48);
   const [autoTuneEnabled, setAutoTuneEnabled] = useState(true);
 
   // Owner Google Sign-In & Firestore Cloud Sync
   const [ownerUser, setOwnerUser] = useState<User | null>(null);
   const [cloudSyncSummary, setCloudSyncSummary] = useState<CloudSyncSummary | null>(null);
+  const [unsyncedCount, setUnsyncedCount] = useState<number>(0);
+  const cloudHydratedOnceRef = useRef(false);
+  const ledgerFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const syncFromPayload = (payload: AdminDashboardPayload) => {
     setAdminData(payload);
@@ -160,20 +170,23 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
     setBttsTh(payload.settings.bttsThreshold);
     setCardsTh(payload.settings.cardsThreshold ?? 0.52);
     setAttackerTh(payload.settings.attackerThreshold ?? 0.5);
+    setShotsTh(payload.settings.shotsThreshold ?? 0.48);
     setAutoTuneEnabled(payload.settings.autoTuneThresholdsEnabled !== false);
     setHasCustomPasscodeHint(Boolean(payload.hasCustomPasscode));
   };
 
-  const pushCurrentPublicToCloud = async (): Promise<CloudSyncSummary | null> => {
+  const pushCurrentPublicToCloud = async (forceFull = false): Promise<CloudSyncSummary | null> => {
     if (!ownerUser) return null;
     try {
       const publicPayload = await fetchPublicDashboard();
-      const summary = await syncPublicDashboardToFirestore(publicPayload);
+      const summary = await syncPublicDashboardToFirestore(publicPayload, { forceFull });
       setCloudSyncSummary(summary);
+      setUnsyncedCount(countUnsyncedCloudRecords(publicPayload).totalUnsynced);
+      void syncPostMortemMemoryToCloud();
       return summary;
     } catch (err) {
       showError(err, 'Cloud sync interrupted', () => {
-        void pushCurrentPublicToCloud();
+        void pushCurrentPublicToCloud(forceFull);
       });
       return null;
     }
@@ -242,13 +255,26 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
     return subscribeOwnerAuth((u) => setOwnerUser(u));
   }, []);
 
-  // Automatically restore durable Post-Mortem memory (and vault keys when passcode is known) after Google sign-in
+  // Automatically hydrate server from cloud archive, restore Post-Mortem memory, and diff-sync any new settlements
   useEffect(() => {
     if (!ownerUser || !authenticated) return;
     let cancelled = false;
     (async () => {
+      if (!cloudHydratedOnceRef.current) {
+        cloudHydratedOnceRef.current = true;
+        try {
+          const hydrated = await hydrateServerFromCloudApi();
+          if (!cancelled) {
+            syncFromPayload(hydrated);
+          }
+        } catch {
+          // Non-blocking: server falls back to local disk ledger
+        }
+      }
+
       await restorePostMortemMemoryFromCloud();
       if (cancelled) return;
+
       if ((adminData?.storedProviderKeysCount ?? 0) === 0 && sessionPasscodeRef.current) {
         try {
           const restored = await tryRestoreVaultFromCloud(sessionPasscodeRef.current);
@@ -258,6 +284,23 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
         } catch {
           // Non-blocking: passcode might differ from backup seal passcode
         }
+      }
+
+      try {
+        const pub = await fetchPublicDashboard();
+        if (cancelled) return;
+        const delta = countUnsyncedCloudRecords(pub);
+        setUnsyncedCount(delta.totalUnsynced);
+        if (delta.totalUnsynced > 0) {
+          const summary = await syncPublicDashboardToFirestore(pub, { forceFull: false });
+          if (!cancelled) {
+            setCloudSyncSummary(summary);
+            const after = countUnsyncedCloudRecords(pub);
+            setUnsyncedCount(after.totalUnsynced);
+          }
+        }
+      } catch {
+        // Non-blocking auto-sync check
       }
     })();
     return () => {
@@ -628,7 +671,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               Permanent Cloud Memory Sync (Preview &harr; Published)
             </div>
             <p className="text-xs text-[var(--text-muted)] mt-0.5">
-              Sign in with <span className="font-mono-num">{OWNER_EMAIL}</span> so every run and Mon to Sun settlement syncs permanently to Firestore across container restarts and live deployments.
+              Sign in with <span className="font-mono-num">{OWNER_EMAIL}</span> so every run, settled result, and all-market learning calibration stays permanently preserved across restarts and live deployments.
             </p>
           </div>
 
@@ -649,10 +692,19 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                     setBusyAction('cloud_sync');
                     try {
                       const pub = await fetchPublicDashboard();
-                      const summary = await syncPublicDashboardToFirestore(pub);
+                      const summary = await syncPublicDashboardToFirestore(pub, { forceFull: false });
                       setCloudSyncSummary(summary);
+                      setUnsyncedCount(countUnsyncedCloudRecords(pub).totalUnsynced);
+                      await syncPostMortemMemoryToCloud();
                       setBanner(
-                        `Synced ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced ?? 0} cards, ${summary.attackerPredictionsSynced ?? 0} G/A, ${summary.combinationsSynced} multi-picks, and ${summary.fixturesSynced} fixtures permanently to Firestore.`
+                        summary.predictionsSynced +
+                          summary.cardPredictionsSynced +
+                          summary.attackerPredictionsSynced +
+                          summary.combinationsSynced +
+                          summary.fixturesSynced ===
+                          0
+                          ? `Cloud archive is already up to date (${summary.skippedUnchanged ?? 0} unchanged records skipped).`
+                          : `Synced ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced} cards, ${summary.attackerPredictionsSynced} G/A & SoT, ${summary.combinationsSynced} slips & ${summary.fixturesSynced} fixtures (${summary.skippedUnchanged ?? 0} unchanged skipped).`
                       );
                     } catch (err: unknown) {
                       showError(err, 'Cloud sync failed');
@@ -665,6 +717,32 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                 >
                   <CloudUpload className="w-3.5 h-3.5" />
                   {busyAction === 'cloud_sync' ? 'Syncing Cloud...' : 'Sync Cloud Now'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={async () => {
+                    setBusyAction('cloud_full_sync');
+                    try {
+                      const pub = await fetchPublicDashboard();
+                      const summary = await syncPublicDashboardToFirestore(pub, { forceFull: true });
+                      setCloudSyncSummary(summary);
+                      setUnsyncedCount(countUnsyncedCloudRecords(pub).totalUnsynced);
+                      await syncPostMortemMemoryToCloud();
+                      setBanner(
+                        `Full re-sync complete: ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced} cards, ${summary.attackerPredictionsSynced} G/A & SoT, ${summary.combinationsSynced} slips & ${summary.fixturesSynced} fixtures written to Firestore.`
+                      );
+                    } catch (err: unknown) {
+                      showError(err, 'Full cloud re-sync failed');
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 min-h-[38px] rounded-xl text-xs font-semibold text-[var(--text-primary)] cursor-pointer disabled:opacity-60"
+                  style={{ background: 'var(--surface-subtle)' }}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${busyAction === 'cloud_full_sync' ? 'animate-spin' : ''}`} />
+                  {busyAction === 'cloud_full_sync' ? 'Re-Syncing...' : 'Full Re-Sync'}
                 </button>
                 <button
                   type="button"
@@ -686,11 +764,14 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                   setBusyAction('google_signin');
                   try {
                     const u = await signInOwnerWithGoogle();
+                    const hydrated = await hydrateServerFromCloudApi().catch(() => null);
+                    if (hydrated) syncFromPayload(hydrated);
                     const pub = await fetchPublicDashboard();
-                    const summary = await syncPublicDashboardToFirestore(pub);
+                    const summary = await syncPublicDashboardToFirestore(pub, { forceFull: false });
                     setCloudSyncSummary(summary);
+                    setUnsyncedCount(countUnsyncedCloudRecords(pub).totalUnsynced);
                     setBanner(
-                      `Google Cloud Sync active for ${u.email}. Synced ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced ?? 0} cards, ${summary.attackerPredictionsSynced ?? 0} G/A & ${summary.combinationsSynced} multi-picks.`
+                      `Google Cloud Sync active for ${u.email}. Hydrated archive & synced ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced} cards, ${summary.attackerPredictionsSynced} G/A & SoT & ${summary.combinationsSynced} special slips.`
                     );
                   } catch (err: unknown) {
                     showError(err, 'Google Sign-In failed');
@@ -713,8 +794,113 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
             Vault keys stored: <strong className="text-[var(--text-primary)]">{adminData?.storedProviderKeysCount ?? 0}</strong>
             {lastVaultSyncIso ? ` · Vault synced: ${formatLocalDateTime(lastVaultSyncIso)}` : ''}
             {lastMemorySyncIso ? ` · Memory synced: ${formatLocalDateTime(lastMemorySyncIso)}` : ''}
-            {cloudSyncSummary ? ` · Ledger: ${cloudSyncSummary.predictionsSynced} picks, ${cloudSyncSummary.cardPredictionsSynced ?? 0} cards, ${cloudSyncSummary.attackerPredictionsSynced ?? 0} G/A` : ''}
+            {ownerUser ? ` · Pending diff: ${unsyncedCount}` : ''}
+            {cloudSyncSummary ? ` · Last push: ${cloudSyncSummary.predictionsSynced} picks, ${cloudSyncSummary.cardPredictionsSynced} cards, ${cloudSyncSummary.attackerPredictionsSynced} G/A` : ''}
           </span>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={async () => {
+                setBusyAction('cloud_hydrate');
+                try {
+                  const res = await hydrateServerFromCloudApi();
+                  syncFromPayload(res);
+                  const h = res.cloudHydrationResult;
+                  setBanner(
+                    h
+                      ? `Server restored from Firestore: ${h.restoredPredictions} picks, ${h.restoredCards} cards, ${h.restoredAttackers} G/A & SoT, ${h.restoredCombinations} slips & ${h.restoredFixtures} fixtures.`
+                      : 'Server hydrated from Firestore cloud archive.'
+                  );
+                } catch (err: unknown) {
+                  showError(err, 'Server cloud hydration failed');
+                } finally {
+                  setBusyAction(null);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-semibold text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+              style={{ background: 'var(--surface-subtle)' }}
+            >
+              <CloudDownload className="w-3.5 h-3.5" />
+              {busyAction === 'cloud_hydrate' ? 'Restoring Server...' : 'Restore Server from Cloud'}
+            </button>
+
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={async () => {
+                setBusyAction('ledger_export');
+                try {
+                  const snapshot = await exportLedgerSnapshotApi();
+                  const blob = new Blob([JSON.stringify(snapshot, null, 2)], {
+                    type: 'application/json',
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const link = document.createElement('a');
+                  link.href = url;
+                  link.download = `pitchiq-permanent-ledger-${new Date().toISOString().slice(0, 10)}.json`;
+                  document.body.appendChild(link);
+                  link.click();
+                  link.remove();
+                  URL.revokeObjectURL(url);
+                  setBanner('Exported full permanent ledger backup JSON.');
+                } catch (err: unknown) {
+                  showError(err, 'Ledger export failed');
+                } finally {
+                  setBusyAction(null);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-semibold text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+              style={{ background: 'var(--surface-subtle)' }}
+            >
+              <Download className="w-3.5 h-3.5" />
+              {busyAction === 'ledger_export' ? 'Exporting...' : 'Export Ledger JSON'}
+            </button>
+
+            <input
+              ref={ledgerFileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (!file) return;
+                setBusyAction('ledger_import');
+                try {
+                  const rawText = await file.text();
+                  const parsed = JSON.parse(rawText);
+                  const res = await importLedgerSnapshotApi(parsed);
+                  syncFromPayload(res);
+                  const imp = res.ledgerImportResult;
+                  if (ownerUser) {
+                    void pushCurrentPublicToCloud(false);
+                  }
+                  setBanner(
+                    imp
+                      ? `Imported cold-storage ledger: ${imp.importedPredictions} picks, ${imp.importedCards} cards, ${imp.importedAttackers} G/A & SoT, ${imp.importedCombinations} slips & ${imp.importedFixtures} fixtures.`
+                      : 'Permanent ledger snapshot imported and merged.'
+                  );
+                } catch (err: unknown) {
+                  showError(err, 'Ledger import failed');
+                } finally {
+                  setBusyAction(null);
+                }
+              }}
+            />
+
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => ledgerFileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-semibold text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+              style={{ background: 'var(--surface-subtle)' }}
+            >
+              <Upload className="w-3.5 h-3.5" />
+              {busyAction === 'ledger_import' ? 'Importing...' : 'Import Ledger JSON'}
+            </button>
+          </div>
         </div>
 
         {ownerUser && (
@@ -1031,6 +1217,24 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               />
             </div>
 
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span className="font-semibold text-[var(--text-secondary)]">2+ Shots OT Min Prob</span>
+                <span className="font-mono-num font-bold text-[var(--accent)]">
+                  {Math.round(shotsTh * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.4}
+                max={0.8}
+                step={0.01}
+                value={shotsTh}
+                onChange={(e) => setShotsTh(Number(e.target.value))}
+                className="w-full accent-[var(--accent)]"
+              />
+            </div>
+
             <button
               type="button"
               onClick={async () => {
@@ -1041,6 +1245,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                     bttsThreshold: bttsTh,
                     cardsThreshold: cardsTh,
                     attackerThreshold: attackerTh,
+                    shotsThreshold: shotsTh,
                   });
                   syncFromPayload(res);
                   void autoBackupEncryptedVault();
@@ -1133,7 +1338,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                 const pm = res.postMortemResult;
                 setBanner(
                   pm
-                    ? `Post-mortem complete (${pm.analyzedCount} analyzed) · Over 2.5: ${Math.round(pm.over25Threshold * 100)}% · BTTS: ${Math.round(pm.bttsThreshold * 100)}% · Cards: ${Math.round((pm.cardsThreshold ?? cardsTh) * 100)}% · G/A: ${Math.round((pm.attackerThreshold ?? attackerTh) * 100)}%. ${pm.summary}`
+                    ? `Post-mortem complete (${pm.analyzedCount} analyzed) · Over 2.5: ${Math.round(pm.over25Threshold * 100)}% · BTTS: ${Math.round(pm.bttsThreshold * 100)}% · Cards: ${Math.round((pm.cardsThreshold ?? cardsTh) * 100)}% · G/A: ${Math.round((pm.attackerThreshold ?? attackerTh) * 100)}% · 2+SoT: ${Math.round((pm.shotsThreshold ?? shotsTh) * 100)}%. ${pm.summary}`
                     : 'Post-mortem run finished.'
                 );
               } catch (err: unknown) {
@@ -1262,9 +1467,11 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                           ? 'Over 2.5'
                           : ev.market === 'PLAYER_CARD'
                             ? 'Player Cards'
-                            : ev.market === 'SCORE_OR_ASSIST'
-                              ? 'Score / Assist'
-                              : 'BTTS Yes'}
+                            : ev.market === 'SHOTS_ON_TARGET_2_PLUS'
+                              ? '2+ Shots OT'
+                              : ev.market === 'SCORE_OR_ASSIST'
+                                ? 'Score / Assist'
+                                : 'BTTS Yes'}
                       </span>
                       <span className="text-[var(--accent)]">
                         {Math.round(ev.previousThreshold * 100)}% &rarr; {Math.round(ev.newThreshold * 100)}%
@@ -1317,9 +1524,11 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                           ? 'Over 2.5'
                           : lesson.market === 'PLAYER_CARD'
                             ? 'Cards'
-                            : lesson.market === 'SCORE_OR_ASSIST'
-                              ? 'Score / Assist'
-                              : 'BTTS'}
+                            : lesson.market === 'SHOTS_ON_TARGET_2_PLUS'
+                              ? '2+ Shots OT'
+                              : lesson.market === 'SCORE_OR_ASSIST'
+                                ? 'Score / Assist'
+                                : 'BTTS'}
                       </span>
                       <span className="text-[var(--text-muted)] truncate max-w-[140px]">
                         {lesson.modelUsed}

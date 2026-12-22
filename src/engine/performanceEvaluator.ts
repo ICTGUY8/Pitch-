@@ -88,12 +88,13 @@ export function isEligibleVerifiedPlayerPick(pick: {
   publishedBeforeKickoff?: boolean;
   wasRetroactiveReplay?: boolean;
   confirmedStarter?: boolean;
-  lineupStatus?: 'CONFIRMED' | 'PROJECTED';
+  lineupStatus?: 'CONFIRMED' | 'PROJECTED' | 'SUPERSEDED';
 }): boolean {
   return (
     pick.verificationStatus === 'VERIFIED' &&
     pick.publishedBeforeKickoff !== false &&
     pick.wasRetroactiveReplay !== true &&
+    pick.lineupStatus !== 'SUPERSEDED' &&
     (pick.confirmedStarter === true ||
       pick.lineupStatus === 'CONFIRMED' ||
       pick.lineupStatus === 'PROJECTED')
@@ -137,27 +138,37 @@ export function evaluatePerformance(
     (c) => c.settlementStatus === 'PENDING' || c.settlementStatus === 'UNVERIFIED'
   ).length;
 
-  const verifiedAttackers = attackerPredictions.filter((a) => isEligibleVerifiedPlayerPick(a));
-  const settledAttackers = verifiedAttackers.filter(
+  const verifiedAllAttackers = attackerPredictions.filter((a) => isEligibleVerifiedPlayerPick(a));
+  const settledAllAttackers = verifiedAllAttackers.filter(
     (a) => a.settlementStatus === 'WON' || a.settlementStatus === 'LOST'
   );
-  const attackerWonCount = settledAttackers.filter((a) => a.settlementStatus === 'WON').length;
-  const attackerLostCount = settledAttackers.filter((a) => a.settlementStatus === 'LOST').length;
-  const attackerVoidCount = verifiedAttackers.filter(
+  const attackerVoidCount = verifiedAllAttackers.filter(
     (a) => a.settlementStatus === 'VOID' || a.settlementStatus === 'POSTPONED'
   ).length;
-  const attackerPendingCount = verifiedAttackers.filter(
+  const attackerPendingCount = verifiedAllAttackers.filter(
     (a) => a.settlementStatus === 'PENDING' || a.settlementStatus === 'UNVERIFIED'
   ).length;
+
+  const settledScoreAssist = settledAllAttackers.filter(
+    (a) => a.marketType !== 'SHOTS_ON_TARGET_2_PLUS'
+  );
+  const attackerWonCount = settledScoreAssist.filter((a) => a.settlementStatus === 'WON').length;
+  const attackerLostCount = settledScoreAssist.filter((a) => a.settlementStatus === 'LOST').length;
+
+  const settledShots = settledAllAttackers.filter(
+    (a) => a.marketType === 'SHOTS_ON_TARGET_2_PLUS'
+  );
+  const shotsWonCount = settledShots.filter((a) => a.settlementStatus === 'WON').length;
+  const shotsLostCount = settledShots.filter((a) => a.settlementStatus === 'LOST').length;
 
   const overSettled = settledMatches.filter((p) => p.market === 'OVER_2_5');
   const overWon = overSettled.filter((p) => p.settlementStatus === 'WON').length;
   const bttsSettled = settledMatches.filter((p) => p.market === 'BTTS_YES');
   const bttsWon = bttsSettled.filter((p) => p.settlementStatus === 'WON').length;
 
-  const totalSettled = settledMatches.length + settledCards.length + settledAttackers.length;
-  const totalWon = matchWonCount + cardWonCount + attackerWonCount;
-  const totalLost = matchLostCount + cardLostCount + attackerLostCount;
+  const totalSettled = settledMatches.length + settledCards.length + settledAllAttackers.length;
+  const totalWon = matchWonCount + cardWonCount + attackerWonCount + shotsWonCount;
+  const totalLost = matchLostCount + cardLostCount + attackerLostCount + shotsLostCount;
   const totalVoid = matchVoidCount + cardVoidCount + attackerVoidCount;
   const totalPending = matchPendingCount + cardPendingCount + attackerPendingCount;
 
@@ -169,13 +180,15 @@ export function evaluatePerformance(
   const cardHitRate =
     settledCards.length > 0 ? Number(((cardWonCount / settledCards.length) * 100).toFixed(1)) : 0;
   const attackerHitRate =
-    settledAttackers.length > 0
-      ? Number(((attackerWonCount / settledAttackers.length) * 100).toFixed(1))
+    settledScoreAssist.length > 0
+      ? Number(((attackerWonCount / settledScoreAssist.length) * 100).toFixed(1))
       : 0;
+  const shotsHitRate =
+    settledShots.length > 0 ? Number(((shotsWonCount / settledShots.length) * 100).toFixed(1)) : 0;
 
   if (totalSettled === 0) {
     return {
-      totalPredictions: verifiedMatches.length + verifiedCards.length + verifiedAttackers.length,
+      totalPredictions: verifiedMatches.length + verifiedCards.length + verifiedAllAttackers.length,
       settledCount: 0,
       wonCount: 0,
       lostCount: 0,
@@ -206,6 +219,10 @@ export function evaluatePerformance(
       attackerWonCount: 0,
       attackerLostCount: 0,
       attackerHitRate: 0,
+      shotsSettledCount: 0,
+      shotsWonCount: 0,
+      shotsLostCount: 0,
+      shotsHitRate: 0,
     };
   }
 
@@ -250,7 +267,7 @@ export function evaluatePerformance(
     }
   }
 
-  for (const a of settledAttackers) {
+  for (const a of settledAllAttackers) {
     if (typeof a.goalAssistProbability === 'number' && Number.isFinite(a.goalAssistProbability)) {
       const y = a.settlementStatus === 'WON' ? 1.0 : 0.0;
       const prob = Math.min(0.99, Math.max(0.01, a.goalAssistProbability));
@@ -273,7 +290,7 @@ export function evaluatePerformance(
     settledMatches.length > 0 ? (maxDrawdown / Math.max(1.0, settledMatches.length)) * 100.0 : 0;
 
   return {
-    totalPredictions: verifiedMatches.length + verifiedCards.length + verifiedAttackers.length,
+    totalPredictions: verifiedMatches.length + verifiedCards.length + verifiedAllAttackers.length,
     settledCount: totalSettled,
     wonCount: totalWon,
     lostCount: totalLost,
@@ -302,10 +319,14 @@ export function evaluatePerformance(
     cardWonCount,
     cardLostCount,
     cardHitRate,
-    attackerSettledCount: settledAttackers.length,
+    attackerSettledCount: settledScoreAssist.length,
     attackerWonCount,
     attackerLostCount,
     attackerHitRate,
+    shotsSettledCount: settledShots.length,
+    shotsWonCount,
+    shotsLostCount,
+    shotsHitRate,
   };
 }
 

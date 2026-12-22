@@ -10,6 +10,7 @@ import {
   sanitizePublicCopy,
 } from '../utils/formatting';
 import { MatchCard, MatchCardSkeleton } from '../components/MatchCard';
+import { PlayerAvatar } from '../components/PlayerAvatar';
 import { TeamCrestBadge } from '../components/TeamCrestBadge';
 import {
   MatchdayPitchIcon,
@@ -381,48 +382,72 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
               onClick={() => onNavigateTab('cards')}
               className="text-xs font-semibold text-[var(--accent)] hover:opacity-80 cursor-pointer"
             >
-              View all cards
+              View all cards &amp; attackers
             </button>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
-            {featuredCards.map((card) => (
-              <button
-                key={card.id}
-                type="button"
-                onClick={() => onSelectCard(card)}
-                className="pitch-glass-card rounded-2xl p-4 sm:p-5 text-left transition-transform hover:-translate-y-0.5 cursor-pointer space-y-2.5"
-              >
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="flex items-center -space-x-2 shrink-0">
+            {featuredCards.map((card) => {
+              const playerCrestUrl =
+                card.playerTeam === card.homeTeam
+                  ? card.homeCrestUrl
+                  : card.playerTeam === card.awayTeam
+                    ? card.awayCrestUrl
+                    : card.homeCrestUrl ?? card.awayCrestUrl;
+              return (
+                <button
+                  key={card.id}
+                  type="button"
+                  onClick={() => onSelectCard(card)}
+                  className="pitch-glass-card rounded-2xl p-4 sm:p-5 text-left transition-transform hover:-translate-y-0.5 cursor-pointer space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <PlayerAvatar
+                        playerName={card.playerName}
+                        playerTeam={card.playerTeam}
+                        photoUrl={card.playerPhotoUrl}
+                        crestUrl={playerCrestUrl}
+                        size="sm"
+                      />
+                      <div className="min-w-0">
+                        <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
+                          {card.playerName}
+                        </div>
+                        <div className="text-[11px] text-[var(--text-muted)] truncate flex items-center gap-1.5">
+                          <span>{card.playerTeam}</span>
+                          <span>·</span>
+                          <span>{card.homeTeam} vs {card.awayTeam}</span>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0 font-mono-num">
+                      <div className="text-[11px] font-semibold text-[var(--accent)]">
+                        {formatLocalTime(card.kickoffIso)}
+                      </div>
+                      <div className="text-[10px] font-medium text-[var(--text-muted)] mt-0.5">
+                        {card.confirmedStarter || card.lineupStatus === 'CONFIRMED'
+                          ? 'Confirmed XI'
+                          : 'Projected XI'}
+                      </div>
+                    </div>
+                  </div>
+                  <p className="text-xs text-[var(--text-secondary)] line-clamp-2 leading-relaxed">
+                    {sanitizePublicCopy(card.bookingAngle)}
+                  </p>
+                  <div className="flex items-center justify-between text-[11px] font-mono-num text-[var(--text-muted)] pt-0.5">
+                    <span>
+                      {(card.bookingProbability ?? 0) > 0
+                        ? `Booking Prob ${Math.round((card.bookingProbability ?? 0) * 100)}%`
+                        : card.position}
+                    </span>
+                    <div className="flex items-center gap-1">
                       <TeamCrestBadge teamName={card.homeTeam} crestUrl={card.homeCrestUrl} size="sm" />
                       <TeamCrestBadge teamName={card.awayTeam} crestUrl={card.awayCrestUrl} size="sm" />
                     </div>
-                    <div className="min-w-0">
-                      <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
-                        {card.playerName}
-                      </div>
-                      <div className="text-[11px] text-[var(--text-muted)] truncate">
-                        {card.playerTeam} · {card.homeTeam} vs {card.awayTeam}
-                      </div>
-                    </div>
                   </div>
-                  <div className="text-right shrink-0 font-mono-num">
-                    <div className="text-[11px] font-semibold text-[var(--accent)]">
-                      {formatLocalTime(card.kickoffIso)}
-                    </div>
-                    <div className="text-[10px] font-medium text-[var(--text-muted)] mt-0.5">
-                      {card.confirmedStarter || card.lineupStatus === 'CONFIRMED'
-                        ? 'Confirmed XI'
-                        : 'Projected XI'}
-                    </div>
-                  </div>
-                </div>
-                <p className="text-xs text-[var(--text-secondary)] line-clamp-2 leading-relaxed">
-                  {sanitizePublicCopy(card.bookingAngle)}
-                </p>
-              </button>
-            ))}
+                </button>
+              );
+            })}
           </div>
         </section>
       )}

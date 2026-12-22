@@ -1,4 +1,8 @@
-import type { AttackerSettlementType, CardSettlementType } from '../types/pitch';
+import type {
+  AttackerSettlementType,
+  CardSettlementType,
+  PlayerLineupStatus,
+} from '../types/pitch';
 
 const CLUB_ALIAS_GROUPS: string[][] = [
   ['man utd', 'man united', 'manchester united'],
@@ -197,23 +201,204 @@ export function didPlayerAppearInMatch(
   );
 }
 
+export function extractApiPlayerPhotoUrl(
+  playerObj?: { id?: number | null; photo?: string | null } | null
+): string | null {
+  const rawPhoto = String(playerObj?.photo || '').trim();
+  if (/^https?:\/\/.+/i.test(rawPhoto)) {
+    return rawPhoto.replace(/^http:\/\//i, 'https://');
+  }
+  const id = Number(playerObj?.id);
+  if (Number.isInteger(id) && id > 0) {
+    return `https://media.api-sports.io/football/players/${id}.png`;
+  }
+  return null;
+}
+
+export function classifyShotsOnTargetOutcome(
+  playerBoxScores: any[],
+  playerName: string,
+  playerTeam?: string | null
+): {
+  status: 'WON' | 'LOST' | 'VOID' | 'UNVERIFIED';
+  shotsOnTarget: number | null;
+  minutesPlayed: number | null;
+} {
+  if (!Array.isArray(playerBoxScores) || playerBoxScores.length === 0) {
+    return { status: 'UNVERIFIED', shotsOnTarget: null, minutesPlayed: null };
+  }
+  let totalRows = 0;
+  for (const teamBlock of playerBoxScores) {
+    const teamName = String(teamBlock?.team?.name || '').trim();
+    const playersArr = Array.isArray(teamBlock?.players) ? teamBlock.players : [];
+    totalRows += playersArr.length;
+    for (const row of playersArr) {
+      const pName = String(row?.player?.name || '').trim();
+      if (!pName || !matchPlayerIdentity(pName, teamName, playerName, playerTeam)) continue;
+      const stat = Array.isArray(row?.statistics) ? row.statistics[0] : row?.statistics;
+      const minutesRaw = stat?.games?.minutes;
+      const minutes = minutesRaw == null ? 0 : Number(minutesRaw);
+      const shotsOnRaw = stat?.shots?.on;
+      const shotsOn = shotsOnRaw == null ? 0 : Number(shotsOnRaw);
+      if (!Number.isFinite(minutes) || minutes <= 0) {
+        return { status: 'VOID', shotsOnTarget: 0, minutesPlayed: 0 };
+      }
+      const cleanSot = Number.isFinite(shotsOn) ? shotsOn : 0;
+      return {
+        status: cleanSot >= 2 ? 'WON' : 'LOST',
+        shotsOnTarget: cleanSot,
+        minutesPlayed: minutes,
+      };
+    }
+  }
+  if (totalRows > 0) {
+    return { status: 'VOID', shotsOnTarget: 0, minutesPlayed: 0 };
+  }
+  return { status: 'UNVERIFIED', shotsOnTarget: null, minutesPlayed: null };
+}
+
 export function isKeyAttackingCandidate(params: {
   position: string;
   goals?: number;
   assists?: number;
+  shotsOnTargetAvg?: number;
   appearances?: number;
 }): boolean {
   const pos = String(params.position || '').toLowerCase();
   const goals = Number.isFinite(params.goals) ? Number(params.goals) : 0;
   const assists = Number.isFinite(params.assists) ? Number(params.assists) : 0;
+  const shotsOnAvg = Number.isFinite(params.shotsOnTargetAvg) ? Number(params.shotsOnTargetAvg) : 0;
   const ga = goals + assists;
 
   if (/\b(goalkeeper|keeper|gk)\b/.test(pos)) return false;
-  if (/\b(forward|striker|attacker|winger|centre-forward|center-forward|attacking midfielder)\b/.test(pos)) {
+  if (
+    /\b(forward|striker|attacker|winger|centre-forward|center-forward|attacking midfielder)\b/.test(
+      pos
+    )
+  ) {
     return true;
   }
-  // Allow creative midfielders or attacking wing-backs strictly when backed by real G/A output
-  if (ga >= 2) return true;
-  if (/\bmidfielder\b/.test(pos) && ga >= 1) return true;
+  // Allow creative midfielders or attacking wing-backs backed by real G/A or shot output
+  if (ga >= 2 || shotsOnAvg >= 0.7) return true;
+  if (/\bmidfielder\b/.test(pos) && (ga >= 1 || shotsOnAvg >= 0.55)) return true;
   return false;
+}
+
+export function isKeyShotTargetCandidate(params: {
+  position: string;
+  goals?: number;
+  assists?: number;
+  shotsOnTargetAvg?: number;
+  appearances?: number;
+}): boolean {
+  const pos = String(params.position || '').toLowerCase();
+  const goals = Number.isFinite(params.goals) ? Number(params.goals) : 0;
+  const shotsOnAvg = Number.isFinite(params.shotsOnTargetAvg) ? Number(params.shotsOnTargetAvg) : 0;
+
+  if (/\b(goalkeeper|keeper|gk)\b/.test(pos)) return false;
+  if (
+    /\b(forward|striker|attacker|winger|centre-forward|center-forward|attacking midfielder)\b/.test(
+      pos
+    )
+  ) {
+    return true;
+  }
+  if (shotsOnAvg >= 0.7) return true;
+  if (/\bmidfielder\b/.test(pos) && (goals >= 2 || shotsOnAvg >= 0.55)) return true;
+  return false;
+}
+
+export interface ConfirmedStarterEntry {
+  name: string;
+  team: string;
+  position?: string;
+  photoUrl?: string | null;
+  apiPlayerId?: number | null;
+}
+
+export function reconcileProjectedPickWithOfficialLineup<
+  T extends {
+    id: string;
+    fixtureId: string;
+    playerName: string;
+    playerTeam: string;
+    confirmedStarter: boolean;
+    lineupStatus?: PlayerLineupStatus;
+    settlementStatus: string;
+    playerPhotoUrl?: string | null;
+    apiPlayerId?: number | null;
+    dataBasis?: string;
+    updatedAt: string;
+  },
+>(
+  existingPicks: T[],
+  fixtureId: string,
+  confirmedStarters: ConfirmedStarterEntry[],
+  nowIso = new Date().toISOString()
+): {
+  picks: T[];
+  upgradedCount: number;
+  supersededCount: number;
+  supersededIds: string[];
+} {
+  if (!confirmedStarters.length) {
+    return { picks: existingPicks, upgradedCount: 0, supersededCount: 0, supersededIds: [] };
+  }
+  const teamsWithOfficialXI = Array.from(
+    new Set(confirmedStarters.map((s) => s.team).filter(Boolean))
+  );
+  let upgradedCount = 0;
+  const supersededIds: string[] = [];
+
+  const picks = existingPicks.map((pick) => {
+    if (pick.fixtureId !== fixtureId || pick.settlementStatus !== 'PENDING') {
+      return pick;
+    }
+    const teamHasOfficialXI = teamsWithOfficialXI.some((t) =>
+      teamsMatchLoosely(t, pick.playerTeam)
+    );
+    if (!teamHasOfficialXI) {
+      return pick;
+    }
+
+    const matchedStarter = confirmedStarters.find((starter) =>
+      matchPlayerIdentity(starter.name, starter.team, pick.playerName, pick.playerTeam)
+    );
+
+    if (matchedStarter) {
+      if (pick.lineupStatus === 'CONFIRMED' && pick.confirmedStarter && (pick.playerPhotoUrl || !matchedStarter.photoUrl)) {
+        return pick;
+      }
+      upgradedCount++;
+      return {
+        ...pick,
+        confirmedStarter: true,
+        lineupStatus: 'CONFIRMED' as PlayerLineupStatus,
+        playerPhotoUrl: pick.playerPhotoUrl || matchedStarter.photoUrl || null,
+        apiPlayerId: pick.apiPlayerId ?? matchedStarter.apiPlayerId ?? null,
+        dataBasis: 'Official Starting XI Confirmed + Verified Match Telemetry',
+        updatedAt: nowIso,
+      };
+    }
+
+    // Team's official starting XI dropped and this previously projected pick is benched/omitted
+    if (pick.lineupStatus !== 'SUPERSEDED') {
+      supersededIds.push(pick.id);
+      return {
+        ...pick,
+        confirmedStarter: false,
+        lineupStatus: 'SUPERSEDED' as PlayerLineupStatus,
+        dataBasis: 'Replaced after official Starting XI release (benched or omitted)',
+        updatedAt: nowIso,
+      };
+    }
+    return pick;
+  });
+
+  return {
+    picks,
+    upgradedCount,
+    supersededCount: supersededIds.length,
+    supersededIds,
+  };
 }

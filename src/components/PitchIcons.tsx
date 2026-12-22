@@ -268,3 +268,21 @@ export const ScoreAssistIcon: React.FC<IconProps> = ({ className = 'w-4 h-4' }) 
   </svg>
 );
 
+/**
+ * Target reticle icon for 2+ Shots on Target picks & outcomes.
+ */
+export const ShotsOnTargetIcon: React.FC<IconProps> = ({ className = 'w-4 h-4' }) => (
+  <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    <circle cx="12" cy="12" r="7.5" stroke="currentColor" strokeWidth="1.8" />
+    <circle cx="12" cy="12" r="3.5" stroke="currentColor" strokeWidth="1.6" />
+    <circle cx="12" cy="12" r="1.2" fill="currentColor" />
+    <path
+      d="M12 2.5V5.2M12 18.8V21.5M2.5 12H5.2M18.8 12H21.5"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
+

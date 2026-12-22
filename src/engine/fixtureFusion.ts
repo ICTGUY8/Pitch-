@@ -195,6 +195,12 @@ export function fuseFixturesWithStatsAndOdds(
         sampleSizeMatches: Math.max(cur.sampleSizeMatches, item.sampleSizeMatches),
         homeCrestUrl: item.homeCrestUrl ?? cur.homeCrestUrl ?? null,
         awayCrestUrl: item.awayCrestUrl ?? cur.awayCrestUrl ?? null,
+        competitionCode: item.competitionCode ?? cur.competitionCode ?? null,
+        homeTeamId: item.homeTeamId ?? cur.homeTeamId ?? null,
+        awayTeamId: item.awayTeamId ?? cur.awayTeamId ?? null,
+        apiFootballFixtureId: item.apiFootballFixtureId ?? cur.apiFootballFixtureId ?? null,
+        leagueId: item.leagueId ?? cur.leagueId ?? null,
+        leagueSeason: item.leagueSeason ?? cur.leagueSeason ?? null,
         updatedAt: new Date().toISOString(),
       };
     } else {

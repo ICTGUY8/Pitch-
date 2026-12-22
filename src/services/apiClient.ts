@@ -129,6 +129,7 @@ export async function updatePipelineSettingsApi(payload: {
   bttsThreshold?: number;
   cardsThreshold?: number;
   attackerThreshold?: number;
+  shotsThreshold?: number;
   automationEnabled?: boolean;
   postMortemProviderId?: string | null;
   postMortemModelId?: string | null;
@@ -353,7 +354,7 @@ export async function manualSettlePredictionApi(payload: {
   attackerPredictionId?: string;
   outcomeStatus?: 'WON' | 'LOST' | 'VOID' | 'POSTPONED';
   settledCardType?: 'YELLOW' | 'SECOND_YELLOW' | 'RED' | 'NONE';
-  settledOutcomeType?: 'GOAL' | 'ASSIST' | 'GOAL_AND_ASSIST' | 'NONE';
+  settledOutcomeType?: 'GOAL' | 'ASSIST' | 'GOAL_AND_ASSIST' | 'TWO_PLUS_SOT' | 'NONE';
   homeGoals?: number;
   awayGoals?: number;
   matchStatus?: 'FINISHED' | 'POSTPONED' | 'CANCELLED';
@@ -377,6 +378,7 @@ export async function triggerPostMortemRunApi(): Promise<
       bttsThreshold: number;
       cardsThreshold?: number;
       attackerThreshold?: number;
+      shotsThreshold?: number;
       summary: string;
     };
   }
@@ -395,6 +397,7 @@ export async function triggerPostMortemRunApi(): Promise<
       bttsThreshold: number;
       cardsThreshold?: number;
       attackerThreshold?: number;
+      shotsThreshold?: number;
       summary: string;
     };
   };
@@ -407,6 +410,7 @@ export async function fetchPostMortemMemoryApi(): Promise<{
     bttsThreshold: number;
     cardsThreshold: number;
     attackerThreshold: number;
+    shotsThreshold?: number;
   };
 }> {
   const resp = await fetch('/api/admin/post-mortem/memory', {
@@ -422,6 +426,7 @@ export async function fetchPostMortemMemoryApi(): Promise<{
       bttsThreshold: number;
       cardsThreshold: number;
       attackerThreshold: number;
+      shotsThreshold?: number;
     };
   };
 }
@@ -433,6 +438,7 @@ export async function mergePostMortemMemoryApi(payload: {
     bttsThreshold?: number;
     cardsThreshold?: number;
     attackerThreshold?: number;
+    shotsThreshold?: number;
   };
 }): Promise<AdminDashboardPayload> {
   const resp = await fetch('/api/admin/post-mortem/memory/merge', {
@@ -480,3 +486,61 @@ export async function restoreEncryptedVaultApi(
     vaultRestoreResult?: { restoredKeys: number; restoredCustomProviders: number };
   };
 }
+
+export async function hydrateServerFromCloudApi(): Promise<
+  AdminDashboardPayload & {
+    cloudHydrationResult?: {
+      ok: boolean;
+      restoredPredictions: number;
+      restoredCards: number;
+      restoredAttackers: number;
+      restoredFixtures: number;
+      restoredCombinations: number;
+    };
+  }
+> {
+  const resp = await fetch('/api/admin/cloud/hydrate', {
+    method: 'POST',
+    headers: adminHeaders(false),
+    credentials: 'include',
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Failed to hydrate server from cloud archive');
+  return data;
+}
+
+export async function exportLedgerSnapshotApi(): Promise<Record<string, unknown>> {
+  const resp = await fetch('/api/admin/ledger/export', {
+    headers: adminHeaders(false),
+    credentials: 'include',
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Failed to export permanent ledger');
+  return data as Record<string, unknown>;
+}
+
+export async function importLedgerSnapshotApi(snapshot: unknown): Promise<
+  AdminDashboardPayload & {
+    ledgerImportResult?: {
+      importedPredictions: number;
+      importedCards: number;
+      importedAttackers: number;
+      importedFixtures: number;
+      importedCombinations: number;
+    };
+  }
+> {
+  const resp = await fetch('/api/admin/ledger/import', {
+    method: 'POST',
+    headers: adminHeaders(true),
+    credentials: 'include',
+    body: JSON.stringify(snapshot),
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Failed to import permanent ledger');
+  return data;
+}
+
