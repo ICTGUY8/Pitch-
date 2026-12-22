@@ -91,7 +91,7 @@ const app = firebaseConfig.apiKey && firebaseConfig.projectId ? initializeApp(fi
 export const db = app
   ? initializeFirestore(
       app,
-      { experimentalAutoDetectLongPolling: true },
+      { experimentalForceLongPolling: true },
       firebaseConfig.firestoreDatabaseId || '(default)'
     )
   : null;
@@ -194,17 +194,34 @@ export async function signOutOwner(): Promise<void> {
   await signOut(auth);
 }
 
+let startupConnectionPromise: Promise<boolean> | null = null;
+
 export async function testFirestoreConnection(): Promise<boolean> {
   if (!db) return false;
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    return true;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.warn('Firestore appears offline or unreachable.');
+  if (startupConnectionPromise) return startupConnectionPromise;
+  startupConnectionPromise = (async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await getDocFromServer(doc(db, 'test', 'connection'));
+        return true;
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error || '');
+        const isTransient = msg.includes('unavailable') || msg.includes('the client is offline');
+        if (attempt === 0 && isTransient) {
+          await new Promise((r) => setTimeout(r, 800));
+          continue;
+        }
+        if (isTransient) {
+          console.warn('Firestore appears offline or unreachable.');
+        }
+        startupConnectionPromise = null;
+        return false;
+      }
     }
+    startupConnectionPromise = null;
     return false;
-  }
+  })();
+  return startupConnectionPromise;
 }
 
 function clampStr(val: unknown, maxLen: number, fallback = ''): string {
