@@ -5,6 +5,8 @@ export type MarketType = 'OVER_2_5' | 'BTTS_YES';
 export type VerificationStatus = 'PENDING_REVIEW' | 'VERIFIED' | 'REJECTED';
 export type SettlementStatus = 'PENDING' | 'WON' | 'LOST' | 'VOID' | 'POSTPONED' | 'UNVERIFIED';
 export type CardSettlementType = 'YELLOW' | 'SECOND_YELLOW' | 'RED' | 'NONE';
+export type AttackerSettlementType = 'GOAL' | 'ASSIST' | 'GOAL_AND_ASSIST' | 'NONE';
+export type PlayerLineupStatus = 'CONFIRMED' | 'PROJECTED';
 export type RiskRating = 'LOW' | 'MEDIUM' | 'HIGH' | 'ELEVATED';
 export type ProviderStatus = 'CONNECTED' | 'MISSING_KEY' | 'ERROR' | 'UNTESTED';
 
@@ -47,6 +49,7 @@ export interface ProviderConfig {
   hasKey: boolean;
   hasAdminOverride?: boolean;
   hasEnvSecret?: boolean;
+  keySource?: 'vault' | 'env' | 'none';
   vaultBearerRef?: string;
   maskedKeyHint: string;
   status: ProviderStatus;
@@ -189,6 +192,8 @@ export interface PlayerCardPrediction {
   playerTeam: string;
   position: string;
   confirmedStarter: boolean;
+  lineupStatus?: PlayerLineupStatus;
+  dataBasis?: string;
   refereeName?: string | null;
   bookingAngle: string;
   bookingProbability?: number;
@@ -207,6 +212,46 @@ export interface PlayerCardPrediction {
   verificationStatus: VerificationStatus;
   settlementStatus: SettlementStatus;
   settledCardType?: CardSettlementType | null;
+  publishedBeforeKickoff?: boolean;
+  publishedAtIso?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PlayerAttackerPrediction {
+  id: string;
+  fixtureId: string;
+  homeTeam: string;
+  awayTeam: string;
+  competition: string;
+  kickoffIso: string;
+  matchDateUtc3: string;
+  playerName: string;
+  playerTeam: string;
+  position: string;
+  attackerRole?: string;
+  marketType: 'SCORE_OR_ASSIST';
+  confirmedStarter: boolean;
+  lineupStatus?: PlayerLineupStatus;
+  dataBasis?: string;
+  flairAngle: string;
+  recentFormSummary?: string;
+  goalAssistProbability?: number;
+  confidenceScore?: number;
+  criticPasses?: number;
+  criticCount?: number;
+  verdictSummary?: string;
+  supportingClaims?: SourcedClaim[];
+  contradictingClaims?: SourcedClaim[];
+  appliedThreshold?: number;
+  thresholdMargin?: number;
+  isAboveThreshold?: boolean;
+  rejectionReason?: string | null;
+  homeCrestUrl?: string | null;
+  awayCrestUrl?: string | null;
+  verificationStatus: VerificationStatus;
+  settlementStatus: SettlementStatus;
+  settledOutcomeType?: AttackerSettlementType | null;
   publishedBeforeKickoff?: boolean;
   publishedAtIso?: string | null;
   createdAt: string;
@@ -277,6 +322,7 @@ export interface PipelineSettings {
   over25Threshold: number;
   bttsThreshold: number;
   cardsThreshold?: number;
+  attackerThreshold?: number;
   scheduleTimeUtc3: string;
   automationEnabled: boolean;
   activeModelVersion: string;
@@ -289,7 +335,7 @@ export interface PipelineSettings {
   autoTuneThresholdsEnabled?: boolean;
 }
 
-export type PostMortemMarket = MarketType | 'PLAYER_CARD';
+export type PostMortemMarket = MarketType | 'PLAYER_CARD' | 'SCORE_OR_ASSIST';
 
 export interface PostMortemLesson {
   id: string;
@@ -313,6 +359,16 @@ export interface ThresholdCalibrationEvent {
   createdAt: string;
 }
 
+export interface PostMortemProviderContribution {
+  providerId: string;
+  providerName: string;
+  modelUsed: string;
+  lessonCount: number;
+  status: 'OK' | 'FALLBACK' | 'ERROR';
+  note?: string;
+  lastRunAt: string;
+}
+
 export interface PostMortemState {
   lastAnalyzedIso: string | null;
   analyzedPredictionIds: string[];
@@ -322,8 +378,11 @@ export interface PostMortemState {
   bttsLossWarnings: string[];
   cardsWinSignals?: string[];
   cardsLossWarnings?: string[];
+  attackerWinSignals?: string[];
+  attackerLossWarnings?: string[];
   lessons: PostMortemLesson[];
   calibrationHistory: ThresholdCalibrationEvent[];
+  providerContributions?: PostMortemProviderContribution[];
   lastSummary: string | null;
 }
 
@@ -368,12 +427,17 @@ export interface PerformanceSummary {
   cardWonCount?: number;
   cardLostCount?: number;
   cardHitRate?: number;
+  attackerSettledCount?: number;
+  attackerWonCount?: number;
+  attackerLostCount?: number;
+  attackerHitRate?: number;
 }
 
 export interface PublicDashboardPayload {
   fixtures: FootballFixture[];
   predictions: MatchPrediction[];
   cardPredictions?: PlayerCardPrediction[];
+  attackerPredictions?: PlayerAttackerPrediction[];
   combinations: OddsCombination[];
   performance: PerformanceSummary;
   metadata: {
@@ -398,6 +462,7 @@ export interface AdminDashboardPayload {
   fixturesCount: number;
   predictionsCount: number;
   cardPredictionsCount?: number;
+  attackerPredictionsCount?: number;
   combinationsCount: number;
   adminSecretPath: string;
   hasCustomPasscode?: boolean;

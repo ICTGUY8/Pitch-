@@ -102,8 +102,8 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
 
         {/* Sticky Dossier Header (single translucent wash — zero double stacking) */}
         <div
-          className="sticky top-0 z-10 px-5 py-4 flex items-center justify-between gap-3 backdrop-blur-md"
-          style={{ background: 'var(--surface-subtle)' }}
+          className="sticky top-0 z-10 px-5 py-4 flex items-center justify-between gap-3 pitch-glass-header"
+          data-scrolled="true"
         >
           <div className="min-w-0">
             <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--accent)] truncate">

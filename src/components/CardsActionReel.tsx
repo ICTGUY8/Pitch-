@@ -1,12 +1,18 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Pause, Play } from 'lucide-react';
-import { PlayerCardIcon } from './PitchIcons';
+import { PlayerCardIcon, ScoreAssistIcon } from './PitchIcons';
 import slideTackleUrl from '../assets/images/card_slide_tackle_1797851717964.jpg';
 import yellowCautionUrl from '../assets/images/card_yellow_caution_1797851716128.jpg';
 import shirtPullUrl from '../assets/images/card_shirt_pull_1797851717472.jpg';
 import aerialDuelUrl from '../assets/images/card_aerial_duel_1797851718684.jpg';
 import midfieldCrunchUrl from '../assets/images/card_midfield_crunch_1797851719995.jpg';
 import redConfrontationUrl from '../assets/images/card_red_confrontation_1797851719977.jpg';
+import gaThroughBallUrl from '../assets/images/ga_through_ball_1797950735641.jpg';
+import gaWingerCrossUrl from '../assets/images/ga_winger_cross_1797950736627.jpg';
+import gaStrikerFinishUrl from '../assets/images/ga_striker_finish_1797950738258.jpg';
+import gaCurlingStrikeUrl from '../assets/images/ga_curling_strike_1797950738485.jpg';
+import gaCutbackAssistUrl from '../assets/images/ga_cutback_assist_1797950737580.jpg';
+import gaGoalCelebrationUrl from '../assets/images/ga_goal_celebration_1797950738434.jpg';
 
 interface ActionScene {
   id: string;
@@ -16,7 +22,7 @@ interface ActionScene {
   fallbackGradient: string;
 }
 
-const ACTION_SCENES: ActionScene[] = [
+const CARD_SCENES: ActionScene[] = [
   {
     id: 'slide-tackle',
     src: slideTackleUrl,
@@ -61,33 +67,90 @@ const ACTION_SCENES: ActionScene[] = [
   },
 ];
 
-// Clone slide 1 at position 7 so the 6s CSS keyframe loop wraps invisibly back to 0%
-const LOOP_SLIDES: ActionScene[] = [...ACTION_SCENES, ACTION_SCENES[0]];
+const ATTACKER_SCENES: ActionScene[] = [
+  {
+    id: 'through-ball',
+    src: gaThroughBallUrl,
+    caption: 'Through-Ball Assist',
+    alt: 'Attacking midfielder threading a razor-sharp low through-ball between defenders to split the backline under stadium lights',
+    fallbackGradient: 'linear-gradient(135deg, rgba(15,23,42,0.92), rgba(29,78,216,0.72))',
+  },
+  {
+    id: 'winger-cross',
+    src: gaWingerCrossUrl,
+    caption: 'Whipping Cross',
+    alt: 'Pacey winger bending a driven cross from the touchline toward a striker making a near-post run',
+    fallbackGradient: 'linear-gradient(135deg, rgba(15,23,42,0.92), rgba(14,116,144,0.72))',
+  },
+  {
+    id: 'striker-finish',
+    src: gaStrikerFinishUrl,
+    caption: 'Clinical Finish',
+    alt: 'Striker striking a composed first-time volley cleanly into the far corner past a diving goalkeeper',
+    fallbackGradient: 'linear-gradient(135deg, rgba(15,23,42,0.92), rgba(180,83,9,0.68))',
+  },
+  {
+    id: 'curling-strike',
+    src: gaCurlingStrikeUrl,
+    caption: 'Curling Strike',
+    alt: 'Wide forward cutting inside and bending a dipping right-footed shot toward the top corner under floodlights',
+    fallbackGradient: 'linear-gradient(135deg, rgba(15,23,42,0.92), rgba(109,40,217,0.68))',
+  },
+  {
+    id: 'cutback-assist',
+    src: gaCutbackAssistUrl,
+    caption: 'Cutback Assist',
+    alt: 'Forward driving to the byline and pulling a sharp low cutback across the six-yard box for a teammate',
+    fallbackGradient: 'linear-gradient(135deg, rgba(15,23,42,0.92), rgba(30,58,138,0.7))',
+  },
+  {
+    id: 'goal-celebration',
+    src: gaGoalCelebrationUrl,
+    caption: 'Goal Celebration',
+    alt: 'Scorer and provider embracing near the corner flag as the stadium crowd erupts beneath bright night lights',
+    fallbackGradient: 'linear-gradient(135deg, rgba(15,23,42,0.92), rgba(190,18,60,0.68))',
+  },
+];
 
-export const CardsActionReel: React.FC = () => {
+export interface CardsActionReelProps {
+  variant?: 'cards' | 'attackers';
+}
+
+export const CardsActionReel: React.FC<CardsActionReelProps> = ({ variant = 'cards' }) => {
   const [failedIds, setFailedIds] = useState<Record<string, boolean>>({});
   const [isPlaying, setIsPlaying] = useState(true);
+
+  const scenes = variant === 'attackers' ? ATTACKER_SCENES : CARD_SCENES;
+  // Clone slide 1 at position 7 so the 6s CSS keyframe loop wraps invisibly back to 0%
+  const loopSlides: ActionScene[] = [...scenes, scenes[0]];
+
+  useEffect(() => {
+    setIsPlaying(true);
+  }, [variant]);
 
   const markFailed = (id: string) => {
     setFailedIds((prev) => (prev[id] ? prev : { ...prev, [id]: true }));
   };
 
+  const reelLabel =
+    variant === 'attackers'
+      ? 'Looping football assists, through-balls, finishes, and goal celebrations reel'
+      : 'Looping football tackles, tactical fouls, and booking reel';
+
   return (
-    <div
-      className="relative w-full overflow-hidden rounded-b-3xl"
-      aria-label="Looping football tackles, tactical fouls, and booking reel"
-    >
+    <div className="relative w-full overflow-hidden rounded-b-3xl" aria-label={reelLabel}>
       <div
+        key={variant}
         className="cards-video-track flex"
         data-paused={isPlaying ? 'false' : 'true'}
       >
-        {LOOP_SLIDES.map((scene, idx) => {
-          const isClone = idx === ACTION_SCENES.length;
-          const displayIdx = idx % ACTION_SCENES.length;
+        {loopSlides.map((scene, idx) => {
+          const isClone = idx === scenes.length;
+          const displayIdx = idx % scenes.length;
           const failed = Boolean(failedIds[scene.id]);
           return (
             <figure
-              key={`${scene.id}-${idx}`}
+              key={`${variant}-${scene.id}-${idx}`}
               aria-hidden={isClone || undefined}
               className="cards-video-slide relative shrink-0 aspect-[16/9] sm:aspect-[16/7] max-h-[400px] overflow-hidden select-none"
             >
@@ -106,7 +169,11 @@ export const CardsActionReel: React.FC = () => {
                   className="w-full h-full flex flex-col items-center justify-center gap-2 p-6 text-center"
                   style={{ background: scene.fallbackGradient }}
                 >
-                  <PlayerCardIcon className="w-7 h-7 text-white/75" />
+                  {variant === 'attackers' ? (
+                    <ScoreAssistIcon className="w-7 h-7 text-white/75" />
+                  ) : (
+                    <PlayerCardIcon className="w-7 h-7 text-white/75" />
+                  )}
                   <span className="text-sm font-semibold text-white/90">{scene.caption}</span>
                 </div>
               )}
@@ -121,7 +188,7 @@ export const CardsActionReel: React.FC = () => {
                   {scene.caption}
                 </span>
                 <span className="font-mono-num text-[11px] font-semibold text-white/75 shrink-0">
-                  {String(displayIdx + 1).padStart(2, '0')} / {String(ACTION_SCENES.length).padStart(2, '0')}
+                  {String(displayIdx + 1).padStart(2, '0')} / {String(scenes.length).padStart(2, '0')}
                 </span>
               </figcaption>
 
@@ -130,7 +197,7 @@ export const CardsActionReel: React.FC = () => {
                 aria-hidden="true"
                 className="pointer-events-none absolute inset-x-0 bottom-0 flex gap-1 px-5 sm:px-8 pb-1.5"
               >
-                {ACTION_SCENES.map((seg, segIdx) => (
+                {scenes.map((seg, segIdx) => (
                   <div
                     key={seg.id}
                     className="h-[2px] flex-1 rounded-full overflow-hidden bg-white/25"
@@ -153,7 +220,7 @@ export const CardsActionReel: React.FC = () => {
         onClick={() => setIsPlaying((prev) => !prev)}
         aria-pressed={!isPlaying}
         aria-label={isPlaying ? 'Pause action reel' : 'Play action reel'}
-        className="absolute right-3 sm:right-5 bottom-3 z-10 w-11 h-11 rounded-full flex items-center justify-center text-white bg-black/45 hover:bg-black/65 backdrop-blur-sm transition-colors cursor-pointer"
+        className="absolute right-3 sm:right-5 bottom-3 z-10 w-11 h-11 rounded-full flex items-center justify-center text-white bg-black/50 hover:bg-black/70 backdrop-blur-sm transition-colors cursor-pointer"
       >
         {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
       </button>

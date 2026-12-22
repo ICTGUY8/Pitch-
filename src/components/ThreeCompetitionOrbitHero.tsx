@@ -228,11 +228,15 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
       e.preventDefault();
       setFallbackMode(true);
     };
+    const onContextRestored = () => {
+      setFallbackMode(false);
+    };
     canvas.addEventListener('webglcontextlost', onContextLost, false);
+    canvas.addEventListener('webglcontextrestored', onContextRestored, false);
 
     const rect = container.getBoundingClientRect();
-    const width = Math.max(300, rect.width || 620);
-    const height = Math.max(260, rect.height || 320);
+    const width = Math.max(280, rect.width || 620);
+    const height = Math.max(220, rect.height || 388);
 
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(width, height, false);
@@ -242,8 +246,22 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
 
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(36, width / height, 0.1, 60);
-    camera.position.set(0, 1.85, 9.1);
-    camera.lookAt(0, 0.12, 0);
+    const fitCameraToOrbit = (aspect: number) => {
+      const safeAspect = Math.max(0.75, Math.min(2.4, aspect));
+      // Keep the entire orbital ring (r≈4.2), bottom front medallion, and 3D pedestal identically framed on mobile and widescreen desktop
+      const halfWidthRadius = 4.9;
+      const halfHeightRadius = 3.25;
+      const vFovRad = THREE.MathUtils.degToRad(camera.fov);
+      const distForHeight = halfHeightRadius / Math.tan(vFovRad / 2);
+      const hFovHalfTan = Math.tan(vFovRad / 2) * safeAspect;
+      const distForWidth = halfWidthRadius / Math.max(0.25, hFovHalfTan);
+      const targetDist = Math.max(9.2, Math.min(15.5, Math.max(distForHeight, distForWidth)));
+      camera.aspect = safeAspect;
+      camera.position.set(0, targetDist * 0.22, targetDist);
+      camera.lookAt(0, -0.06, 0);
+      camera.updateProjectionMatrix();
+    };
+    fitCameraToOrbit(width / height);
 
     const rootEl = document.documentElement;
     const activeTheme = rootEl.getAttribute('data-theme') || 'frost-sky';
@@ -388,9 +406,23 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
     const maxAniso = isSoftwareGl ? 1 : Math.min(8, renderer.capabilities.getMaxAnisotropy());
     const texLoader = new THREE.TextureLoader();
     const playerTextureByUrl = new Map<string, THREE.Texture>();
+    const loadedPlayerUrls = new Set<string>();
     const uniquePlayerUrls = Array.from(new Set(mountCompetitions.map((c) => c.playerVisualUrl)));
     uniquePlayerUrls.forEach((url) => {
-      const tex = texLoader.load(url);
+      const tex = texLoader.load(url, (loaded) => {
+        if (isDisposed) return;
+        loadedPlayerUrls.add(url);
+        loaded.needsUpdate = true;
+        const activeMeta = competitionsRef.current[spotlightRef.current];
+        if (
+          !playerCardMat.map ||
+          (activeMeta && activeMeta.playerVisualUrl === url)
+        ) {
+          playerCardMat.map = loaded;
+          playerCardMat.color.setHex(0xffffff);
+          playerCardMat.needsUpdate = true;
+        }
+      });
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.anisotropy = maxAniso;
       playerTextureByUrl.set(url, tex);
@@ -398,20 +430,14 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
     });
 
     const playerCardGeo = new THREE.PlaneGeometry(1.66, 2.2);
-    const initialComp = mountCompetitions[0];
     const playerCardMat = new THREE.MeshStandardMaterial({
-      map: initialComp ? playerTextureByUrl.get(initialComp.playerVisualUrl) ?? null : null,
+      color: isDarkTheme ? 0x1e293b : 0xe2e8f0,
       roughness: 0.34,
       metalness: 0.1,
     });
-    const playerBackMat = new THREE.MeshStandardMaterial({
-      color: 0x0b1324,
-      metalness: 0.72,
-      roughness: 0.3,
-    });
     const playerCardFront = new THREE.Mesh(playerCardGeo, playerCardMat);
     playerCardFront.position.set(0, 0.18, 0.02);
-    const playerCardBack = new THREE.Mesh(playerCardGeo, playerBackMat);
+    const playerCardBack = new THREE.Mesh(playerCardGeo, playerCardMat);
     playerCardBack.position.set(0, 0.18, -0.02);
     playerCardBack.rotation.y = Math.PI;
     playerStage.add(playerCardFront, playerCardBack);
@@ -431,7 +457,7 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
       stageCrestRimGeo,
       stageCrestBackGeo
     );
-    disposableMaterials.push(plinthMat, stageRimMat, pillarMat, playerCardMat, playerBackMat);
+    disposableMaterials.push(plinthMat, stageRimMat, pillarMat, playerCardMat);
 
     // 12 Orbital Medallions with Real Official League Crests
     const count = mountCompetitions.length;
@@ -668,10 +694,10 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const w = Math.max(280, Math.round(entry.contentRect.width));
-        const h = Math.max(260, Math.round(entry.contentRect.height));
-        camera.aspect = w / h;
-        camera.updateProjectionMatrix();
+        const h = Math.max(220, Math.round(entry.contentRect.height));
+        fitCameraToOrbit(w / h);
         renderer.setSize(w, h, false);
+        renderer.render(scene, camera);
       }
     });
     resizeObserver.observe(container);
@@ -742,8 +768,9 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
           const activeNode = medallions[targetIndex];
           if (activeMeta) {
             const pTex = playerTextureByUrl.get(activeMeta.playerVisualUrl) ?? null;
-            if (pTex) {
+            if (pTex && loadedPlayerUrls.has(activeMeta.playerVisualUrl)) {
               playerCardMat.map = pTex;
+              playerCardMat.color.setHex(0xffffff);
               playerCardMat.needsUpdate = true;
             }
             _targetAccentColor.set(activeMeta.accentHex);
@@ -754,7 +781,7 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
             stageCrestMat.map = activeNode.faceTexture;
             stageCrestMat.needsUpdate = true;
           }
-          stageFlipPulse = Math.PI * 2;
+          stageFlipPulse = 0.28;
         }
 
         const desiredOrbitAngle = -((targetIndex / count) * Math.PI * 2);
@@ -763,13 +790,13 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
         while (deltaAngle < -Math.PI) deltaAngle += Math.PI * 2;
         currentOrbitAngle += deltaAngle * (1 - Math.exp(-5.4 * dt));
 
-        // Animate 3D Player Stage turnaround, gentle floating, & pointer parallax
+        // Animate 3D Player Stage gentle front-facing sway, floating, & pointer parallax
         stageFlipPulse = THREE.MathUtils.damp(stageFlipPulse, 0, 7.2, dt);
         const t = now * 0.001;
         playerStage.rotation.y =
           Math.sin(t * 0.85) * 0.14 + stageFlipPulse + pointerNormX * 0.22;
         playerStage.position.y = 0.34 + Math.sin(t * 1.6) * 0.045;
-        const stageScaleTarget = stageFlipPulse > 0.4 ? 0.94 : 1.0;
+        const stageScaleTarget = stageFlipPulse > 0.06 ? 0.94 : 1.0;
         const nextStageScale = THREE.MathUtils.damp(playerStage.scale.x, stageScaleTarget, 8, dt);
         playerStage.scale.setScalar(nextStageScale);
 
@@ -815,7 +842,7 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
     };
 
     if (isSoftwareGl) {
-      animId = window.setTimeout(() => tick(), 16);
+      tick(performance.now());
     } else {
       animId = requestAnimationFrame(tick);
     }
@@ -829,6 +856,7 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
       canvas.removeEventListener('pointerleave', handlePointerLeave);
       canvas.removeEventListener('click', handleClick);
       canvas.removeEventListener('webglcontextlost', onContextLost);
+      canvas.removeEventListener('webglcontextrestored', onContextRestored);
       document.removeEventListener('visibilitychange', handleVisibility);
       resizeObserver.disconnect();
       intersectionObserver.disconnect();
@@ -897,28 +925,28 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
               type="button"
               aria-label="Previous competition"
               onClick={() => stepSpotlight(-1)}
-              className="w-8 h-8 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:opacity-80 cursor-pointer"
+              className="min-w-[44px] min-h-[44px] rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:opacity-80 cursor-pointer"
               style={{ background: 'var(--card-bg)' }}
             >
-              <ChevronLeft className="w-3.5 h-3.5" />
+              <ChevronLeft className="w-4 h-4" />
             </button>
             <button
               type="button"
               aria-label="Next competition"
               onClick={() => stepSpotlight(1)}
-              className="w-8 h-8 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:opacity-80 cursor-pointer"
+              className="min-w-[44px] min-h-[44px] rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:opacity-80 cursor-pointer"
               style={{ background: 'var(--card-bg)' }}
             >
-              <ChevronRight className="w-3.5 h-3.5" />
+              <ChevronRight className="w-4 h-4" />
             </button>
           </div>
         </div>
       </div>
 
-      {/* Three.js Stadium Orbit + Animated 3D Player Stage */}
+      {/* Three.js Stadium Orbit + Animated 3D Player Stage (Locked aspect ratio for identical mobile/desktop framing) */}
       <div
         ref={containerRef}
-        className="relative w-full h-[270px] sm:h-[310px] flex items-center justify-center overflow-hidden"
+        className="relative w-full aspect-[4/3] sm:aspect-[16/10] max-h-[500px] flex items-center justify-center overflow-hidden"
       >
         {fallbackMode ? (
           <div className="p-4 flex items-center justify-center gap-5">
@@ -997,7 +1025,7 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
         </div>
 
         {/* All 12 Competition Selector Buttons with Real Emblems (Borderless) */}
-        <div className="grid grid-cols-4 sm:grid-cols-6 gap-1.5">
+        <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
           {competitions.map((comp, idx) => {
             const isSpotlight = idx === spotlightIndex;
             const isFiltered = selectedCompetitionCode === comp.code;

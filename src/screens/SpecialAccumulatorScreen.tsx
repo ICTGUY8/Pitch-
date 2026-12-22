@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type { MatchPrediction, OddsCombination, PublicDashboardPayload } from '../types/pitch';
 import {
   formatLocalDate,
@@ -36,11 +36,21 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
   onSelectPrediction,
 }) => {
   const [selectedTier, setSelectedTier] = useState<string>('2');
-  const todayLocalStr = getLocalDateKey();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const refreshClock = () => setNowMs(Date.now());
+    const timer = window.setInterval(refreshClock, 60_000);
+    document.addEventListener('visibilitychange', refreshClock);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshClock);
+    };
+  }, []);
+  const todayLocalStr = getLocalDateKey(nowMs);
 
   const priorityPicks = useMemo(() => {
     if (!data) return [];
-    const minKickoffMs = Date.now() - 3 * 3_600_000;
+    const minKickoffMs = nowMs - 3 * 3_600_000;
     return data.predictions
       .filter((p) => {
         if (p.verificationStatus !== 'VERIFIED' || p.settlementStatus !== 'PENDING') return false;
@@ -56,7 +66,7 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
         const marginB = typeof b.thresholdMargin === 'number' ? b.thresholdMargin : 0;
         return marginB - marginA || b.selectedProbability - a.selectedProbability;
       });
-  }, [data]);
+  }, [data, nowMs]);
 
   const predictionById = useMemo(() => {
     const map = new Map<string, MatchPrediction>();
@@ -75,7 +85,7 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
   // Strictly consume server-generated special combinations (zero client-side engine or odds bounds)
   const specialSlips = useMemo<OddsCombination[]>(() => {
     if (!data) return [];
-    const minKickoffMs = Date.now() - 3 * 3_600_000;
+    const minKickoffMs = nowMs - 3 * 3_600_000;
     return data.combinations.filter((c) => {
       if (c.combinationKind !== 'SPECIAL' || c.settlementStatus !== 'PENDING') return false;
       return c.selections.every((s) => {
@@ -83,7 +93,7 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
         return !Number.isFinite(koMs) || koMs >= minKickoffMs;
       });
     });
-  }, [data]);
+  }, [data, nowMs]);
 
   const countByTier = useMemo(() => {
     const counts: Record<string, number> = { '2': 0, '3': 0, '5': 0, '10': 0 };
@@ -299,7 +309,7 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
         </div>
 
         {loading && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-4 2xl:gap-5">
             {Array.from({ length: 2 }).map((_, i) => (
               <div key={i} className="pitch-glass-card rounded-3xl p-5 h-44 pitch-skeleton" />
             ))}
@@ -324,10 +334,10 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
         )}
 
         {!loading && activeSlips.length > 0 && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-5">
             {activeSlips.map((combo, slipIdx) => {
               const jointPct = Math.round(combo.jointProbability * 1000) / 10;
-              const tierLabel = getTierName(combo.targetGroup, 'SPECIAL');
+              const tierLabel = getTierName(combo.targetGroup);
               return (
                 <article
                   key={combo.id}
@@ -441,7 +451,7 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
         </div>
 
         {loading && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
             {Array.from({ length: 4 }).map((_, i) => (
               <MatchCardSkeleton key={i} />
             ))}
@@ -456,7 +466,7 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
         )}
 
         {!loading && priorityPicks.length > 0 && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
             {priorityPicks.map((pred) => {
               const localDay = formatLocalDate(pred.kickoffIso);
               return (

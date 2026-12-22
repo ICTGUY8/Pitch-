@@ -4,10 +4,9 @@ import bgOver25 from '../assets/images/bg_stadium_over25_1797847752348.jpg';
 import bgBtts from '../assets/images/btts_split_strikers_1797550396812.jpg';
 import bgCards from '../assets/images/bg_stadium_cards_1797847752944.jpg';
 import bgSpecial from '../assets/images/bg_stadium_special_1797847752835.jpg';
-import bgMultiPicks from '../assets/images/bg_stadium_multipicks_1797847754373.jpg';
 import bgResults from '../assets/images/bg_stadium_results_1797847753575.jpg';
 
-export type PublicTabId = 'today' | 'over25' | 'btts' | 'cards' | 'special' | 'odds' | 'results';
+export type PublicTabId = 'today' | 'over25' | 'btts' | 'cards' | 'special' | 'results';
 export type BackdropMoodId = PublicTabId | 'admin';
 
 const BACKDROP_BY_TAB: Record<BackdropMoodId, string> = {
@@ -16,7 +15,6 @@ const BACKDROP_BY_TAB: Record<BackdropMoodId, string> = {
   btts: bgBtts,
   cards: bgCards,
   special: bgSpecial,
-  odds: bgMultiPicks,
   results: bgResults,
   admin: bgResults,
 };

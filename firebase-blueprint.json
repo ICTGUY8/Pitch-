@@ -133,6 +133,8 @@
         "playerTeam": { "type": "string", "maxLength": 128 },
         "position": { "type": "string", "maxLength": 64 },
         "confirmedStarter": { "type": "boolean" },
+        "lineupStatus": { "type": "string", "enum": ["CONFIRMED", "PROJECTED"] },
+        "dataBasis": { "type": "string", "maxLength": 64 },
         "refereeName": { "type": "string", "maxLength": 128 },
         "bookingAngle": { "type": "string", "maxLength": 600 },
         "bookingProbability": { "type": "number" },
@@ -172,6 +174,73 @@
         "position",
         "confirmedStarter",
         "bookingAngle",
+        "verificationStatus",
+        "settlementStatus",
+        "ownerUid",
+        "syncedAt",
+        "updatedAt"
+      ]
+    },
+    "PublicAttackerPrediction": {
+      "title": "PublicAttackerPrediction",
+      "description": "Verified key attacking player Score or Assist prediction record synced by the owner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "fixtureId": { "type": "string", "maxLength": 128 },
+        "homeTeam": { "type": "string", "maxLength": 128 },
+        "awayTeam": { "type": "string", "maxLength": 128 },
+        "competition": { "type": "string", "maxLength": 128 },
+        "kickoffIso": { "type": "string", "maxLength": 64 },
+        "matchDateUtc3": { "type": "string", "maxLength": 32 },
+        "playerName": { "type": "string", "maxLength": 128 },
+        "playerTeam": { "type": "string", "maxLength": 128 },
+        "position": { "type": "string", "maxLength": 64 },
+        "attackerRole": { "type": "string", "maxLength": 64 },
+        "marketType": { "type": "string", "enum": ["SCORE_OR_ASSIST"] },
+        "confirmedStarter": { "type": "boolean" },
+        "lineupStatus": { "type": "string", "enum": ["CONFIRMED", "PROJECTED"] },
+        "dataBasis": { "type": "string", "maxLength": 64 },
+        "flairAngle": { "type": "string", "maxLength": 600 },
+        "recentFormSummary": { "type": "string", "maxLength": 240 },
+        "goalAssistProbability": { "type": "number" },
+        "confidenceScore": { "type": "number" },
+        "criticPasses": { "type": "number" },
+        "criticCount": { "type": "number" },
+        "verdictSummary": { "type": "string", "maxLength": 600 },
+        "supportingClaims": { "type": "array" },
+        "contradictingClaims": { "type": "array" },
+        "appliedThreshold": { "type": "number" },
+        "thresholdMargin": { "type": "number" },
+        "isAboveThreshold": { "type": "boolean" },
+        "homeCrestUrl": { "type": "string", "maxLength": 512 },
+        "awayCrestUrl": { "type": "string", "maxLength": 512 },
+        "verificationStatus": { "type": "string", "enum": ["VERIFIED"] },
+        "settlementStatus": {
+          "type": "string",
+          "enum": ["PENDING", "WON", "LOST", "VOID", "POSTPONED", "UNVERIFIED"]
+        },
+        "settledOutcomeType": { "type": "string", "enum": ["GOAL", "ASSIST", "GOAL_AND_ASSIST", "NONE"] },
+        "publishedBeforeKickoff": { "type": "boolean" },
+        "publishedAtIso": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "syncedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": [
+        "id",
+        "fixtureId",
+        "homeTeam",
+        "awayTeam",
+        "competition",
+        "kickoffIso",
+        "playerName",
+        "playerTeam",
+        "position",
+        "marketType",
+        "confirmedStarter",
+        "flairAngle",
         "verificationStatus",
         "settlementStatus",
         "ownerUid",
@@ -230,6 +299,7 @@
         "syncedAtIso": { "type": "string", "maxLength": 64 },
         "predictionsCount": { "type": "number" },
         "cardPredictionsCount": { "type": "number" },
+        "attackerPredictionsCount": { "type": "number" },
         "settledCount": { "type": "number" },
         "combinationsCount": { "type": "number" },
         "ownerUid": { "type": "string", "maxLength": 128 },
@@ -251,6 +321,21 @@
         "ct": { "type": "string" },
         "providerCount": { "type": "number" },
         "customProviderCount": { "type": "number" },
+        "updatedAt": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "syncedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "PostMortemMemory": {
+      "title": "PostMortemMemory",
+      "description": "Owner-only persistent Post-Mortem learning memory, lessons, calibration history, and winning thresholds across all connected AI providers.",
+      "type": "object",
+      "properties": {
+        "version": { "type": "number" },
+        "memoryJson": { "type": "string" },
+        "thresholdsJson": { "type": "string" },
+        "lessonCount": { "type": "number" },
+        "analyzedCount": { "type": "number" },
         "updatedAt": { "type": "string" },
         "ownerUid": { "type": "string" },
         "syncedAt": { "type": "string", "format": "date-time" }
@@ -302,9 +387,13 @@
       "schema": { "$ref": "#/entities/PublicCardPrediction" },
       "description": "Public verified player card predictions."
     },
+    "/public_attacker_predictions/{attackerId}": {
+      "schema": { "$ref": "#/entities/PublicAttackerPrediction" },
+      "description": "Public verified key attacking player Score or Assist predictions."
+    },
     "/public_combinations/{combinationId}": {
       "schema": { "$ref": "#/entities/PublicCombination" },
-      "description": "Public multi-pick selections."
+      "description": "Public Special accumulator slips."
     },
     "/public_metadata/{docId}": {
       "schema": { "$ref": "#/entities/PublicMetadata" },
@@ -313,6 +402,10 @@
     "/owner_vault/{docId}": {
       "schema": { "$ref": "#/entities/OwnerVault" },
       "description": "Owner-only encrypted vault ciphertext."
+    },
+    "/post_mortem_memory/{docId}": {
+      "schema": { "$ref": "#/entities/PostMortemMemory" },
+      "description": "Owner-only persistent Post-Mortem learning memory and calibrated thresholds."
     },
     "/test/{docId}": {
       "schema": { "$ref": "#/entities/ConnectionPing" },

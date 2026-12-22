@@ -162,7 +162,7 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
       )}
 
       {loading && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
           {Array.from({ length: 4 }).map((_, i) => (
             <MatchCardSkeleton key={i} />
           ))}
@@ -203,7 +203,7 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
               </span>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
               {picks.map((pred) => (
                 <MatchCard key={pred.id} prediction={pred} onSelect={onSelectPrediction} />
               ))}
@@ -222,7 +222,7 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
               {upcomingMarketPicks.length} scheduled ahead
             </span>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
             {upcomingMarketPicks.map((pred) => (
               <MatchCard key={pred.id} prediction={pred} onSelect={onSelectPrediction} />
             ))}

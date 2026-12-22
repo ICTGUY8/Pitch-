@@ -12,6 +12,7 @@ import type {
   AgentTaskRecord,
   AiAgentConfig,
   AiModelRecord,
+  AttackerSettlementType,
   CardSettlementType,
   EncryptedVaultEnvelope,
   FootballFixture,
@@ -19,8 +20,11 @@ import type {
   MatchPrediction,
   OddsCombination,
   PipelineSettings,
+  PlayerAttackerPrediction,
   PlayerCardPrediction,
+  PlayerLineupStatus,
   PostMortemLesson,
+  PostMortemProviderContribution,
   PostMortemState,
   ProviderConfig,
   ProviderOptions,
@@ -43,6 +47,7 @@ import {
   fuseFixturesWithStatsAndOdds,
   normalizeTeamName,
   parseIsoEpochOrZero,
+  teamsEquivalent,
 } from './src/engine/fixtureFusion.ts';
 import {
   MAX_PUBLIC_ODDS,
@@ -52,14 +57,30 @@ import {
   scorelineMatrix,
 } from './src/engine/poissonEngine.ts';
 import {
-  generateCombinations,
   generateSpecialCombinations,
 } from './src/engine/oddsCombinationEngine.ts';
+import {
+  buildSafeFootballDataWindow,
+  cleanSecretToken,
+  isSpecialCombination,
+  mergePostMortemLessons,
+  mergePostMortemMemory,
+} from './src/engine/footballDataHelpers.ts';
 import {
   evaluatePerformance,
   settleCombination,
   settlePrediction,
 } from './src/engine/performanceEvaluator.ts';
+import {
+  buildMatchParticipants,
+  classifyAttackerEventOutcome,
+  classifyCardEventOutcome,
+  didPlayerAppearInMatch,
+  isKeyAttackingCandidate,
+  matchPlayerIdentity,
+  normalizePlayerToken,
+  playerMentionedInCorpus,
+} from './src/engine/playerMatching.ts';
 import {
   formatUtc3Date,
   getTodayDateUtc3,
@@ -118,11 +139,13 @@ interface ServerState {
   fixtures: FootballFixture[];
   predictions: MatchPrediction[];
   cardPredictions?: PlayerCardPrediction[];
+  attackerPredictions?: PlayerAttackerPrediction[];
   combinations: OddsCombination[];
   agentTasks: AgentTaskRecord[];
   tavilyCache: Record<string, TavilyCacheEntry>;
   teamCrestCache?: Record<string, string>;
   oddsCacheDateUtc3: string | null;
+  oddsFetchedSportKeysUtc3?: string[];
   yesterdayBackfilledDateUtc3?: string | null;
   weeklyBackfilledThroughUtc3?: string | null;
   postMortem?: PostMortemState;
@@ -148,6 +171,7 @@ interface PermanentLedgerSnapshot {
   teamCrestCache: Record<string, string>;
   predictions: MatchPrediction[];
   cardPredictions?: PlayerCardPrediction[];
+  attackerPredictions?: PlayerAttackerPrediction[];
   combinations: OddsCombination[];
 }
 
@@ -161,8 +185,11 @@ function buildDefaultPostMortemState(): PostMortemState {
     bttsLossWarnings: [],
     cardsWinSignals: [],
     cardsLossWarnings: [],
+    attackerWinSignals: [],
+    attackerLossWarnings: [],
     lessons: [],
     calibrationHistory: [],
+    providerContributions: [],
     lastSummary: null,
   };
 }
@@ -359,14 +386,7 @@ function ensureLedgerDir() {
 }
 
 function cleanSecretStr(raw: string | undefined): string | null {
-  if (!raw) return null;
-  let cleaned = raw.trim().replace(/^['"]+|['"]+$/g, '').trim();
-  cleaned = cleaned
-    .replace(/^(Bearer|X-Auth-Token|x-apisports-key|x-api-key)\s*[:=]?\s*/i, '')
-    .trim()
-    .replace(/^['"]+|['"]+$/g, '')
-    .trim();
-  return cleaned || null;
+  return cleanSecretToken(raw);
 }
 
 function getEnvKeyFlags(): Record<string, boolean> {
@@ -496,9 +516,17 @@ function loadSecrets(): ServerSecrets {
   } catch {
     // regenerate below if corrupt
   }
+  const envSeed =
+    cleanSecretStr(process.env.VAULT_MASTER_KEY) || cleanPasscodeStr(process.env.ADMIN_PASSCODE);
+  const derivedSessionSecret = envSeed
+    ? crypto.createHmac('sha256', envSeed).update('pitchiq:session:v1').digest('hex')
+    : crypto.randomBytes(32).toString('hex');
+  const derivedVaultHex = envSeed
+    ? crypto.createHmac('sha256', envSeed).update('pitchiq:vault:v1').digest('hex')
+    : crypto.randomBytes(32).toString('hex');
   const fresh: ServerSecrets = {
-    sessionSigningSecret: crypto.randomBytes(32).toString('hex'),
-    vaultMasterKeyHex: crypto.randomBytes(32).toString('hex'),
+    sessionSigningSecret: derivedSessionSecret,
+    vaultMasterKeyHex: derivedVaultHex,
     passcodeHash: null,
     passcodeUpdatedAt: null,
     providerKeys: {},
@@ -616,10 +644,21 @@ function resolveProviderEndpoint(provider: ProviderConfig): string {
   return '';
 }
 
-function getProviderSecretKey(provider: ProviderConfig, secrets: ServerSecrets): string | null {
+const providerAuthBackoffUntil = new Map<string, number>();
+
+function getProviderSecretInfo(
+  provider: ProviderConfig,
+  secrets: ServerSecrets
+): { key: string | null; source: 'vault' | 'env' | 'none' } {
   const stored = decryptVaultSecret(provider.id, secrets.providerKeys[provider.id], secrets.vaultMasterKeyHex);
-  if (stored) return stored;
-  return envKeyForProvider(provider);
+  if (stored) return { key: stored, source: 'vault' };
+  const envKey = envKeyForProvider(provider);
+  if (envKey) return { key: envKey, source: 'env' };
+  return { key: null, source: 'none' };
+}
+
+function getProviderSecretKey(provider: ProviderConfig, secrets: ServerSecrets): string | null {
+  return getProviderSecretInfo(provider, secrets).key;
 }
 
 function isBlockedIpAddress(ip: string): boolean {
@@ -763,6 +802,7 @@ function syncProviderKeyMetadata(providers: ProviderConfig[], secrets: ServerSec
         hasKey: Boolean(resolved),
         hasAdminOverride: Boolean(stored),
         hasEnvSecret: Boolean(envK),
+        keySource: stored ? 'vault' : envK ? 'env' : 'none',
         vaultBearerRef,
         maskedKeyHint: stored
           ? maskKeyHint(stored)
@@ -808,10 +848,10 @@ function prioritizePredictionsForPersistence(predictions: MatchPrediction[]): Ma
   const unique = Array.from(byId.values()).sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
   const settledVerified = unique
     .filter((p) => p.verificationStatus === 'VERIFIED' && p.settlementStatus !== 'PENDING')
-    .slice(0, 400);
+    .slice(0, 1200);
   const activePending = unique
     .filter((p) => p.verificationStatus === 'VERIFIED' && p.settlementStatus === 'PENDING')
-    .slice(0, 120);
+    .slice(0, 180);
   const rejected = unique
     .filter((p) => p.verificationStatus !== 'VERIFIED')
     .slice(0, 120);
@@ -980,19 +1020,22 @@ function loadState(secrets: ServerSecrets): ServerState {
           : (raw?.lastScheduledRunDateUtc3 ?? ledger?.lastScheduledRunDateUtc3 ?? null),
         fixtures: loadedFixtures,
         predictions: cleanedPredictions,
-        cardPredictions: [
-          ...(Array.isArray(raw?.cardPredictions) ? raw.cardPredictions : []),
-          ...(Array.isArray(ledger?.cardPredictions)
-            ? ledger.cardPredictions.filter(
-                (lc) => !(Array.isArray(raw?.cardPredictions) && raw.cardPredictions.some((rc) => rc?.id === lc?.id))
-              )
-            : []),
-        ].slice(0, 120),
+        cardPredictions: mergeByIdPreferSettled(
+          Array.isArray(raw?.cardPredictions) ? raw.cardPredictions : [],
+          Array.isArray(ledger?.cardPredictions) ? ledger.cardPredictions : []
+        ).slice(0, 120),
+        attackerPredictions: mergeByIdPreferSettled(
+          Array.isArray(raw?.attackerPredictions) ? raw.attackerPredictions : [],
+          Array.isArray(ledger?.attackerPredictions) ? ledger.attackerPredictions : []
+        ).slice(0, 120),
         combinations: Array.from(comboMap.values()).slice(0, 180),
         agentTasks: Array.isArray(raw?.agentTasks) ? raw.agentTasks.slice(0, 200) : [],
         tavilyCache: raw?.tavilyCache || {},
         teamCrestCache: mergedCrests,
         oddsCacheDateUtc3: raw?.oddsCacheDateUtc3 ?? null,
+        oddsFetchedSportKeysUtc3: Array.isArray(raw?.oddsFetchedSportKeysUtc3)
+          ? raw.oddsFetchedSportKeysUtc3
+          : [],
         yesterdayBackfilledDateUtc3:
           raw?.yesterdayBackfilledDateUtc3 ?? ledger?.yesterdayBackfilledDateUtc3 ?? null,
         weeklyBackfilledThroughUtc3:
@@ -1026,11 +1069,13 @@ function loadState(secrets: ServerSecrets): ServerState {
     fixtures: [],
     predictions: [],
     cardPredictions: [],
+    attackerPredictions: [],
     combinations: [],
     agentTasks: [],
     tavilyCache: {},
     teamCrestCache: {},
     oddsCacheDateUtc3: null,
+    oddsFetchedSportKeysUtc3: [],
     yesterdayBackfilledDateUtc3: null,
     weeklyBackfilledThroughUtc3: null,
     postMortem: buildDefaultPostMortemState(),
@@ -1044,7 +1089,7 @@ function saveState(state: ServerState) {
   ensureLedgerDir();
   const crestEntries = Object.entries(state.teamCrestCache || {}).slice(-600);
   const prioritizedPredictions = prioritizePredictionsForPersistence(state.predictions);
-  const trimmedCombinations = state.combinations.slice(0, 180);
+  const trimmedCombinations = state.combinations.filter(isSpecialCombination).slice(0, 180);
   const trimmedCrests = Object.fromEntries(crestEntries);
   const defaultIds = new Set(buildDefaultProviders(getEnvKeyFlags()).map((d) => d.id));
   const customProviders = state.providers
@@ -1060,9 +1105,10 @@ function saveState(state: ServerState) {
   const trimmed: ServerState = {
     ...state,
     agentTasks: state.agentTasks.slice(0, 200),
-    fixtures: state.fixtures.slice(0, 350),
+    fixtures: state.fixtures.slice(0, 400),
     predictions: prioritizedPredictions,
-    cardPredictions: (state.cardPredictions ?? []).slice(0, 120),
+    cardPredictions: (state.cardPredictions ?? []).slice(0, 300),
+    attackerPredictions: (state.attackerPredictions ?? []).slice(0, 300),
     combinations: trimmedCombinations,
     teamCrestCache: trimmedCrests,
     postMortem: state.postMortem ?? buildDefaultPostMortemState(),
@@ -1093,6 +1139,9 @@ function saveState(state: ServerState) {
     ),
     cardPredictions: (state.cardPredictions ?? [])
       .filter((c) => c.verificationStatus === 'VERIFIED' && c.publishedBeforeKickoff !== false)
+      .slice(0, 120),
+    attackerPredictions: (state.attackerPredictions ?? [])
+      .filter((a) => a.verificationStatus === 'VERIFIED' && a.publishedBeforeKickoff !== false)
       .slice(0, 120),
     combinations: trimmedCombinations,
   };
@@ -1167,8 +1216,12 @@ function cleanPasscodeStr(raw: string | undefined): string | null {
   return trimmed || null;
 }
 
-function getEnvAdminPasscode(): string {
-  return cleanPasscodeStr(process.env.ADMIN_PASSCODE) || 'pitchiq-owner-secret';
+function getEnvAdminPasscode(): string | null {
+  return cleanPasscodeStr(process.env.ADMIN_PASSCODE);
+}
+
+function isAdminPasscodeConfigured(secrets: ServerSecrets): boolean {
+  return Boolean(secrets.passcodeHash || getEnvAdminPasscode());
 }
 
 function hashPasscodeScrypt(passcode: string): string {
@@ -1205,7 +1258,9 @@ function verifyAdminPasscode(candidateRaw: string, secrets: ServerSecrets): bool
   if (secrets.passcodeHash) {
     return verifyScryptHash(candidate, secrets.passcodeHash);
   }
-  return timingSafeStringMatch(candidate, getEnvAdminPasscode());
+  const envCode = getEnvAdminPasscode();
+  if (!envCode) return false;
+  return timingSafeStringMatch(candidate, envCode);
 }
 
 function signSessionToken(signingSecret: string, rememberDevice = false): string {
@@ -1242,10 +1297,96 @@ function parseCookies(req: Request): Record<string, string> {
     if (idx > 0) {
       const k = part.slice(0, idx).trim();
       const v = part.slice(idx + 1).trim();
-      map[k] = decodeURIComponent(v);
+      try {
+        map[k] = decodeURIComponent(v);
+      } catch {
+        // Ignore malformed percent-encoding instead of throwing URIError
+      }
     }
   }
   return map;
+}
+
+function safeJsonParse<T = any>(raw: string): T | null {
+  if (!raw || !raw.trim()) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function extractFirstJsonObject(text: string): string | null {
+  if (!text) return null;
+  const start = text.indexOf('{');
+  if (start < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inString) {
+      if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        return text.slice(start, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+function mergeByIdPreferSettled<
+  T extends { id?: string; settlementStatus?: string; updatedAt?: string; kickoffIso?: string },
+>(primary: T[], secondary: T[]): T[] {
+  const byId = new Map<string, T>();
+  const rank = (item: T) => (item.settlementStatus && item.settlementStatus !== 'PENDING' ? 2 : 1);
+  const ingest = (list: T[]) => {
+    for (const item of list) {
+      if (!item?.id) continue;
+      const prev = byId.get(item.id);
+      if (!prev) {
+        byId.set(item.id, item);
+        continue;
+      }
+      const nextRank = rank(item);
+      const prevRank = rank(prev);
+      if (nextRank > prevRank) {
+        byId.set(item.id, item);
+      } else if (nextRank === prevRank) {
+        const nextTs = item.updatedAt || '';
+        const prevTs = prev.updatedAt || '';
+        if (nextTs > prevTs) byId.set(item.id, item);
+      }
+    }
+  };
+  ingest(primary);
+  ingest(secondary);
+  return Array.from(byId.values()).sort((a, b) =>
+    String(b.kickoffIso || '').localeCompare(String(a.kickoffIso || ''))
+  );
+}
+
+function resolveMatchedFixtureTeam(
+  rawTeam: string,
+  fx: FootballFixture
+): string | null {
+  if (!rawTeam || rawTeam.trim().length < 2) return null;
+  if (teamsEquivalent(rawTeam, fx.homeTeam)) return fx.homeTeam;
+  if (teamsEquivalent(rawTeam, fx.awayTeam)) return fx.awayTeam;
+  return null;
 }
 
 // =========================================================================
@@ -1269,7 +1410,15 @@ async function discoverOpenRouterModels(provider: ProviderConfig, apiKey: string
       errorMessage: `OpenRouter HTTP ${resp.status}: ${bodyStr.slice(0, 160)}`,
     };
   }
-  const json = JSON.parse(bodyStr);
+  const json = safeJsonParse<any>(bodyStr);
+  if (!json) {
+    return {
+      success: false,
+      latencyMs,
+      models: [] as AiModelRecord[],
+      errorMessage: 'OpenRouter returned a non-JSON response.',
+    };
+  }
   const data: any[] = Array.isArray(json?.data) ? json.data : [];
   const now = new Date().toISOString();
   const models: AiModelRecord[] = [];
@@ -1343,45 +1492,15 @@ async function discoverAnthropicModels(provider: ProviderConfig, apiKey: string 
   }
 
   const start = Date.now();
-  // Try OpenAI-compatible Bearer /models first
-  const compatResp = await fetch(`${base}/models`, {
-    headers: { Authorization: `Bearer ${apiKey}` },
-    redirect: 'error',
-    signal: AbortSignal.timeout(15_000),
-  });
-  let latencyMs = Date.now() - start;
-  let body = await compatResp.text();
+  const isOfficialAnthropic = (() => {
+    try {
+      return new URL(base).hostname === 'api.anthropic.com';
+    } catch {
+      return false;
+    }
+  })();
 
-  if (compatResp.ok) {
-    const json = JSON.parse(body);
-    const arr: any[] = Array.isArray(json?.data) ? json.data : [];
-    const now = new Date().toISOString();
-    const models: AiModelRecord[] = arr.slice(0, 35).map((item) => {
-      const id = String(item.id || '');
-      return {
-        id: `${provider.id}_${id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120),
-        providerId: provider.id,
-        providerName: provider.name,
-        modelIdentifier: id,
-        displayName: String(item.display_name || id),
-        freeAvailable: true,
-        selectedForPool: false,
-        contextCapacity: Number(item.context_window || 200_000),
-        supportsReasoning: id.includes('sonnet') || id.includes('opus') || id.includes('r1'),
-        supportsStructuredOutput: true,
-        supportsTools: true,
-        available: true,
-        latencyMs,
-        lastTestedStatus: 'OPENAI_COMPAT_READY',
-        createdAt: now,
-        updatedAt: now,
-      };
-    });
-    return { success: true, latencyMs, models };
-  }
-
-  // Fallback for official api.anthropic.com native /models header format
-  if (new URL(base).hostname === 'api.anthropic.com') {
+  if (isOfficialAnthropic) {
     const nativeResp = await fetch(`${base}/models`, {
       headers: {
         'x-api-key': apiKey,
@@ -1390,10 +1509,18 @@ async function discoverAnthropicModels(provider: ProviderConfig, apiKey: string 
       redirect: 'error',
       signal: AbortSignal.timeout(15_000),
     });
-    latencyMs = Date.now() - start;
-    body = await nativeResp.text();
+    const latencyMs = Date.now() - start;
+    const body = await nativeResp.text();
     if (nativeResp.ok) {
-      const json = JSON.parse(body);
+      const json = safeJsonParse<any>(body);
+      if (!json) {
+        return {
+          success: false,
+          latencyMs,
+          models: [] as AiModelRecord[],
+          errorMessage: 'Anthropic returned a non-JSON model list.',
+        };
+      }
       const arr: any[] = Array.isArray(json?.data) ? json.data : [];
       const now = new Date().toISOString();
       const models: AiModelRecord[] = arr.slice(0, 25).map((item) => {
@@ -1419,6 +1546,57 @@ async function discoverAnthropicModels(provider: ProviderConfig, apiKey: string 
       });
       return { success: true, latencyMs, models };
     }
+    return {
+      success: false,
+      latencyMs,
+      models: [] as AiModelRecord[],
+      errorMessage: `HTTP ${nativeResp.status}: ${body.slice(0, 160)}`,
+    };
+  }
+
+  // OpenAI-compatible Bearer /models for Anthropic-compatible proxies
+  const compatResp = await fetch(`${base}/models`, {
+    headers: { Authorization: `Bearer ${apiKey}` },
+    redirect: 'error',
+    signal: AbortSignal.timeout(15_000),
+  });
+  const latencyMs = Date.now() - start;
+  const body = await compatResp.text();
+
+  if (compatResp.ok) {
+    const json = safeJsonParse<any>(body);
+    if (!json) {
+      return {
+        success: false,
+        latencyMs,
+        models: [] as AiModelRecord[],
+        errorMessage: `${provider.name} returned a non-JSON model list.`,
+      };
+    }
+    const arr: any[] = Array.isArray(json?.data) ? json.data : [];
+    const now = new Date().toISOString();
+    const models: AiModelRecord[] = arr.slice(0, 35).map((item) => {
+      const id = String(item.id || '');
+      return {
+        id: `${provider.id}_${id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120),
+        providerId: provider.id,
+        providerName: provider.name,
+        modelIdentifier: id,
+        displayName: String(item.display_name || id),
+        freeAvailable: true,
+        selectedForPool: false,
+        contextCapacity: Number(item.context_window || 200_000),
+        supportsReasoning: id.includes('sonnet') || id.includes('opus') || id.includes('r1'),
+        supportsStructuredOutput: true,
+        supportsTools: true,
+        available: true,
+        latencyMs,
+        lastTestedStatus: 'OPENAI_COMPAT_READY',
+        createdAt: now,
+        updatedAt: now,
+      };
+    });
+    return { success: true, latencyMs, models };
   }
 
   return {
@@ -1520,7 +1698,15 @@ async function discoverOpenAiCompatModels(provider: ProviderConfig, apiKey: stri
       errorMessage: `${provider.name} HTTP ${resp.status}: ${bodyStr.slice(0, 160)}`,
     };
   }
-  const json = JSON.parse(bodyStr);
+  const json = safeJsonParse<any>(bodyStr);
+  if (!json) {
+    return {
+      success: false,
+      latencyMs,
+      models: [] as AiModelRecord[],
+      errorMessage: `${provider.name} returned a non-JSON model list.`,
+    };
+  }
   const rawArr: any[] = Array.isArray(json?.data) ? json.data : [];
   const arr = rawArr.filter((obj) => {
     const id = String(obj?.id || '');
@@ -1577,6 +1763,7 @@ async function invokeModelText(
       const resp = await ai.models.generateContent({
         model: model.modelIdentifier,
         contents: prompt,
+        config: { maxOutputTokens: maxTokens },
       });
       const text = (resp.text ?? '').trim();
       return { success: text.length > 0, text };
@@ -1594,29 +1781,16 @@ async function invokeModelText(
       }
       const ssrfErr = await assertSafePublicDestination(base);
       if (ssrfErr) return { success: false, text: '', error: ssrfErr };
-      // OpenAI-compatible /chat/completions primary call
-      const compatResp = await fetch(`${base}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: model.modelIdentifier,
-          messages: [{ role: 'user', content: prompt }],
-          max_tokens: maxTokens,
-        }),
-        redirect: 'error',
-        signal: AbortSignal.timeout(22_000),
-      });
-      if (compatResp.ok) {
-        const parsed = await compatResp.json();
-        const txt = (parsed?.choices?.[0]?.message?.content ?? '').trim();
-        return { success: txt.length > 0, text: txt };
-      }
 
-      // Optional native fallback only when targeting official api.anthropic.com
-      if (new URL(base).hostname === 'api.anthropic.com') {
+      const isOfficialAnthropic = (() => {
+        try {
+          return new URL(base).hostname === 'api.anthropic.com';
+        } catch {
+          return false;
+        }
+      })();
+
+      if (isOfficialAnthropic) {
         const nativeResp = await fetch(`${base}/messages`, {
           method: 'POST',
           headers: {
@@ -1634,8 +1808,31 @@ async function invokeModelText(
         });
         const body = await nativeResp.text();
         if (!nativeResp.ok) return { success: false, text: '', error: `HTTP ${nativeResp.status}` };
-        const parsed = JSON.parse(body);
+        const parsed = safeJsonParse<any>(body);
+        if (!parsed) return { success: false, text: '', error: 'Invalid JSON response' };
         const txt = (parsed?.content?.[0]?.text ?? '').trim();
+        return { success: txt.length > 0, text: txt };
+      }
+
+      // OpenAI-compatible /chat/completions call for Anthropic-compatible proxies
+      const compatResp = await fetch(`${base}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: model.modelIdentifier,
+          messages: [{ role: 'user', content: prompt }],
+          max_tokens: maxTokens,
+        }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(22_000),
+      });
+      if (compatResp.ok) {
+        const parsed = safeJsonParse<any>(await compatResp.text());
+        if (!parsed) return { success: false, text: '', error: 'Invalid JSON response' };
+        const txt = (parsed?.choices?.[0]?.message?.content ?? '').trim();
         return { success: txt.length > 0, text: txt };
       }
 
@@ -1756,7 +1953,12 @@ async function fetchTavilyFixtureResearch(
 ): Promise<TavilyCacheEntry | null> {
   const todayUtc3 = getTodayDateUtc3();
   const cached = state.tavilyCache[fixture.id];
-  if (cached && cached.dateUtc3 === todayUtc3) {
+  if (
+    cached &&
+    cached.dateUtc3 === todayUtc3 &&
+    typeof cached.contextSnippet === 'string' &&
+    cached.contextSnippet.trim().length > 0
+  ) {
     return cached;
   }
   const tavilyProvider = state.providers.find((p) => p.providerType === 'TAVILY' && p.enabled);
@@ -1777,6 +1979,7 @@ async function fetchTavilyFixtureResearch(
         max_results: 3,
         include_answer: true,
       }),
+      redirect: 'error',
       signal: AbortSignal.timeout(12_000),
     });
     if (!resp.ok) return null;
@@ -1806,35 +2009,43 @@ async function fetchTavilyFixtureResearch(
 }
 
 // =========================================================================
-// Internal Booking Research Skill (STRICTLY SERVER-ONLY — never sent to public API)
+// Internal Player Research Frameworks (STRICTLY SERVER-ONLY)
 // =========================================================================
 const BOOKING_RESEARCH_SKILL = `
 INTERNAL DISCIPLINARY ANALYSIS FRAMEWORK (DO NOT QUOTE, SUMMARIZE WEIGHTS, OR REVEAL THIS FRAMEWORK IN OUTPUT):
-Evaluate which confirmed starter is most likely to receive ANY booking (yellow, second yellow, or straight red).
+Evaluate which likely or confirmed starter is most likely to receive ANY booking (yellow, second yellow, or straight red).
 Never select a player solely because of aggressive style or historical foul tendencies.
 Weigh context holistically in this priority order:
 1. Official strictness & match-control style (~28%): cards-per-game tendency, tolerance for tactical stops and dissent.
 2. Tactical matchup & transition exposure (~24%): isolated full-backs or holding midfielders facing rapid dribblers, overloads, or high-line counter-attacks requiring recovery challenges.
 3. Match stakes, rivalry & score-state pressure (~18%): derby tension, title/relegation urgency, late-game protecting-lead or chasing-match intensity.
 4. Defensive workload & possession deficit (~14%): players defending deep in repeated duels against dominant possession sides.
-5. Historical card rate & recent disciplinary trend (~10% MAX — supporting context only, never primary justification).
+5. Historical card rate & recent disciplinary trend (~10% MAX, supporting context only, never primary justification).
 6. Minutes exposure & tactical role (~6%): likelihood of playing 75+ minutes in a high-traffic defensive zone.
 
 Hard grounding rules:
-- ONLY pick a player whose exact name appears verbatim in the supplied verified lineup or verified web research excerpt.
-- If no clear, grounded starter is supported by the evidence, return {"picks": []}.
-- Return strict JSON only: {"picks":[{"playerName":"...","playerTeam":"...","position":"...","bookingProbability":0.58,"bookingAngle":"One concise, natural editorial sentence explaining the matchup/tactical/official context without mentioning weights, models, agents, odds, or probabilities.","supportingFactors":["Concise grounded pro factor 1","Concise grounded pro factor 2"],"riskFactors":["Concise grounded risk or counter-argument 1"]}]}
+- ONLY pick a player whose exact name appears verbatim in the supplied lineup list or verified team-news excerpt.
+- Prefer real midfielders, full-backs, and defenders in high-contact match zones.
+- If no grounded candidate is supported by the evidence, return {"picks": []}.
+- Return strict JSON only: {"picks":[{"playerName":"...","playerTeam":"...","position":"...","bookingProbability":0.58,"bookingAngle":"One concise natural sentence explaining the matchup, tactical, and official context without mentioning weights, models, agents, odds, or probabilities.","supportingFactors":["Concise grounded factor 1","Concise grounded factor 2"],"riskFactors":["Concise grounded risk 1"]}]}
 `.trim();
 
-function normalizePlayerToken(name: string): string {
-  return name
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+const ATTACKER_RESEARCH_SKILL = `
+INTERNAL ATTACKING CONTRIBUTION FRAMEWORK (DO NOT QUOTE, SUMMARIZE WEIGHTS, OR REVEAL THIS FRAMEWORK IN OUTPUT):
+Evaluate ONLY KEY MATCHDAY ATTACKING PLAYERS (home or away) who regularly score or assist in these matches (strikers, wingers, attacking midfielders, primary set-piece/penalty creators, or creative box-to-box midfielders with verified goal/assist output).
+Never pick goalkeepers, pure center-backs, or defensive holding midfielders.
+Weigh attacking flair & likelihood to score OR assist holistically:
+1. Current scoring/assist form & direct threat (~30%): recent goal involvements, shot volume, big-chance creation.
+2. Fixture attacking tempo & opponent defensive vulnerability (~24%): home/away goals scored & conceded averages, expected match goals, high-line spaces.
+3. Key attacking role & minutes security (~20%): nailed starter playing 75+ minutes, focal finisher, inverted winger, or primary playmaker on corners/penalties.
+4. Tactical matchup & flair advantage (~16%): 1v1 dribbling mismatch, cutback zones, transition runners exploiting weak flanks.
+5. Home/away venue boost & match stakes (~10%): attacking urgency and team dominance context.
+
+Hard grounding rules:
+- ONLY pick a key attacking player whose exact name appears verbatim in the supplied lineup list or verified team-news excerpt.
+- If no grounded key attacker is supported by the evidence, return {"picks": []}.
+- Return strict JSON only: {"picks":[{"playerName":"...","playerTeam":"...","position":"...","attackerRole":"Striker|Winger|Attacking Midfielder|Playmaker","goalAssistProbability":0.61,"recentFormSummary":"Short grounded note on recent attacking form/role","flairAngle":"One concise natural sentence explaining how this key attacker can score or assist in this match without mentioning weights, models, agents, odds, or probabilities.","supportingFactors":["Concise grounded attacking factor 1","Concise grounded attacking factor 2"],"riskFactors":["Concise grounded risk 1"]}]}
+`.trim();
 
 function scrubPublicBookingAngle(text: string): string {
   return sanitizePublicCopy(text)
@@ -1846,18 +2057,62 @@ function scrubPublicBookingAngle(text: string): string {
     .slice(0, 260);
 }
 
-interface VerifiedLineupContext {
-  refereeName: string | null;
-  players: Array<{ name: string; team: string; position: string; confirmedStarter: boolean }>;
-  evidenceCorpus: string;
-  snippet: string;
+interface VerifiedPlayerEntry {
+  name: string;
+  team: string;
+  position: string;
+  lineupStatus: PlayerLineupStatus;
+  dataBasis: string;
+  goals?: number;
+  assists?: number;
 }
 
-async function fetchVerifiedFixtureBookingContext(
+interface VerifiedFixturePlayerContext {
+  refereeName: string | null;
+  players: VerifiedPlayerEntry[];
+  evidenceCorpus: string;
+  snippet: string;
+  overallStatus: PlayerLineupStatus;
+  primaryBasis: string;
+}
+
+function mapApiFootballPosCode(posCode: string): string {
+  const c = String(posCode || '').toUpperCase();
+  if (c === 'G') return 'Goalkeeper';
+  if (c === 'D') return 'Defender';
+  if (c === 'M') return 'Midfielder';
+  if (c === 'F') return 'Forward';
+  return 'Starter';
+}
+
+function findRecentFinishedLineupFixture(
+  teamName: string,
+  currentFixtureId: string,
+  allFixtures: FootballFixture[]
+): FootballFixture | null {
+  const target = normalizeTeamName(teamName);
+  if (!target) return null;
+  return (
+    allFixtures
+      .filter((f) => {
+        if (f.id === currentFixtureId) return false;
+        if (f.matchStatus !== 'FINISHED') return false;
+        const ext = String(f.externalMatchId || '').trim();
+        if (!/^\d+$/.test(ext)) return false;
+        const h = normalizeTeamName(f.homeTeam);
+        const a = normalizeTeamName(f.awayTeam);
+        return h === target || a === target;
+      })
+      .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))[0] ?? null
+  );
+}
+
+async function fetchVerifiedFixturePlayerContext(
   fixture: FootballFixture,
   state: ServerState,
-  secrets: ServerSecrets
-): Promise<VerifiedLineupContext | null> {
+  secrets: ServerSecrets,
+  recentXiCache: Map<string, VerifiedPlayerEntry[]>
+): Promise<VerifiedFixturePlayerContext | null> {
   const afProvider = state.providers.find((p) => p.providerType === 'API_FOOTBALL' && p.enabled);
   const afKey = afProvider ? getProviderSecretKey(afProvider, secrets) : null;
   const externalId = String(fixture.externalMatchId || '').trim();
@@ -1865,13 +2120,16 @@ async function fetchVerifiedFixtureBookingContext(
     fixture.source.toLowerCase().includes('api-football') || /^\d+$/.test(externalId);
 
   let refereeName: string | null = null;
-  const players: Array<{ name: string; team: string; position: string; confirmedStarter: boolean }> = [];
+  const players: VerifiedPlayerEntry[] = [];
   const evidenceParts: string[] = [];
+  let overallStatus: PlayerLineupStatus = 'PROJECTED';
+  let primaryBasis = 'Matchday Team News';
 
+  // Tier 1: Official fixture referee + confirmed starting XI from API-Football (when posted)
   if (afProvider && afKey && isApiFootballId && /^\d+$/.test(externalId)) {
     const base = afProvider.endpoint.replace(/\/+$/, '');
     const headers = buildApiFootballHeaders(base, afKey);
-    if (getRemainingQuota(state, 'api_football') >= 3 && consumeQuota(state, 'api_football', 1)) {
+    if (getRemainingQuota(state, 'api_football') >= 4 && consumeQuota(state, 'api_football', 1)) {
       try {
         const fxResp = await fetch(`${base}/fixtures?id=${encodeURIComponent(externalId)}`, {
           headers,
@@ -1890,12 +2148,15 @@ async function fetchVerifiedFixtureBookingContext(
       }
     }
 
-    if (getRemainingQuota(state, 'api_football') >= 2 && consumeQuota(state, 'api_football', 1)) {
+    if (getRemainingQuota(state, 'api_football') >= 3 && consumeQuota(state, 'api_football', 1)) {
       try {
-        const luResp = await fetch(`${base}/fixtures/lineups?fixture=${encodeURIComponent(externalId)}`, {
-          headers,
-          signal: AbortSignal.timeout(12_000),
-        });
+        const luResp = await fetch(
+          `${base}/fixtures/lineups?fixture=${encodeURIComponent(externalId)}`,
+          {
+            headers,
+            signal: AbortSignal.timeout(12_000),
+          }
+        );
         if (luResp.ok) {
           const luJson = await luResp.json();
           const teamsArr: any[] = Array.isArray(luJson?.response) ? luJson.response : [];
@@ -1904,22 +2165,22 @@ async function fetchVerifiedFixtureBookingContext(
             const startXI: any[] = Array.isArray(teamBlock?.startXI) ? teamBlock.startXI : [];
             for (const entry of startXI) {
               const pName = String(entry?.player?.name || '').trim();
-              const posCode = String(entry?.player?.pos || '').toUpperCase();
-              const pos =
-                posCode === 'G'
-                  ? 'Goalkeeper'
-                  : posCode === 'D'
-                  ? 'Defender'
-                  : posCode === 'M'
-                  ? 'Midfielder'
-                  : posCode === 'F'
-                  ? 'Forward'
-                  : 'Starter';
+              const pos = mapApiFootballPosCode(String(entry?.player?.pos || ''));
               if (pName && teamName) {
-                players.push({ name: pName, team: teamName, position: pos, confirmedStarter: true });
-                evidenceParts.push(`${pName} (${teamName}, ${pos})`);
+                players.push({
+                  name: pName,
+                  team: teamName,
+                  position: pos,
+                  lineupStatus: 'CONFIRMED',
+                  dataBasis: 'Official Lineup',
+                });
+                evidenceParts.push(`${pName} (${teamName}, ${pos}, CONFIRMED)`);
               }
             }
+          }
+          if (players.length > 0) {
+            overallStatus = 'CONFIRMED';
+            primaryBasis = 'Official Lineup';
           }
         }
       } catch {
@@ -1928,13 +2189,85 @@ async function fetchVerifiedFixtureBookingContext(
     }
   }
 
-  // Optional Tavily web research context when API-Football lineups are not yet posted
+  // Tier 2: Most recent finished match starting XI for home/away club when official XI isn't posted yet
+  if (players.length === 0 && afProvider && afKey) {
+    const base = afProvider.endpoint.replace(/\/+$/, '');
+    const headers = buildApiFootballHeaders(base, afKey);
+    for (const clubName of [fixture.homeTeam, fixture.awayTeam]) {
+      const cacheKey = normalizeTeamName(clubName);
+      if (recentXiCache.has(cacheKey)) {
+        const cached = recentXiCache.get(cacheKey)!;
+        for (const cp of cached) {
+          players.push(cp);
+          evidenceParts.push(`${cp.name} (${cp.team}, ${cp.position}, Recent XI)`);
+        }
+        continue;
+      }
+
+      const prevFx = findRecentFinishedLineupFixture(clubName, fixture.id, state.fixtures);
+      if (!prevFx) continue;
+      if (getRemainingQuota(state, 'api_football') < 6 || !consumeQuota(state, 'api_football', 1)) {
+        break;
+      }
+      try {
+        const luResp = await fetch(
+          `${base}/fixtures/lineups?fixture=${encodeURIComponent(String(prevFx.externalMatchId))}`,
+          {
+            headers,
+            signal: AbortSignal.timeout(12_000),
+          }
+        );
+        if (!luResp.ok) continue;
+        const luJson = await luResp.json();
+        const teamsArr: any[] = Array.isArray(luJson?.response) ? luJson.response : [];
+        const matchedBlock = teamsArr.find(
+          (tb) => normalizeTeamName(String(tb?.team?.name || '')) === cacheKey
+        );
+        const extracted: VerifiedPlayerEntry[] = [];
+        for (const entry of Array.isArray(matchedBlock?.startXI) ? matchedBlock.startXI : []) {
+          const pName = String(entry?.player?.name || '').trim();
+          const pos = mapApiFootballPosCode(String(entry?.player?.pos || ''));
+          if (pName) {
+            extracted.push({
+              name: pName,
+              team: clubName,
+              position: pos,
+              lineupStatus: 'PROJECTED',
+              dataBasis: 'Recent Starting XI',
+            });
+          }
+        }
+        if (extracted.length > 0) {
+          recentXiCache.set(cacheKey, extracted);
+          for (const ep of extracted) {
+            players.push(ep);
+            evidenceParts.push(`${ep.name} (${ep.team}, ${ep.position}, Recent XI)`);
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+    if (players.length > 0) {
+      overallStatus = 'PROJECTED';
+      primaryBasis = 'Recent Starting XI';
+    }
+  }
+
+  // Tier 3: Reuse existing fixture Tavily cache + fetch targeted team-news research for projected XI, key attackers & referee
   let snippet = '';
+  const cachedTavily = state.tavilyCache[fixture.id];
+  if (cachedTavily?.contextSnippet && cachedTavily.contextSnippet.length >= 60) {
+    snippet = cachedTavily.contextSnippet;
+    evidenceParts.push(snippet);
+  }
+
   const tavilyProvider = state.providers.find((p) => p.providerType === 'TAVILY' && p.enabled);
   const tavilyKey = tavilyProvider ? getProviderSecretKey(tavilyProvider, secrets) : null;
-  if (tavilyProvider && tavilyKey && (players.length === 0 || !refereeName) && consumeQuota(state, 'tavily', 1)) {
+  const needsWebResearch = overallStatus !== 'CONFIRMED' || !refereeName || snippet.length < 160;
+  if (tavilyProvider && tavilyKey && needsWebResearch && consumeQuota(state, 'tavily', 1)) {
     try {
-      const query = `${fixture.homeTeam} vs ${fixture.awayTeam} ${fixture.competition} confirmed starting lineup referee preview`;
+      const query = `${fixture.homeTeam} vs ${fixture.awayTeam} ${fixture.competition} predicted starting lineup key attackers top scorers referee preview`;
       const resp = await fetch('https://api.tavily.com/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1942,7 +2275,7 @@ async function fetchVerifiedFixtureBookingContext(
           api_key: tavilyKey,
           query,
           search_depth: 'basic',
-          max_results: 3,
+          max_results: 4,
           include_answer: true,
         }),
         signal: AbortSignal.timeout(12_000),
@@ -1956,9 +2289,9 @@ async function fetchVerifiedFixtureBookingContext(
           .join(' ')
           .replace(/\s+/g, ' ')
           .trim()
-          .slice(0, 1400);
+          .slice(0, 1800);
         if (combined.length > 60) {
-          snippet = combined;
+          snippet = snippet ? `${snippet} ${combined}`.slice(0, 2000) : combined;
           evidenceParts.push(combined);
         }
       }
@@ -1967,8 +2300,8 @@ async function fetchVerifiedFixtureBookingContext(
     }
   }
 
-  // Strict verified-only gate: if neither API-Football lineups nor substantive Tavily lineup research exists, hide picks
-  if (players.length === 0 && snippet.length < 120) {
+  // Strict real-data gate: only skip when neither roster/lineup players nor substantive team-news exist
+  if (players.length === 0 && snippet.length < 80) {
     return null;
   }
 
@@ -1977,17 +2310,45 @@ async function fetchVerifiedFixtureBookingContext(
     players,
     evidenceCorpus: evidenceParts.join('\n'),
     snippet,
+    overallStatus,
+    primaryBasis: players.length > 0 ? primaryBasis : 'Matchday Team News',
   };
 }
 
-async function runPlayerCardsPipeline(
+function selectPlayerPipelineFixtures(fixtures: FootballFixture[], nowMs: number): FootballFixture[] {
+  return fixtures
+    .filter((f) => {
+      const koMs = parseIsoEpochOrZero(f.kickoffIso);
+      return f.matchStatus === 'SCHEDULED' && (koMs === 0 || koMs > nowMs + 5 * 60_000);
+    })
+    .sort((a, b) => {
+      const koA = parseIsoEpochOrZero(a.kickoffIso);
+      const koB = parseIsoEpochOrZero(b.kickoffIso);
+      const imminentA = koA > 0 && koA - nowMs <= 2 * 3_600_000 ? 1 : 0;
+      const imminentB = koB > 0 && koB - nowMs <= 2 * 3_600_000 ? 1 : 0;
+      if (imminentB !== imminentA) return imminentB - imminentA;
+      const tierDiff = leaguePriorityScore(b.competition) - leaguePriorityScore(a.competition);
+      if (Math.abs(tierDiff) >= 15) return tierDiff;
+      if (koA > 0 && koB > 0 && koA !== koB) return koA - koB;
+      return tierDiff;
+    })
+    .slice(0, 12);
+}
+
+async function runPlayerMarketsPipeline(
   state: ServerState,
   secrets: ServerSecrets,
   fixtures: FootballFixture[]
 ): Promise<{
-  records: PlayerCardPrediction[];
-  verifiedCount: number;
-  rejectedCount: number;
+  cardRecords: PlayerCardPrediction[];
+  cardVerifiedCount: number;
+  cardRejectedCount: number;
+  attackerRecords: PlayerAttackerPrediction[];
+  attackerVerifiedCount: number;
+  attackerRejectedCount: number;
+  fixturesWithContext: number;
+  skippedNoContext: number;
+  errorNote: string | null;
 }> {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -1998,330 +2359,746 @@ async function runPlayerCardsPipeline(
   const specialist =
     state.agents.find((a) => a.roleGroup === 'SPECIALIST' && a.enabled) || researcher;
   const critics = state.agents.filter((a) => a.roleGroup === 'CRITIC');
-  if (!researcher) return { records: [], verifiedCount: 0, rejectedCount: 0 };
 
-  const cardsThreshold = Math.min(0.8, Math.max(0.45, state.settings.cardsThreshold ?? 0.52));
+  if (!researcher) {
+    return {
+      cardRecords: [],
+      cardVerifiedCount: 0,
+      cardRejectedCount: 0,
+      attackerRecords: [],
+      attackerVerifiedCount: 0,
+      attackerRejectedCount: 0,
+      fixturesWithContext: 0,
+      skippedNoContext: fixtures.length,
+      errorNote: 'No enabled research agent configured for player markets.',
+    };
+  }
+
+  const cardsThreshold = Math.min(0.75, Math.max(0.45, state.settings.cardsThreshold ?? 0.5));
+  const attackerThreshold = Math.min(0.78, Math.max(0.44, state.settings.attackerThreshold ?? 0.5));
   const pmState = state.postMortem ?? buildDefaultPostMortemState();
-  const winLessons = pmState.cardsWinSignals ?? [];
-  const lossLessons = pmState.cardsLossWarnings ?? [];
-  const lessonHint =
-    winLessons.length > 0 || lossLessons.length > 0
-      ? `\nApply prior booking audit lessons — repeat wins: ${winLessons.slice(0, 2).join('; ') || 'none'}. Avoid traps: ${lossLessons.slice(0, 2).join('; ') || 'none'}.`
+
+  const cardWinLessons = pmState.cardsWinSignals ?? [];
+  const cardLossLessons = pmState.cardsLossWarnings ?? [];
+  const cardLessonHint =
+    cardWinLessons.length > 0 || cardLossLessons.length > 0
+      ? `\nApply prior booking lessons, repeat wins: ${cardWinLessons.slice(0, 2).join('; ') || 'none'}. Avoid traps: ${cardLossLessons.slice(0, 2).join('; ') || 'none'}.`
       : '';
 
-  const upcoming = fixtures
-    .filter((f) => {
-      const koMs = parseIsoEpochOrZero(f.kickoffIso);
-      return f.matchStatus === 'SCHEDULED' && (koMs === 0 || koMs > nowMs + 5 * 60_000);
-    })
-    .sort((a, b) => leaguePriorityScore(b.competition) - leaguePriorityScore(a.competition))
-    .slice(0, 6);
+  const attWinLessons = pmState.attackerWinSignals ?? [];
+  const attLossLessons = pmState.attackerLossWarnings ?? [];
+  const attLessonHint =
+    attWinLessons.length > 0 || attLossLessons.length > 0
+      ? `\nApply prior attacking lessons, repeat wins: ${attWinLessons.slice(0, 2).join('; ') || 'none'}. Avoid traps: ${attLossLessons.slice(0, 2).join('; ') || 'none'}.`
+      : '';
 
-  const records: PlayerCardPrediction[] = [];
-  let verifiedCount = 0;
-  let rejectedCount = 0;
-  const existingById = new Map<string, PlayerCardPrediction>(
+  const upcoming = selectPlayerPipelineFixtures(fixtures, nowMs);
+  const recentXiCache = new Map<string, VerifiedPlayerEntry[]>();
+
+  const existingCardsById = new Map<string, PlayerCardPrediction>(
     (state.cardPredictions ?? []).map((c) => [c.id, c])
   );
+  const existingAttackersById = new Map<string, PlayerAttackerPrediction>(
+    (state.attackerPredictions ?? []).map((a) => [a.id, a])
+  );
+
+  const cardRecords: PlayerCardPrediction[] = [];
+  const attackerRecords: PlayerAttackerPrediction[] = [];
+  let cardVerifiedCount = 0;
+  let cardRejectedCount = 0;
+  let attackerVerifiedCount = 0;
+  let attackerRejectedCount = 0;
+  let fixturesWithContext = 0;
+  let skippedNoContext = 0;
+  let errorNote: string | null = null;
 
   for (const fx of upcoming) {
-    const context = await fetchVerifiedFixtureBookingContext(fx, state, secrets);
-    if (!context) continue;
+    let context: VerifiedFixturePlayerContext | null = null;
+    try {
+      context = await fetchVerifiedFixturePlayerContext(fx, state, secrets, recentXiCache);
+    } catch (err) {
+      errorNote = err instanceof Error ? err.message.slice(0, 120) : 'Player context lookup failed.';
+      continue;
+    }
+    if (!context) {
+      skippedNoContext++;
+      continue;
+    }
+    fixturesWithContext++;
 
     const lineupText =
       context.players.length > 0
         ? context.players
-            .slice(0, 22)
-            .map((p) => `- ${p.name} (${p.team}, ${p.position})`)
+            .slice(0, 24)
+            .map((p) => `- ${p.name} (${p.team}, ${p.position}, ${p.lineupStatus})`)
             .join('\n')
-        : 'No official API lineup yet — rely strictly on named confirmed starters in the research excerpt below.';
+        : 'Official API starting XI not yet published. Ground every pick strictly in named real starters/key players in the verified team-news excerpt below.';
 
-    // Stage 1: Coordinator + Researcher draft grounded starter candidates
-    const draftPrompt = `${BOOKING_RESEARCH_SKILL}
+    // ---------------- A) TO BE CARDED ----------------
+    const cardDraftPrompt = `${BOOKING_RESEARCH_SKILL}
 
 MATCH: ${fx.homeTeam} vs ${fx.awayTeam} (${fx.competition})
-REFEREE: ${context.refereeName || 'Not yet officially confirmed'}
+LINEUP STATUS: ${context.overallStatus} (${context.primaryBasis})
+REFEREE: ${context.refereeName || 'To be confirmed closer to kickoff'}
 HOME FORM: ${fx.homeForm || 'N/A'} | AWAY FORM: ${fx.awayForm || 'N/A'}
-VERIFIED STARTING LINEUP:
+HOME AVG GOALS SCORED/CONCEDED: ${fx.homeAvgGoalsScored.toFixed(2)} / ${fx.homeAvgGoalsConceded.toFixed(2)}
+AWAY AVG GOALS SCORED/CONCEDED: ${fx.awayAvgGoalsScored.toFixed(2)} / ${fx.awayAvgGoalsConceded.toFixed(2)}
+VERIFIED / RECENT LINEUP:
 ${lineupText}
-${context.snippet ? `\nVERIFIED WEB RESEARCH EXCERPT:\n${context.snippet}` : ''}${lessonHint}
+${context.snippet ? `\nVERIFIED TEAM-NEWS EXCERPT:\n${context.snippet}` : ''}${cardLessonHint}
 
-Return 0 to 2 strictly verified starter picks in JSON format.`;
+Return 0 to 2 grounded player booking picks in JSON format.`;
 
-    const aiRes = await runAgentWithFallback(researcher, draftPrompt, state, secrets);
-    if (!aiRes.text) continue;
+    const cardAiRes = await runAgentWithFallback(researcher, cardDraftPrompt, state, secrets);
+    const cardJsonStr = extractFirstJsonObject(cardAiRes.text || '');
+    if (cardJsonStr) {
+      try {
+        const parsed = JSON.parse(cardJsonStr) as {
+          picks?: Array<{
+            playerName?: string;
+            playerTeam?: string;
+            position?: string;
+            bookingProbability?: number;
+            bookingAngle?: string;
+            supportingFactors?: string[];
+            riskFactors?: string[];
+          }>;
+        };
+        const picks = Array.isArray(parsed?.picks) ? parsed.picks.slice(0, 2) : [];
 
-    const jsonMatch = aiRes.text.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) continue;
-    let parsed: {
-      picks?: Array<{
-        playerName?: string;
-        playerTeam?: string;
-        position?: string;
-        bookingProbability?: number;
-        bookingAngle?: string;
-        supportingFactors?: string[];
-        riskFactors?: string[];
-      }>;
-    };
-    try {
-      parsed = JSON.parse(jsonMatch[0]);
-    } catch {
-      continue;
-    }
+        for (const pick of picks) {
+          const playerName = String(pick?.playerName || '').trim().slice(0, 80);
+          const rawTeam = String(pick?.playerTeam || '').trim().slice(0, 80);
+          const position = String(pick?.position || 'Midfielder').trim().slice(0, 40) || 'Midfielder';
+          const angle = scrubPublicBookingAngle(String(pick?.bookingAngle || ''));
+          if (playerName.length < 3 || angle.length < 18) continue;
 
-    const corpusNorm = normalizePlayerToken(context.evidenceCorpus);
-    const picks = Array.isArray(parsed?.picks) ? parsed.picks.slice(0, 2) : [];
+          const lineupMatch = context.players.find((lp) =>
+            matchPlayerIdentity(lp.name, lp.team, playerName, rawTeam || undefined)
+          );
+          const verifiedInSnippet = playerMentionedInCorpus(playerName, context.evidenceCorpus);
+          if (!lineupMatch && !verifiedInSnippet) continue;
 
-    for (const pick of picks) {
-      const playerName = String(pick?.playerName || '').trim().slice(0, 80);
-      const rawTeam = String(pick?.playerTeam || '').trim().slice(0, 80);
-      const position = String(pick?.position || 'Midfielder').trim().slice(0, 40) || 'Midfielder';
-      const angle = scrubPublicBookingAngle(String(pick?.bookingAngle || ''));
-      if (playerName.length < 3 || angle.length < 18) continue;
+          const finalName = lineupMatch?.name || playerName;
+          const finalTeam = lineupMatch?.team || resolveMatchedFixtureTeam(rawTeam, fx);
+          if (!finalTeam) continue;
+          const finalPos = lineupMatch?.position || position;
+          const lineupStatus: PlayerLineupStatus =
+            lineupMatch?.lineupStatus === 'CONFIRMED' ? 'CONFIRMED' : 'PROJECTED';
+          const dataBasis = lineupMatch?.dataBasis || 'Matchday Team News';
 
-      const playerNorm = normalizePlayerToken(playerName);
-      const lineupMatch = context.players.find(
-        (lp) =>
-          normalizePlayerToken(lp.name) === playerNorm ||
-          (playerNorm.length >= 5 && normalizePlayerToken(lp.name).includes(playerNorm))
-      );
+          const slug = normalizePlayerToken(`${fx.id}_${finalName}`).replace(/\s+/g, '_').slice(0, 96);
+          const id = `card_${slug}`;
+          const existing = existingCardsById.get(id);
+          if (existing && existing.settlementStatus !== 'PENDING') continue;
 
-      // Hard anti-hallucination guard: player MUST appear verbatim in verified lineup or web excerpt
-      const verifiedInSnippet = playerNorm.length >= 5 && corpusNorm.includes(playerNorm);
-      if (!lineupMatch && !verifiedInSnippet) continue;
+          const rawProb =
+            typeof pick?.bookingProbability === 'number' && Number.isFinite(pick.bookingProbability)
+              ? pick.bookingProbability
+              : lineupStatus === 'CONFIRMED' && context.refereeName
+                ? 0.59
+                : lineupStatus === 'CONFIRMED' || context.refereeName
+                  ? 0.55
+                  : 0.52;
+          const bookingProbability = Number(Math.min(0.84, Math.max(0.4, rawProb)).toFixed(4));
 
-      const finalName = lineupMatch?.name || playerName;
-      const finalTeam = lineupMatch?.team || (rawTeam.length >= 2 ? rawTeam : fx.homeTeam);
-      const finalPos = lineupMatch?.position || position;
-      const slug = normalizePlayerToken(`${fx.id}_${finalName}`).replace(/\s+/g, '_').slice(0, 96);
-      const id = `card_${slug}`;
-      const existing = existingById.get(id);
-      if (existing && existing.settlementStatus !== 'PENDING') continue;
-
-      // Grounded holistic probability estimate (bounded, never aggression-only)
-      const rawProb =
-        typeof pick?.bookingProbability === 'number' && Number.isFinite(pick.bookingProbability)
-          ? pick.bookingProbability
-          : context.refereeName && lineupMatch
-            ? 0.59
-            : lineupMatch || context.refereeName
-              ? 0.55
-              : 0.5;
-      const bookingProbability = Number(Math.min(0.84, Math.max(0.4, rawProb)).toFixed(4));
-
-      const supportingClaims: SourcedClaim[] = [];
-      const contradictingClaims: SourcedClaim[] = [];
-
-      if (lineupMatch) {
-        supportingClaims.push({
-          claim: `${finalName} confirmed in the starting lineup (${finalPos}).`,
-          source: 'Verified Lineup',
-        });
-      } else {
-        supportingClaims.push({
-          claim: `${finalName} named as expected starter in matchday team-news reporting.`,
-          source: 'Verified Team News',
-        });
-      }
-      if (context.refereeName) {
-        supportingClaims.push({
-          claim: `Match official ${context.refereeName} confirmed for this fixture.`,
-          source: 'Official Assignment',
-        });
-      }
-      if (Array.isArray(pick?.supportingFactors)) {
-        for (const sf of pick.supportingFactors.slice(0, 3)) {
-          const clean = scrubPublicBookingAngle(String(sf || ''));
-          if (clean.length >= 10) {
-            supportingClaims.push({ claim: clean, source: 'Match Context' });
-          }
-        }
-      }
-      if (Array.isArray(pick?.riskFactors)) {
-        for (const rf of pick.riskFactors.slice(0, 2)) {
-          const clean = scrubPublicBookingAngle(String(rf || ''));
-          if (clean.length >= 10) {
-            contradictingClaims.push({ claim: clean, source: 'Pre-Check Risk' });
-          }
-        }
-      }
-
-      // Stage 2: Specialist Booking Review (with post-mortem lessons injected)
-      if (specialist?.enabled) {
-        const specPrompt =
-          `Provide 1 concise, neutral sentence assessing why ${finalName} (${finalTeam}, ${finalPos}) in ${fx.homeTeam} vs ${fx.awayTeam} ` +
-          `carries booking exposure based ONLY on officiating, tactical matchup, stakes, defensive workload, and starter minutes (never foul/aggression reputation alone). ` +
-          `Referee: ${context.refereeName || 'Not yet confirmed'}. Context: ${angle}.${lessonHint} Never mention weights, models, odds, or guaranteed outcomes.`;
-        const specRes = await runAgentWithFallback(specialist, specPrompt, state, secrets);
-        const cleanSpec = scrubPublicBookingAngle(specRes.text || '');
-        if (cleanSpec.length >= 16) {
-          supportingClaims.push({
-            claim: cleanSpec.slice(0, 200),
-            source: 'Tactical Review',
-          });
-        }
-      }
-
-      // Stage 3: 10 Adversarial Critic Challenges (same rigor & quota rhythm as goals)
-      let criticPasses = 0;
-      const criticTotal = 10;
-      const hasStrongContext = Boolean(lineupMatch && context.refereeName);
-      const isAggressionOnly =
-        /\b(aggressive|hot-head|dirty|reckless|foul merchant|always fouled|always fouls)\b/i.test(
-          angle
-        ) && !/\b(referee|official|transition|duel|midfield|full-back|counter|stakes|derby|workload|possession|defend|tactical|minutes)\b/i.test(angle);
-
-      const criticAngles = [
-        'referee assignment confirmation & whistle consistency',
-        'tactical matchup & wide/central transition exposure',
-        'match stakes, rivalry intensity & score-state pressure',
-        'defensive workload & possession-deficit duel volume',
-        'anti-aggression-only check (must rest on holistic match context, not foul reputation alone)',
-        'rotation, early-substitution & minutes-security risk',
-        'card accumulation / suspension caution-avoidance bias',
-        'positional discipline vs tactical role shift',
-        'verified lineup & research source reliability',
-        'threshold edge & variance control vs prior booking loss warnings',
-      ];
-
-      let liveCriticCalls = 0;
-      let liveCriticConcerns = 0;
-
-      for (let i = 0; i < criticTotal; i++) {
-        const criticAgent = critics[i % Math.max(1, critics.length)] || coordinator;
-        const criticPrompt =
-          `Stress-test ${finalName} (${finalTeam}, ${finalPos}) to receive any card (yellow/second yellow/red) in ${fx.homeTeam} vs ${fx.awayTeam} strictly on: ${criticAngles[i]}. ` +
-          `Referee: ${context.refereeName || 'Not yet confirmed'}. Angle: ${angle}.` +
-          `${lossLessons.length > 0 ? ` Check against prior loss warning: ${lossLessons[0]}.` : ''} ` +
-          `Start reply with PASS or CONCERN followed by 1 factual, neutral sentence without mentioning weights, models, odds, or guarantees.`;
-
-        const cRes =
-          criticAgent?.enabled && i < 4
-            ? await runAgentWithFallback(criticAgent, criticPrompt, state, secrets)
-            : { text: '', modelUsed: 'Booking Stress-Test', usedFallback: true };
-
-        // Independent heuristic checks (each tests a distinct signal instead of duplicating threshold)
-        let heuristicPass = false;
-        if (i === 0) heuristicPass = Boolean(context.refereeName);
-        else if (i === 1) heuristicPass = /\b(full-?back|wing|midfield|transition|counter|duel|overload|press)\b/i.test(angle);
-        else if (i === 2) heuristicPass = /\b(derby|rival|stakes|title|relegation|pressure|final|chase|protect)\b/i.test(angle) || bookingProbability >= cardsThreshold + 0.03;
-        else if (i === 3) heuristicPass = /\b(workload|possession|defend|deep|duels|box|recovery|block)\b/i.test(angle) || bookingProbability >= cardsThreshold;
-        else if (i === 4) heuristicPass = !isAggressionOnly;
-        else if (i === 5) heuristicPass = Boolean(lineupMatch) && /\b(midfield|defender|back|starter|minutes|90)\b/i.test(`${finalPos} ${angle}`);
-        else if (i === 6) heuristicPass = !/\b(one yellow away|suspension risk|cautious to avoid)\b/i.test(angle);
-        else if (i === 7) heuristicPass = Boolean(lineupMatch) && finalPos.length >= 3;
-        else if (i === 8) heuristicPass = Boolean(lineupMatch || verifiedInSnippet);
-        else if (i === 9) heuristicPass = bookingProbability >= cardsThreshold && hasStrongContext;
-
-        const concernMatch = /^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)\b/i.test(cRes.text);
-        const passMatch = /^\s*[*#-]*\s*(PASS|APPROVE|VERIFIED)\b/i.test(cRes.text);
-        if (cRes.text && !cRes.usedFallback) {
-          liveCriticCalls++;
-          if (concernMatch) liveCriticConcerns++;
-        }
-        const passed = cRes.text ? passMatch || (!concernMatch && heuristicPass) : heuristicPass;
-
-        if (passed) {
-          criticPasses++;
-        } else {
-          const cleanConcern = cRes.text
-            ? scrubPublicBookingAngle(
-                cRes.text.replace(/^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)[:\s*-]*/i, '')
-              )
-            : i === 0 && !context.refereeName
-              ? 'Official referee assignment is not yet confirmed.'
-              : i === 4 && isAggressionOnly
-                ? 'Angle leaned too heavily on temperament rather than match context.'
-                : i === 9 && bookingProbability < cardsThreshold
-                  ? 'Projected booking likelihood sits below the active threshold.'
-                  : '';
-          if (cleanConcern.length >= 12) {
+          const supportingClaims: SourcedClaim[] = [
+            {
+              claim:
+                lineupStatus === 'CONFIRMED'
+                  ? `${finalName} confirmed in the official starting lineup (${finalPos}).`
+                  : `${finalName} projected starter via ${dataBasis.toLowerCase()} (${finalPos}).`,
+              source: lineupStatus === 'CONFIRMED' ? 'Official Lineup' : dataBasis,
+            },
+          ];
+          const contradictingClaims: SourcedClaim[] = [];
+          if (context.refereeName) {
+            supportingClaims.push({
+              claim: `Match official ${context.refereeName} confirmed for this fixture.`,
+              source: 'Official Assignment',
+            });
+          } else {
             contradictingClaims.push({
-              claim: cleanConcern.slice(0, 180),
-              source: `Risk Check ${i + 1}`,
+              claim: 'Official referee assignment is still pending closer to kickoff.',
+              source: 'Lineup Window Note',
             });
           }
+          if (lineupStatus === 'PROJECTED') {
+            contradictingClaims.push({
+              claim: 'Will automatically verify against the official starting XI before kickoff.',
+              source: 'Lineup Status',
+            });
+          }
+          if (Array.isArray(pick?.supportingFactors)) {
+            for (const sf of pick.supportingFactors.slice(0, 3)) {
+              const clean = scrubPublicBookingAngle(String(sf || ''));
+              if (clean.length >= 10) supportingClaims.push({ claim: clean, source: 'Match Context' });
+            }
+          }
+          if (Array.isArray(pick?.riskFactors)) {
+            for (const rf of pick.riskFactors.slice(0, 2)) {
+              const clean = scrubPublicBookingAngle(String(rf || ''));
+              if (clean.length >= 10) contradictingClaims.push({ claim: clean, source: 'Pre-Check Risk' });
+            }
+          }
+
+          if (specialist?.enabled) {
+            const specPrompt =
+              `Provide 1 concise, neutral sentence assessing why ${finalName} (${finalTeam}, ${finalPos}) in ${fx.homeTeam} vs ${fx.awayTeam} ` +
+              `carries booking exposure based ONLY on officiating, tactical matchup, stakes, defensive workload, and starter minutes. ` +
+              `Referee: ${context.refereeName || 'Not yet posted'}. Context: ${angle}.${cardLessonHint} Never mention weights, models, odds, or guaranteed outcomes.`;
+            const specRes = await runAgentWithFallback(specialist, specPrompt, state, secrets);
+            const cleanSpec = scrubPublicBookingAngle(specRes.text || '');
+            if (cleanSpec.length >= 16) {
+              supportingClaims.push({ claim: cleanSpec.slice(0, 200), source: 'Tactical Review' });
+            }
+          }
+
+          const criticTotal = 10;
+          let criticPasses = 0;
+          const isAggressionOnly =
+            /\b(aggressive|hot-head|dirty|reckless|foul merchant|always fouled|always fouls)\b/i.test(angle) &&
+            !/\b(referee|official|transition|duel|midfield|full-?back|counter|stakes|derby|workload|possession|defend|tactical|minutes|wing|press|recovery)\b/i.test(angle);
+
+          const criticAngles = [
+            'official assignment or match-tempo whistle expectation',
+            'tactical matchup and wide/central transition exposure',
+            'match stakes, rivalry intensity and score-state pressure',
+            'defensive workload and possession-deficit duel volume',
+            'holistic match context check (not foul reputation alone)',
+            'rotation, substitution and starter minutes security',
+            'card accumulation or caution-avoidance risk',
+            'positional discipline versus tactical role demand',
+            'real-data roster and team-news source reliability',
+            'threshold edge and variance control versus prior booking warnings',
+          ];
+
+          let liveCriticCalls = 0;
+          let liveCriticConcerns = 0;
+          for (let i = 0; i < criticTotal; i++) {
+            const criticAgent = critics[i % Math.max(1, critics.length)] || coordinator;
+            const cRes =
+              criticAgent?.enabled && i < 3
+                ? await runAgentWithFallback(
+                    criticAgent,
+                    `Stress-test ${finalName} (${finalTeam}, ${finalPos}) to receive any card in ${fx.homeTeam} vs ${fx.awayTeam} strictly on: ${criticAngles[i]}. Angle: ${angle}. Reply starting with PASS or CONCERN and 1 neutral sentence.`,
+                    state,
+                    secrets
+                  )
+                : { text: '', modelUsed: 'Booking Stress-Test', usedFallback: true };
+
+            // Pre-lineup balanced checks: reward verified real data without auto-failing solely because official XI/referee posts late
+            let heuristicPass = false;
+            if (i === 0) heuristicPass = Boolean(context.refereeName) || fx.leagueAvgGoals >= 2.2;
+            else if (i === 1)
+              heuristicPass = /\b(full-?back|wing|midfield|transition|counter|duel|overload|press|defend|recovery|center-?back)\b/i.test(
+                `${finalPos} ${angle}`
+              );
+            else if (i === 2)
+              heuristicPass =
+                /\b(derby|rival|stakes|title|relegation|pressure|final|chase|protect|tempo|intensity|cup|europe)\b/i.test(angle) ||
+                bookingProbability >= cardsThreshold;
+            else if (i === 3)
+              heuristicPass =
+                /\b(workload|possession|defend|deep|duels|box|recovery|block|battle|midfield|tackle)\b/i.test(
+                  `${finalPos} ${angle}`
+                ) || bookingProbability >= cardsThreshold;
+            else if (i === 4) heuristicPass = !isAggressionOnly;
+            else if (i === 5)
+              heuristicPass =
+                Boolean(lineupMatch || verifiedInSnippet) &&
+                !/\b(goalkeeper|keeper|gk)\b/i.test(finalPos);
+            else if (i === 6)
+              heuristicPass = !/\b(one yellow away|suspension risk|cautious to avoid)\b/i.test(angle);
+            else if (i === 7)
+              heuristicPass = finalPos.length >= 3 && !/\b(goalkeeper|keeper|gk)\b/i.test(finalPos);
+            else if (i === 8) heuristicPass = Boolean(lineupMatch || verifiedInSnippet);
+            else if (i === 9) heuristicPass = bookingProbability >= cardsThreshold;
+
+            const concernMatch = /^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)\b/i.test(cRes.text);
+            const passMatch = /^\s*[*#-]*\s*(PASS|APPROVE|VERIFIED)\b/i.test(cRes.text);
+            if (cRes.text && !cRes.usedFallback) {
+              liveCriticCalls++;
+              if (concernMatch) liveCriticConcerns++;
+            }
+            const passed = cRes.text ? passMatch || (!concernMatch && heuristicPass) : heuristicPass;
+            if (passed) {
+              criticPasses++;
+            } else if (cRes.text) {
+              const cleanConcern = scrubPublicBookingAngle(
+                cRes.text.replace(/^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)[:\s*-]*/i, '')
+              );
+              if (cleanConcern.length >= 12) {
+                contradictingClaims.push({ claim: cleanConcern.slice(0, 180), source: `Risk Check ${i + 1}` });
+              }
+            }
+          }
+
+          const liveVeto = liveCriticCalls >= 2 && liveCriticConcerns >= Math.ceil(liveCriticCalls * 0.67);
+          const meetsMinCritics = criticPasses >= 6 && !liveVeto;
+          const meetsThreshold = bookingProbability >= cardsThreshold;
+          const isVerified = Boolean((lineupMatch || verifiedInSnippet) && !isAggressionOnly && meetsMinCritics && meetsThreshold);
+
+          if (isVerified) cardVerifiedCount++;
+          else cardRejectedCount++;
+
+          const confidenceScore = Number(
+            Math.min(
+              0.92,
+              Math.max(
+                0.38,
+                bookingProbability * 0.5 +
+                  (criticPasses / criticTotal) * 0.36 +
+                  (lineupStatus === 'CONFIRMED' ? 0.08 : 0.03) +
+                  (context.refereeName ? 0.04 : 0)
+              )
+            ).toFixed(4)
+          );
+
+          const verdictSummary = scrubPublicBookingAngle(
+            isVerified
+              ? `Approved after clearing ${criticPasses}/${criticTotal} checks (${lineupStatus === 'CONFIRMED' ? 'official starter' : 'projected starter'}).`
+              : `Filtered out after clearing ${criticPasses}/${criticTotal} checks below screening standards.`
+          );
+
+          cardRecords.push({
+            id,
+            fixtureId: fx.id,
+            homeTeam: fx.homeTeam,
+            awayTeam: fx.awayTeam,
+            competition: fx.competition,
+            kickoffIso: fx.kickoffIso,
+            matchDateUtc3: formatUtc3Date(fx.kickoffIso),
+            playerName: finalName,
+            playerTeam: finalTeam,
+            position: finalPos,
+            confirmedStarter: lineupStatus === 'CONFIRMED',
+            lineupStatus,
+            dataBasis,
+            refereeName: context.refereeName,
+            bookingAngle: angle,
+            bookingProbability,
+            confidenceScore,
+            criticPasses,
+            criticCount: criticTotal,
+            verdictSummary,
+            supportingClaims: supportingClaims.slice(0, 6),
+            contradictingClaims: contradictingClaims.slice(0, 6),
+            appliedThreshold: Number(cardsThreshold.toFixed(4)),
+            thresholdMargin: Number((bookingProbability - cardsThreshold).toFixed(4)),
+            isAboveThreshold: bookingProbability > cardsThreshold,
+            rejectionReason: isVerified
+              ? null
+              : !meetsThreshold
+                ? `Probability ${(bookingProbability * 100).toFixed(1)}% below Cards threshold ${(cardsThreshold * 100).toFixed(1)}%.`
+                : isAggressionOnly
+                  ? 'Rejected by anti-aggression-only check.'
+                  : `Cleared only ${criticPasses}/${criticTotal} checks.`,
+            homeCrestUrl: fx.homeCrestUrl || getCachedTeamCrest(state, fx.homeTeam),
+            awayCrestUrl: fx.awayCrestUrl || getCachedTeamCrest(state, fx.awayTeam),
+            verificationStatus: isVerified ? 'VERIFIED' : 'REJECTED',
+            settlementStatus: 'PENDING',
+            settledCardType: null,
+            publishedBeforeKickoff:
+              parseIsoEpochOrZero(fx.kickoffIso) === 0 || parseIsoEpochOrZero(fx.kickoffIso) > nowMs,
+            publishedAtIso: nowIso,
+            createdAt: existing?.createdAt || nowIso,
+            updatedAt: nowIso,
+          });
         }
+      } catch {
+        // malformed JSON response skipped safely
       }
+    }
 
-      // Stage 4: Independent Judge Gate (live reviewers retain veto balance when majority raises concern)
-      const liveVeto = liveCriticCalls >= 2 && liveCriticConcerns >= Math.ceil(liveCriticCalls * 0.6);
-      const meetsMinCritics = criticPasses >= 6 && !liveVeto;
-      const meetsThreshold = bookingProbability >= cardsThreshold;
-      const isVerified = Boolean((lineupMatch || verifiedInSnippet) && !isAggressionOnly && meetsMinCritics && meetsThreshold);
+    // ---------------- B) KEY ATTACKERS: SCORE OR ASSIST ----------------
+    const attackerDraftPrompt = `${ATTACKER_RESEARCH_SKILL}
 
-      if (isVerified) verifiedCount++;
-      else rejectedCount++;
+MATCH: ${fx.homeTeam} vs ${fx.awayTeam} (${fx.competition})
+LINEUP STATUS: ${context.overallStatus} (${context.primaryBasis})
+HOME FORM: ${fx.homeForm || 'N/A'} | AWAY FORM: ${fx.awayForm || 'N/A'}
+HOME AVG GOALS SCORED/CONCEDED: ${fx.homeAvgGoalsScored.toFixed(2)} / ${fx.homeAvgGoalsConceded.toFixed(2)}
+AWAY AVG GOALS SCORED/CONCEDED: ${fx.awayAvgGoalsScored.toFixed(2)} / ${fx.awayAvgGoalsConceded.toFixed(2)}
+VERIFIED / RECENT LINEUP:
+${lineupText}
+${context.snippet ? `\nVERIFIED TEAM-NEWS EXCERPT:\n${context.snippet}` : ''}${attLessonHint}
 
-      const confidenceScore = Number(
-        Math.min(
-          0.92,
-          Math.max(
-            0.35,
-            bookingProbability * 0.52 + (criticPasses / criticTotal) * 0.36 + (hasStrongContext ? 0.08 : 0.02)
-          )
-        ).toFixed(4)
-      );
+Return 0 to 2 grounded KEY ATTACKING PLAYERS (home or away) most likely to SCORE OR ASSIST in JSON format.`;
 
-      const verdictSummary = scrubPublicBookingAngle(
-        isVerified
-          ? `Approved after clearing ${criticPasses}/${criticTotal} tactical & officiating checks with verified starter status.`
-          : `Filtered out after clearing ${criticPasses}/${criticTotal} checks below screening standards.`
-      );
+    const attAiRes = await runAgentWithFallback(researcher, attackerDraftPrompt, state, secrets);
+    const attJsonStr = extractFirstJsonObject(attAiRes.text || '');
+    if (attJsonStr) {
+      try {
+        const parsed = JSON.parse(attJsonStr) as {
+          picks?: Array<{
+            playerName?: string;
+            playerTeam?: string;
+            position?: string;
+            attackerRole?: string;
+            goalAssistProbability?: number;
+            recentFormSummary?: string;
+            flairAngle?: string;
+            supportingFactors?: string[];
+            riskFactors?: string[];
+          }>;
+        };
+        const picks = Array.isArray(parsed?.picks) ? parsed.picks.slice(0, 2) : [];
 
-      const record: PlayerCardPrediction = {
-        id,
-        fixtureId: fx.id,
-        homeTeam: fx.homeTeam,
-        awayTeam: fx.awayTeam,
-        competition: fx.competition,
-        kickoffIso: fx.kickoffIso,
-        matchDateUtc3: formatUtc3Date(fx.kickoffIso),
-        playerName: finalName,
-        playerTeam: finalTeam,
-        position: finalPos,
-        confirmedStarter: true,
-        refereeName: context.refereeName,
-        bookingAngle: angle,
-        bookingProbability,
-        confidenceScore,
-        criticPasses,
-        criticCount: criticTotal,
-        verdictSummary,
-        supportingClaims: supportingClaims.slice(0, 6),
-        contradictingClaims: contradictingClaims.slice(0, 6),
-        appliedThreshold: Number(cardsThreshold.toFixed(4)),
-        thresholdMargin: Number((bookingProbability - cardsThreshold).toFixed(4)),
-        isAboveThreshold: bookingProbability > cardsThreshold,
-        rejectionReason: isVerified
-          ? null
-          : !meetsThreshold
-            ? `Probability ${(bookingProbability * 100).toFixed(1)}% below Cards threshold ${(cardsThreshold * 100).toFixed(1)}%.`
-            : isAggressionOnly
-              ? 'Rejected by anti-aggression-only check.'
-              : `Cleared only ${criticPasses}/${criticTotal} critic checks.`,
-        homeCrestUrl: fx.homeCrestUrl || getCachedTeamCrest(state, fx.homeTeam),
-        awayCrestUrl: fx.awayCrestUrl || getCachedTeamCrest(state, fx.awayTeam),
-        verificationStatus: isVerified ? 'VERIFIED' : 'REJECTED',
-        settlementStatus: 'PENDING',
-        settledCardType: null,
-        publishedBeforeKickoff:
-          parseIsoEpochOrZero(fx.kickoffIso) === 0 || parseIsoEpochOrZero(fx.kickoffIso) > nowMs,
-        publishedAtIso: nowIso,
-        createdAt: existing?.createdAt || nowIso,
-        updatedAt: nowIso,
-      };
-      records.push(record);
+        for (const pick of picks) {
+          const playerName = String(pick?.playerName || '').trim().slice(0, 80);
+          const rawTeam = String(pick?.playerTeam || '').trim().slice(0, 80);
+          const rawRole = String(pick?.attackerRole || pick?.position || 'Attacker').trim().slice(0, 40);
+          const position = String(pick?.position || rawRole || 'Forward').trim().slice(0, 40);
+          const flairAngle = scrubPublicBookingAngle(String(pick?.flairAngle || ''));
+          const recentFormSummary = scrubPublicBookingAngle(String(pick?.recentFormSummary || '')).slice(0, 200);
+          if (playerName.length < 3 || flairAngle.length < 18) continue;
+
+          const lineupMatch = context.players.find((lp) =>
+            matchPlayerIdentity(lp.name, lp.team, playerName, rawTeam || undefined)
+          );
+          const verifiedInSnippet = playerMentionedInCorpus(playerName, context.evidenceCorpus);
+          if (!lineupMatch && !verifiedInSnippet) continue;
+
+          const finalName = lineupMatch?.name || playerName;
+          const finalTeam = lineupMatch?.team || resolveMatchedFixtureTeam(rawTeam, fx);
+          if (!finalTeam) continue;
+          const finalPos = lineupMatch?.position || position;
+          if (/\b(goalkeeper|keeper|gk)\b/i.test(finalPos)) continue;
+
+          // Gate strictly against authoritative lineup position when known so an LLM label cannot disguise a defender/GK
+          if (
+            !isKeyAttackingCandidate({
+              position: lineupMatch?.position || `${position} ${rawRole}`,
+              goals: 0,
+              assists: 0,
+            })
+          ) {
+            continue;
+          }
+
+          const lineupStatus: PlayerLineupStatus =
+            lineupMatch?.lineupStatus === 'CONFIRMED' ? 'CONFIRMED' : 'PROJECTED';
+          const dataBasis = lineupMatch?.dataBasis || 'Matchday Team News';
+
+          const slug = normalizePlayerToken(`${fx.id}_${finalName}`).replace(/\s+/g, '_').slice(0, 96);
+          const id = `ga_${slug}`;
+          const existing = existingAttackersById.get(id);
+          if (existing && existing.settlementStatus !== 'PENDING') continue;
+
+          const rawProb =
+            typeof pick?.goalAssistProbability === 'number' && Number.isFinite(pick.goalAssistProbability)
+              ? pick.goalAssistProbability
+              : lineupStatus === 'CONFIRMED'
+                ? 0.58
+                : 0.54;
+          const goalAssistProbability = Number(Math.min(0.86, Math.max(0.4, rawProb)).toFixed(4));
+
+          const supportingClaims: SourcedClaim[] = [
+            {
+              claim:
+                lineupStatus === 'CONFIRMED'
+                  ? `${finalName} confirmed in the official starting XI (${rawRole}).`
+                  : `${finalName} projected key attacker via ${dataBasis.toLowerCase()} (${rawRole}).`,
+              source: lineupStatus === 'CONFIRMED' ? 'Official Lineup' : dataBasis,
+            },
+          ];
+          const contradictingClaims: SourcedClaim[] = [];
+          if (recentFormSummary.length >= 10) {
+            supportingClaims.push({ claim: recentFormSummary, source: 'Recent Form' });
+          }
+          if (lineupStatus === 'PROJECTED') {
+            contradictingClaims.push({
+              claim: 'Automatically re-checked once official starting XIs publish before kickoff.',
+              source: 'Lineup Status',
+            });
+          }
+          if (Array.isArray(pick?.supportingFactors)) {
+            for (const sf of pick.supportingFactors.slice(0, 3)) {
+              const clean = scrubPublicBookingAngle(String(sf || ''));
+              if (clean.length >= 10) supportingClaims.push({ claim: clean, source: 'Attacking Context' });
+            }
+          }
+          if (Array.isArray(pick?.riskFactors)) {
+            for (const rf of pick.riskFactors.slice(0, 2)) {
+              const clean = scrubPublicBookingAngle(String(rf || ''));
+              if (clean.length >= 10) contradictingClaims.push({ claim: clean, source: 'Pre-Check Risk' });
+            }
+          }
+
+          if (specialist?.enabled) {
+            const specPrompt =
+              `Provide 1 concise, neutral sentence assessing why key attacker ${finalName} (${finalTeam}, ${rawRole}) in ${fx.homeTeam} vs ${fx.awayTeam} ` +
+              `offers genuine Score or Assist threat based on form, attacking zone, opponent defence, and expected minutes. Context: ${flairAngle}.${attLessonHint} Never mention weights, models, odds, or guaranteed outcomes.`;
+            const specRes = await runAgentWithFallback(specialist, specPrompt, state, secrets);
+            const cleanSpec = scrubPublicBookingAngle(specRes.text || '');
+            if (cleanSpec.length >= 16) {
+              supportingClaims.push({ claim: cleanSpec.slice(0, 200), source: 'Attacking Review' });
+            }
+          }
+
+          const criticTotal = 10;
+          let criticPasses = 0;
+          const teamGoalsFor =
+            normalizeTeamName(finalTeam) === normalizeTeamName(fx.homeTeam)
+              ? fx.homeAvgGoalsScored
+              : fx.awayAvgGoalsScored;
+          const oppGoalsConceded =
+            normalizeTeamName(finalTeam) === normalizeTeamName(fx.homeTeam)
+              ? fx.awayAvgGoalsConceded
+              : fx.homeAvgGoalsConceded;
+          const isSupportiveTempo = teamGoalsFor >= 1.15 || oppGoalsConceded >= 1.15 || fx.leagueAvgGoals >= 2.4;
+
+          const attAngles = [
+            'current goal/assist form and direct involvement rate',
+            'fixture attacking tempo and opponent defensive vulnerability',
+            'key attacker role clarity (striker, winger, or playmaker)',
+            'expected 75+ minute starter security',
+            'creative flair, 1v1 duels, cutbacks, or set-piece duties',
+            'home/away venue attacking trend',
+            'rotation or tight low-block scoring risk',
+            'dependence on team chance creation',
+            'real-data roster and team-news source grounding',
+            'threshold edge versus prior attacking misses',
+          ];
+
+          let liveCriticCalls = 0;
+          let liveCriticConcerns = 0;
+          for (let i = 0; i < criticTotal; i++) {
+            const criticAgent = critics[i % Math.max(1, critics.length)] || coordinator;
+            const cRes =
+              criticAgent?.enabled && i < 3
+                ? await runAgentWithFallback(
+                    criticAgent,
+                    `Stress-test key attacker ${finalName} (${finalTeam}, ${rawRole}) to SCORE OR ASSIST in ${fx.homeTeam} vs ${fx.awayTeam} strictly on: ${attAngles[i]}. Angle: ${flairAngle}. Reply starting with PASS or CONCERN and 1 neutral sentence.`,
+                    state,
+                    secrets
+                  )
+                : { text: '', modelUsed: 'Attacker Stress-Test', usedFallback: true };
+
+            let heuristicPass = false;
+            if (i === 0) heuristicPass = recentFormSummary.length >= 8 || goalAssistProbability >= attackerThreshold;
+            else if (i === 1) heuristicPass = isSupportiveTempo;
+            else if (i === 2)
+              heuristicPass = isKeyAttackingCandidate({ position: `${finalPos} ${rawRole}`, goals: 1, assists: 0 });
+            else if (i === 3) heuristicPass = Boolean(lineupMatch || verifiedInSnippet);
+            else if (i === 4)
+              heuristicPass = /\b(score|assist|shot|chance|pass|cross|dribble|cutback|penalt|corner|finish|striker|wing|playmaker|flair|box|run|create)\b/i.test(
+                `${rawRole} ${flairAngle}`
+              );
+            else if (i === 5) heuristicPass = teamGoalsFor >= 1.0 || oppGoalsConceded >= 1.0;
+            else if (i === 6) heuristicPass = !/\b(injury doubt|returning from injury|benched recently)\b/i.test(flairAngle);
+            else if (i === 7) heuristicPass = goalAssistProbability >= attackerThreshold - 0.02;
+            else if (i === 8) heuristicPass = Boolean(lineupMatch || verifiedInSnippet);
+            else if (i === 9) heuristicPass = goalAssistProbability >= attackerThreshold;
+
+            const concernMatch = /^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)\b/i.test(cRes.text);
+            const passMatch = /^\s*[*#-]*\s*(PASS|APPROVE|VERIFIED)\b/i.test(cRes.text);
+            if (cRes.text && !cRes.usedFallback) {
+              liveCriticCalls++;
+              if (concernMatch) liveCriticConcerns++;
+            }
+            const passed = cRes.text ? passMatch || (!concernMatch && heuristicPass) : heuristicPass;
+            if (passed) {
+              criticPasses++;
+            } else if (cRes.text) {
+              const cleanConcern = scrubPublicBookingAngle(
+                cRes.text.replace(/^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)[:\s*-]*/i, '')
+              );
+              if (cleanConcern.length >= 12) {
+                contradictingClaims.push({ claim: cleanConcern.slice(0, 180), source: `Risk Check ${i + 1}` });
+              }
+            }
+          }
+
+          const liveVeto = liveCriticCalls >= 2 && liveCriticConcerns >= Math.ceil(liveCriticCalls * 0.67);
+          const meetsMinCritics = criticPasses >= 6 && !liveVeto;
+          const meetsThreshold = goalAssistProbability >= attackerThreshold;
+          const isVerified = Boolean((lineupMatch || verifiedInSnippet) && meetsMinCritics && meetsThreshold);
+
+          if (isVerified) attackerVerifiedCount++;
+          else attackerRejectedCount++;
+
+          const confidenceScore = Number(
+            Math.min(
+              0.92,
+              Math.max(
+                0.38,
+                goalAssistProbability * 0.52 +
+                  (criticPasses / criticTotal) * 0.36 +
+                  (lineupStatus === 'CONFIRMED' ? 0.08 : 0.03)
+              )
+            ).toFixed(4)
+          );
+
+          const verdictSummary = scrubPublicBookingAngle(
+            isVerified
+              ? `Approved key attacker after clearing ${criticPasses}/${criticTotal} attacking checks (${lineupStatus === 'CONFIRMED' ? 'official starter' : 'projected starter'}).`
+              : `Filtered out after clearing ${criticPasses}/${criticTotal} checks below screening standards.`
+          );
+
+          attackerRecords.push({
+            id,
+            fixtureId: fx.id,
+            homeTeam: fx.homeTeam,
+            awayTeam: fx.awayTeam,
+            competition: fx.competition,
+            kickoffIso: fx.kickoffIso,
+            matchDateUtc3: formatUtc3Date(fx.kickoffIso),
+            playerName: finalName,
+            playerTeam: finalTeam,
+            position: finalPos,
+            attackerRole: rawRole,
+            marketType: 'SCORE_OR_ASSIST',
+            confirmedStarter: lineupStatus === 'CONFIRMED',
+            lineupStatus,
+            dataBasis,
+            flairAngle,
+            recentFormSummary: recentFormSummary || undefined,
+            goalAssistProbability,
+            confidenceScore,
+            criticPasses,
+            criticCount: criticTotal,
+            verdictSummary,
+            supportingClaims: supportingClaims.slice(0, 6),
+            contradictingClaims: contradictingClaims.slice(0, 6),
+            appliedThreshold: Number(attackerThreshold.toFixed(4)),
+            thresholdMargin: Number((goalAssistProbability - attackerThreshold).toFixed(4)),
+            isAboveThreshold: goalAssistProbability > attackerThreshold,
+            rejectionReason: isVerified
+              ? null
+              : !meetsThreshold
+                ? `Probability ${(goalAssistProbability * 100).toFixed(1)}% below Score/Assist threshold ${(attackerThreshold * 100).toFixed(1)}%.`
+                : `Cleared only ${criticPasses}/${criticTotal} checks.`,
+            homeCrestUrl: fx.homeCrestUrl || getCachedTeamCrest(state, fx.homeTeam),
+            awayCrestUrl: fx.awayCrestUrl || getCachedTeamCrest(state, fx.awayTeam),
+            verificationStatus: isVerified ? 'VERIFIED' : 'REJECTED',
+            settlementStatus: 'PENDING',
+            settledOutcomeType: null,
+            publishedBeforeKickoff:
+              parseIsoEpochOrZero(fx.kickoffIso) === 0 || parseIsoEpochOrZero(fx.kickoffIso) > nowMs,
+            publishedAtIso: nowIso,
+            createdAt: existing?.createdAt || nowIso,
+            updatedAt: nowIso,
+          });
+        }
+      } catch {
+        // malformed JSON response skipped safely
+      }
     }
   }
 
-  return { records, verifiedCount, rejectedCount };
+  return {
+    cardRecords,
+    cardVerifiedCount,
+    cardRejectedCount,
+    attackerRecords,
+    attackerVerifiedCount,
+    attackerRejectedCount,
+    fixturesWithContext,
+    skippedNoContext,
+    errorNote,
+  };
+}
+
+interface FixtureSettlementFetchCaches {
+  eventsCache: Map<string, any[]>;
+  participantsCache: Map<string, Array<{ name: string; team: string }>>;
+  eventsInFlight: Map<string, Promise<any[] | null>>;
+  participantsInFlight: Map<string, Promise<Array<{ name: string; team: string }> | null>>;
+}
+
+function createFixtureSettlementCaches(): FixtureSettlementFetchCaches {
+  return {
+    eventsCache: new Map(),
+    participantsCache: new Map(),
+    eventsInFlight: new Map(),
+    participantsInFlight: new Map(),
+  };
+}
+
+async function fetchFixtureEventsAndParticipants(
+  extId: string,
+  state: ServerState,
+  afProvider: ProviderConfig,
+  afKey: string,
+  caches: FixtureSettlementFetchCaches
+): Promise<{ events: any[] | null; participants: Array<{ name: string; team: string }> | null }> {
+  const base = afProvider.endpoint.replace(/\/+$/, '');
+  const headers = buildApiFootballHeaders(base, afKey);
+
+  let events: any[] | null = caches.eventsCache.get(extId) ?? null;
+  if (!events) {
+    let evPromise = caches.eventsInFlight.get(extId);
+    if (!evPromise) {
+      evPromise = (async () => {
+        if (!consumeQuota(state, 'api_football', 1)) return null;
+        try {
+          const evResp = await fetch(`${base}/fixtures/events?fixture=${encodeURIComponent(extId)}`, {
+            headers,
+            redirect: 'error',
+            signal: AbortSignal.timeout(12_000),
+          });
+          if (evResp.ok) {
+            const evJson = safeJsonParse<any>(await evResp.text());
+            const arr = Array.isArray(evJson?.response) ? evJson.response : [];
+            caches.eventsCache.set(extId, arr);
+            return arr;
+          }
+        } catch {
+          // leave uncached so settlement retries safely
+        }
+        return null;
+      })();
+      caches.eventsInFlight.set(extId, evPromise);
+    }
+    events = await evPromise;
+    caches.eventsInFlight.delete(extId);
+  }
+
+  if (!events) return { events: null, participants: null };
+
+  let participants: Array<{ name: string; team: string }> | null =
+    caches.participantsCache.get(extId) ?? null;
+  if (!participants) {
+    let luPromise = caches.participantsInFlight.get(extId);
+    if (!luPromise) {
+      luPromise = (async () => {
+        if (getRemainingQuota(state, 'api_football') < 2 || !consumeQuota(state, 'api_football', 1)) {
+          return null;
+        }
+        try {
+          const luResp = await fetch(`${base}/fixtures/lineups?fixture=${encodeURIComponent(extId)}`, {
+            headers,
+            redirect: 'error',
+            signal: AbortSignal.timeout(12_000),
+          });
+          if (luResp.ok) {
+            const luJson = safeJsonParse<any>(await luResp.text());
+            const responseArr = Array.isArray(luJson?.response) ? luJson.response : [];
+            if (responseArr.length > 0) {
+              const built = buildMatchParticipants(responseArr, events);
+              caches.participantsCache.set(extId, built);
+              return built;
+            }
+          }
+        } catch {
+          // leave uncached so settlement retries safely instead of falsely grading LOST
+        }
+        return null;
+      })();
+      caches.participantsInFlight.set(extId, luPromise);
+    }
+    participants = await luPromise;
+    caches.participantsInFlight.delete(extId);
+  }
+
+  return { events, participants };
 }
 
 async function settlePlayerCardPredictions(
   state: ServerState,
-  secrets: ServerSecrets
+  secrets: ServerSecrets,
+  sharedCaches?: FixtureSettlementFetchCaches
 ): Promise<number> {
   const cards = state.cardPredictions ?? [];
   if (cards.length === 0) return 0;
@@ -2330,8 +3107,7 @@ async function settlePlayerCardPredictions(
   const afKey = afProvider ? getProviderSecretKey(afProvider, secrets) : null;
   const fixtureById = new Map<string, FootballFixture>(state.fixtures.map((f) => [f.id, f]));
 
-  const eventsCache = new Map<string, any[]>();
-  const lineupsCache = new Map<string, Set<string>>();
+  const caches = sharedCaches ?? createFixtureSettlementCaches();
   let settled = 0;
   const nowIso = new Date().toISOString();
 
@@ -2354,125 +3130,109 @@ async function settlePlayerCardPredictions(
       const extId = String(fx.externalMatchId || '').trim();
       if (!afProvider || !afKey || !/^\d+$/.test(extId)) return card;
 
-      const base = afProvider.endpoint.replace(/\/+$/, '');
-      const headers = buildApiFootballHeaders(base, afKey);
-
-      if (!eventsCache.has(extId) && consumeQuota(state, 'api_football', 1)) {
-        try {
-          const evResp = await fetch(`${base}/fixtures/events?fixture=${encodeURIComponent(extId)}`, {
-            headers,
-            signal: AbortSignal.timeout(12_000),
-          });
-          if (evResp.ok) {
-            const evJson = await evResp.json();
-            eventsCache.set(extId, Array.isArray(evJson?.response) ? evJson.response : []);
-          }
-        } catch {
-          // leave pending for retry
-        }
-      }
-
-      const events = eventsCache.get(extId);
+      const { events, participants } = await fetchFixtureEventsAndParticipants(
+        extId,
+        state,
+        afProvider,
+        afKey,
+        caches
+      );
       if (!events) return card;
 
-      const playerNorm = normalizePlayerToken(card.playerName);
-      const cardTeamNorm = normalizePlayerToken(card.playerTeam || '');
-      const playerParts = playerNorm.split(' ').filter(Boolean);
-      const surname = playerParts.slice(-1)[0] || playerNorm;
-      const firstInitial = playerParts.length >= 2 ? playerParts[0][0] : '';
-
-      let cardType: CardSettlementType = 'NONE';
-      for (const ev of events) {
-        if (String(ev?.type || '').toLowerCase() !== 'card') continue;
-        const evPlayer = normalizePlayerToken(String(ev?.player?.name || ''));
-        if (!evPlayer) continue;
-        const evTeam = normalizePlayerToken(String(ev?.team?.name || ''));
-        const teamMatches =
-          !cardTeamNorm ||
-          !evTeam ||
-          evTeam === cardTeamNorm ||
-          evTeam.includes(cardTeamNorm) ||
-          cardTeamNorm.includes(evTeam);
-        if (!teamMatches) continue;
-
-        const evParts = evPlayer.split(' ').filter(Boolean);
-        const evSurname = evParts.slice(-1)[0] || '';
-        const evFirstInitial = evParts.length >= 2 ? evParts[0][0] : '';
-        const exactMatch = evPlayer === playerNorm;
-        const strongNameMatch =
-          surname.length >= 4 &&
-          evSurname === surname &&
-          (!firstInitial || !evFirstInitial || firstInitial === evFirstInitial);
-
-        if (exactMatch || strongNameMatch) {
-          const detail = String(ev?.detail || '').toLowerCase();
-          if (detail.includes('second yellow') || (detail.includes('red') && detail.includes('yellow'))) {
-            cardType = 'SECOND_YELLOW';
-          } else if (detail.includes('red')) {
-            cardType = 'RED';
-          } else if (detail.includes('yellow')) {
-            if (cardType === 'NONE') cardType = 'YELLOW';
-          }
-        }
-      }
-
+      const cardType: CardSettlementType = classifyCardEventOutcome(
+        events,
+        card.playerName,
+        card.playerTeam
+      );
       if (cardType !== 'NONE') {
         settled++;
-        return {
-          ...card,
-          settlementStatus: 'WON',
-          settledCardType: cardType,
-          updatedAt: nowIso,
-        };
+        return { ...card, settlementStatus: 'WON', settledCardType: cardType, updatedAt: nowIso };
       }
 
-      // Verify player actually appeared before grading LOST (otherwise VOID)
-      if (!lineupsCache.has(extId) && getRemainingQuota(state, 'api_football') >= 2 && consumeQuota(state, 'api_football', 1)) {
-        try {
-          const luResp = await fetch(`${base}/fixtures/lineups?fixture=${encodeURIComponent(extId)}`, {
-            headers,
-            signal: AbortSignal.timeout(12_000),
-          });
-          if (luResp.ok) {
-            const luJson = await luResp.json();
-            const played = new Set<string>();
-            for (const teamBlock of Array.isArray(luJson?.response) ? luJson.response : []) {
-              for (const entry of Array.isArray(teamBlock?.startXI) ? teamBlock.startXI : []) {
-                played.add(normalizePlayerToken(String(entry?.player?.name || '')));
-              }
-            }
-            for (const ev of events) {
-              if (String(ev?.type || '').toLowerCase() === 'subst') {
-                const subIn = normalizePlayerToken(String(ev?.assist?.name || ''));
-                if (subIn) played.add(subIn);
-              }
-            }
-            lineupsCache.set(extId, played);
-          }
-        } catch {
-          // ignore
-        }
-      }
+      // Only grade LOST/VOID once team-scoped appearance list is verified (prevents false LOST on transient errors)
+      if (!participants || participants.length === 0) return card;
 
-      const playedSet = lineupsCache.get(extId);
-      if (playedSet && playedSet.size > 0) {
-        const didPlay = Array.from(playedSet).some(
-          (pn) => pn === playerNorm || (surname.length >= 4 && pn.includes(surname))
-        );
-        settled++;
-        return {
-          ...card,
-          settlementStatus: didPlay ? 'LOST' : 'VOID',
-          settledCardType: 'NONE',
-          updatedAt: nowIso,
-        };
-      }
-
+      const didPlay = didPlayerAppearInMatch(participants, card.playerName, card.playerTeam);
       settled++;
       return {
         ...card,
-        settlementStatus: 'LOST',
+        settlementStatus: didPlay ? 'LOST' : 'VOID',
         settledCardType: 'NONE',
+        updatedAt: nowIso,
+      };
+    })
+  );
+
+  return settled;
+}
+
+async function settlePlayerAttackerPredictions(
+  state: ServerState,
+  secrets: ServerSecrets,
+  sharedCaches?: FixtureSettlementFetchCaches
+): Promise<number> {
+  const attackers = state.attackerPredictions ?? [];
+  if (attackers.length === 0) return 0;
+
+  const afProvider = state.providers.find((p) => p.providerType === 'API_FOOTBALL' && p.enabled);
+  const afKey = afProvider ? getProviderSecretKey(afProvider, secrets) : null;
+  const fixtureById = new Map<string, FootballFixture>(state.fixtures.map((f) => [f.id, f]));
+
+  const caches = sharedCaches ?? createFixtureSettlementCaches();
+  let settled = 0;
+  const nowIso = new Date().toISOString();
+
+  state.attackerPredictions = await Promise.all(
+    attackers.map(async (att) => {
+      if (att.settlementStatus !== 'PENDING') return att;
+      const fx = fixtureById.get(att.fixtureId);
+      if (!fx) return att;
+
+      if (fx.matchStatus === 'POSTPONED') {
+        settled++;
+        return { ...att, settlementStatus: 'POSTPONED', updatedAt: nowIso };
+      }
+      if (fx.matchStatus === 'CANCELLED') {
+        settled++;
+        return { ...att, settlementStatus: 'VOID', updatedAt: nowIso };
+      }
+      if (fx.matchStatus !== 'FINISHED') return att;
+
+      const extId = String(fx.externalMatchId || '').trim();
+      if (!afProvider || !afKey || !/^\d+$/.test(extId)) return att;
+
+      const { events, participants } = await fetchFixtureEventsAndParticipants(
+        extId,
+        state,
+        afProvider,
+        afKey,
+        caches
+      );
+      if (!events) return att;
+
+      const outcome: AttackerSettlementType = classifyAttackerEventOutcome(
+        events,
+        att.playerName,
+        att.playerTeam
+      );
+      if (outcome !== 'NONE') {
+        settled++;
+        return {
+          ...att,
+          settlementStatus: 'WON',
+          settledOutcomeType: outcome,
+          updatedAt: nowIso,
+        };
+      }
+
+      if (!participants || participants.length === 0) return att;
+
+      const didPlay = didPlayerAppearInMatch(participants, att.playerName, att.playerTeam);
+      settled++;
+      return {
+        ...att,
+        settlementStatus: didPlay ? 'LOST' : 'VOID',
+        settledOutcomeType: 'NONE',
         updatedAt: nowIso,
       };
     })
@@ -2643,34 +3403,61 @@ async function fetchFromFootballDataOrg(
   provider: ProviderConfig,
   apiKey: string,
   state: ServerState,
-  options: { includeFinishedStandings?: boolean } = {}
+  options: { includeFinishedStandings?: boolean; keySource?: 'vault' | 'env' | 'none' } = {}
 ): Promise<FootballFixture[]> {
+  const cleanKey = cleanSecretToken(apiKey);
+  if (!cleanKey) {
+    provider.status = 'MISSING_KEY';
+    provider.lastError = 'No football-data.org token configured.';
+    return [];
+  }
+  const backoffUntil = providerAuthBackoffUntil.get(provider.id) ?? 0;
+  if (backoffUntil > Date.now()) {
+    return [];
+  }
   if (!consumeQuota(state, 'football_data', 1)) {
     provider.lastError = 'football-data.org per-minute rate limit (10/min) reached; will retry.';
     return [];
   }
   const base = provider.endpoint.replace(/\/+$/, '');
-  const nowMs = Date.now();
-  const dateFrom = new Date(nowMs - 8 * 24 * 3_600_000).toISOString().slice(0, 10);
-  const dateTo = new Date(nowMs + 48 * 3_600_000).toISOString().slice(0, 10);
+  const { dateFrom, dateTo } = buildSafeFootballDataWindow(Date.now());
+  const sourceLabel =
+    options.keySource === 'vault'
+      ? 'vault key'
+      : options.keySource === 'env'
+        ? 'env secret'
+        : 'configured key';
 
   let resp = await fetch(`${base}/matches?dateFrom=${dateFrom}&dateTo=${dateTo}`, {
-    headers: { 'X-Auth-Token': apiKey },
+    headers: { 'X-Auth-Token': cleanKey },
     signal: AbortSignal.timeout(20_000),
   });
   if (!resp.ok && resp.status === 400 && consumeQuota(state, 'football_data', 1)) {
-    resp = await fetch(`${base}/matches`, {
-      headers: { 'X-Auth-Token': apiKey },
-      signal: AbortSignal.timeout(20_000),
-    });
+    const errProbe = await resp.clone().text().catch(() => '');
+    const isAuthErr = /token is invalid|api token|restricted/i.test(errProbe);
+    if (!isAuthErr) {
+      resp = await fetch(`${base}/matches`, {
+        headers: { 'X-Auth-Token': cleanKey },
+        signal: AbortSignal.timeout(20_000),
+      });
+    }
   }
   if (!resp.ok) {
     const errBody = await resp.text().catch(() => '');
     provider.status = 'ERROR';
-    provider.lastError = `football-data.org HTTP ${resp.status}: ${errBody.slice(0, 140) || 'Request failed'}`;
+    const safeErrBody =
+      cleanKey.length >= 6 ? errBody.split(cleanKey).join('[REDACTED]') : errBody;
+    provider.lastError = redactSensitiveText(
+      `football-data.org HTTP ${resp.status} (${sourceLabel}): ${safeErrBody.slice(0, 140) || 'Request failed'}`
+    );
+    if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+      // Back off 30 min on invalid auth so scheduled ticks do not churn error state
+      providerAuthBackoffUntil.set(provider.id, Date.now() + 30 * 60_000);
+    }
     return [];
   }
 
+  providerAuthBackoffUntil.delete(provider.id);
   const nowIso = new Date().toISOString();
   const json = await resp.json();
   const rawMatches: any[] = Array.isArray(json?.matches) ? json.matches : [];
@@ -3227,9 +4014,14 @@ async function fetchShortlistOddsOncePerGroup(
   state: ServerState
 ): Promise<FootballFixture[]> {
   const today = getTodayDateUtc3();
-  if (state.oddsCacheDateUtc3 === today || shortlistedFixtures.length === 0) {
+  if (shortlistedFixtures.length === 0) {
     return [];
   }
+  if (state.oddsCacheDateUtc3 !== today) {
+    state.oddsCacheDateUtc3 = today;
+    state.oddsFetchedSportKeysUtc3 = [];
+  }
+  const alreadyFetched = new Set(state.oddsFetchedSportKeysUtc3 ?? []);
 
   const base = provider.endpoint.replace(/\/+$/, '');
   const leagueToSportKey: Array<[RegExp, string]> = [
@@ -3251,33 +4043,45 @@ async function fetchShortlistOddsOncePerGroup(
     [/argentina/i, 'soccer_argentina_primera_division'],
   ];
 
-  const sportKeys = new Set<string>();
+  const sportKeyPriority = new Map<string, number>();
   for (const fx of shortlistedFixtures) {
+    const score = leaguePriorityScore(fx.competition);
     for (const [rx, sk] of leagueToSportKey) {
-      if (rx.test(fx.competition)) sportKeys.add(sk);
+      if (rx.test(fx.competition)) {
+        const cur = sportKeyPriority.get(sk) ?? 0;
+        if (score > cur) sportKeyPriority.set(sk, score);
+      }
     }
   }
-  if (sportKeys.size === 0) sportKeys.add('soccer_epl');
+  if (sportKeyPriority.size === 0) sportKeyPriority.set('soccer_epl', 100);
+
+  const targetKeys = Array.from(sportKeyPriority.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([sk]) => sk)
+    .filter((sk) => !alreadyFetched.has(sk))
+    .slice(0, 4);
+
+  if (targetKeys.length === 0) return [];
 
   const oddsFixtures: FootballFixture[] = [];
-  let anySucceeded = false;
-  for (const sportKey of Array.from(sportKeys).slice(0, 4)) {
+  for (const sportKey of targetKeys) {
     if (!consumeQuota(state, 'the_odds_api', 1)) break;
     try {
       let resp = await fetch(
         `${base}/sports/${sportKey}/odds/?apiKey=${encodeURIComponent(apiKey)}&regions=uk,eu&markets=totals,btts&oddsFormat=decimal`,
-        { signal: AbortSignal.timeout(15_000) }
+        { redirect: 'error', signal: AbortSignal.timeout(15_000) }
       );
       if (!resp.ok && resp.status === 422 && consumeQuota(state, 'the_odds_api', 1)) {
         resp = await fetch(
           `${base}/sports/${sportKey}/odds/?apiKey=${encodeURIComponent(apiKey)}&regions=uk,eu&markets=totals&oddsFormat=decimal`,
-          { signal: AbortSignal.timeout(15_000) }
+          { redirect: 'error', signal: AbortSignal.timeout(15_000) }
         );
       }
       if (!resp.ok) continue;
-      anySucceeded = true;
+      alreadyFetched.add(sportKey);
       const nowIso = new Date().toISOString();
-      const arr: any[] = await resp.json();
+      const arr = safeJsonParse<any[]>(await resp.text());
+      if (!Array.isArray(arr)) continue;
       for (const obj of arr) {
         const home = String(obj.home_team || '');
         const away = String(obj.away_team || '');
@@ -3316,13 +4120,11 @@ async function fetchShortlistOddsOncePerGroup(
         });
       }
     } catch {
-      // ignore per-group failure
+      // ignore per-group failure so remaining leagues retry on future pass
     }
   }
 
-  if (anySucceeded) {
-    state.oddsCacheDateUtc3 = today;
-  }
+  state.oddsFetchedSportKeysUtc3 = Array.from(alreadyFetched);
   return oddsFixtures;
 }
 
@@ -3755,55 +4557,186 @@ function computeWinningOnlyCardsThreshold(
   };
 }
 
+function computeWinningOnlyAttackersThreshold(
+  attackerPredictions: PlayerAttackerPrediction[],
+  fallbackThreshold: number
+): {
+  nextThreshold: number;
+  winningCount: number;
+  losingCount: number;
+  winningAvgProb: number;
+  changed: boolean;
+} {
+  const genuine = attackerPredictions.filter(
+    (a) =>
+      a.verificationStatus === 'VERIFIED' &&
+      a.publishedBeforeKickoff !== false &&
+      (a.settlementStatus === 'WON' || a.settlementStatus === 'LOST')
+  );
+  const wins = genuine
+    .filter(
+      (a) =>
+        a.settlementStatus === 'WON' &&
+        typeof a.goalAssistProbability === 'number' &&
+        Number.isFinite(a.goalAssistProbability) &&
+        a.goalAssistProbability > 0
+    )
+    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
+    .slice(0, 40);
+  const losses = genuine.filter((a) => a.settlementStatus === 'LOST');
+
+  if (wins.length < 3) {
+    return {
+      nextThreshold: fallbackThreshold,
+      winningCount: wins.length,
+      losingCount: losses.length,
+      winningAvgProb:
+        wins.length > 0
+          ? Number(
+              (
+                wins.reduce((s, a) => s + (a.goalAssistProbability ?? fallbackThreshold), 0) /
+                wins.length
+              ).toFixed(4)
+            )
+          : fallbackThreshold,
+      changed: false,
+    };
+  }
+
+  let weightedSum = 0;
+  let weightTotal = 0;
+  wins.forEach((win, idx) => {
+    const weight = 1 + (Math.max(0, wins.length - idx) / Math.max(1, wins.length)) * 0.35;
+    weightedSum += (win.goalAssistProbability ?? fallbackThreshold) * weight;
+    weightTotal += weight;
+  });
+  const rawAvg = weightedSum / Math.max(0.0001, weightTotal);
+  const clamped = Math.min(0.8, Math.max(0.45, Math.round(rawAvg * 100) / 100));
+  const changed = Math.abs(clamped - fallbackThreshold) >= 0.01;
+  return {
+    nextThreshold: clamped,
+    winningCount: wins.length,
+    losingCount: losses.length,
+    winningAvgProb: Number(rawAvg.toFixed(4)),
+    changed,
+  };
+}
+
 let postMortemRunning = false;
+
+const AI_PROVIDER_TYPES_FOR_LEARNING = new Set<ProviderType>([
+  'GEMINI',
+  'OPENROUTER',
+  'GROQ',
+  'OPENAI',
+  'ANTHROPIC',
+  'CUSTOM_OPENAI',
+  'NVIDIA',
+]);
+
+function getConnectedPostMortemTargets(
+  state: ServerState,
+  secrets: ServerSecrets
+): Array<{ provider: ProviderConfig; model: AiModelRecord; key: string }> {
+  const targets: Array<{ provider: ProviderConfig; model: AiModelRecord; key: string }> = [];
+  for (const p of state.providers) {
+    if (!p.enabled || !AI_PROVIDER_TYPES_FOR_LEARNING.has(p.providerType)) continue;
+    const keyInfo = getProviderSecretInfo(p, secrets);
+    const usableKey = keyInfo.key || (p.providerType === 'CUSTOM_OPENAI' ? '' : null);
+    if (usableKey === null) continue;
+    const eligible = state.models
+      .filter((m) => m.providerId === p.id && m.available && isEligibleChatModel(m))
+      .sort((a, b) => Number(b.selectedForPool) - Number(a.selectedForPool));
+    if (eligible.length === 0) continue;
+    const selectedModels = eligible.filter((m) => m.selectedForPool);
+    const chosenList = selectedModels.length > 0 ? selectedModels : [eligible[0]];
+    for (const model of chosenList) {
+      targets.push({ provider: p, model, key: usableKey });
+    }
+  }
+  return targets;
+}
 
 async function runPostMortemAgentCall(
   state: ServerState,
   secrets: ServerSecrets,
   agent: AiAgentConfig,
-  prompt: string
+  prompt: string,
+  contributionMap: Map<string, PostMortemProviderContribution>
 ): Promise<{ text: string; modelUsed: string }> {
-  // Prefer dedicated Post-Mortem provider/model if configured in Owner Console
-  const preferredProvId = state.settings.postMortemProviderId;
-  const preferredModelId = state.settings.postMortemModelId;
+  const nowIso = new Date().toISOString();
+  const targets = getConnectedPostMortemTargets(state, secrets);
 
-  if (preferredModelId) {
-    const m = state.models.find((item) => item.id === preferredModelId && isEligibleChatModel(item));
-    const p = m ? state.providers.find((prov) => prov.id === m.providerId && prov.enabled) : null;
-    if (m && p) {
-      const key = getProviderSecretKey(p, secrets);
-      if (key || p.providerType === 'CUSTOM_OPENAI') {
-        const res = await invokeModelText(p, m, key, prompt, state, 320, secrets);
-        if (res.success && res.text) {
-          return { text: sanitizePublicCopy(res.text), modelUsed: `${p.name}: ${m.displayName}` };
+  if (targets.length > 0) {
+    // Run across ALL connected providers & selected models (cap 6 concurrent calls per item for latency/quota hygiene)
+    const activeTargets = targets.slice(0, 6);
+    const settled = await Promise.allSettled(
+      activeTargets.map(async (t) => {
+        const res = await invokeModelText(t.provider, t.model, t.key, prompt, state, 240, secrets);
+        return { target: t, res };
+      })
+    );
+
+    const insights: string[] = [];
+    const modelsUsed: string[] = [];
+    for (const item of settled) {
+      if (item.status !== 'fulfilled') continue;
+      const { target, res } = item.value;
+      const contribKey = `${target.provider.id}:${target.model.id}`;
+      const prev = contributionMap.get(contribKey);
+      if (res.success && res.text) {
+        const cleaned = sanitizePublicCopy(res.text).trim();
+        if (cleaned) {
+          insights.push(cleaned);
+          modelsUsed.push(`${target.provider.name}: ${target.model.displayName}`);
+          contributionMap.set(contribKey, {
+            providerId: target.provider.id,
+            providerName: target.provider.name,
+            modelUsed: target.model.displayName,
+            lessonCount: (prev?.lessonCount ?? 0) + 1,
+            status: 'OK',
+            lastRunAt: nowIso,
+          });
         }
+      } else if (!prev) {
+        contributionMap.set(contribKey, {
+          providerId: target.provider.id,
+          providerName: target.provider.name,
+          modelUsed: target.model.displayName,
+          lessonCount: 0,
+          status: 'ERROR',
+          note: (res.error || 'Unavailable').slice(0, 120),
+          lastRunAt: nowIso,
+        });
       }
     }
-  }
 
-  if (preferredProvId) {
-    const p = state.providers.find((prov) => prov.id === preferredProvId && prov.enabled);
-    if (p) {
-      const key = getProviderSecretKey(p, secrets);
-      if (key || p.providerType === 'CUSTOM_OPENAI') {
-        const candModels = state.models
-          .filter((m) => m.providerId === p.id && isEligibleChatModel(m))
-          .sort((a, b) => Number(b.selectedForPool) - Number(a.selectedForPool));
-        const chosen = candModels[0];
-        if (chosen) {
-          const res = await invokeModelText(p, chosen, key, prompt, state, 320, secrets);
-          if (res.success && res.text) {
-            return {
-              text: sanitizePublicCopy(res.text),
-              modelUsed: `${p.name}: ${chosen.displayName}`,
-            };
-          }
-        }
-      }
+    if (insights.length > 0) {
+      const mergedText =
+        insights.length === 1
+          ? insights[0].slice(0, 260)
+          : Array.from(new Set(insights.map((s) => s.replace(/\s+/g, ' ').trim())))
+              .slice(0, 2)
+              .join(' | ')
+              .slice(0, 320);
+      return {
+        text: mergedText,
+        modelUsed: modelsUsed.slice(0, 3).join(' + '),
+      };
     }
   }
 
   const fb = await runAgentWithFallback(agent, prompt, state, secrets);
+  if (fb.modelUsed) {
+    contributionMap.set(`fallback:${fb.modelUsed}`, {
+      providerId: 'fallback',
+      providerName: 'Internal Fallback',
+      modelUsed: fb.modelUsed,
+      lessonCount: (contributionMap.get(`fallback:${fb.modelUsed}`)?.lessonCount ?? 0) + 1,
+      status: 'FALLBACK',
+      lastRunAt: nowIso,
+    });
+  }
   return { text: fb.text, modelUsed: fb.modelUsed };
 }
 
@@ -3816,6 +4749,7 @@ async function runPostMortemAnalysis(
   over25Threshold: number;
   bttsThreshold: number;
   cardsThreshold: number;
+  attackerThreshold: number;
   summary: string;
 }> {
   if (postMortemRunning) {
@@ -3824,6 +4758,7 @@ async function runPostMortemAnalysis(
       over25Threshold: state.settings.over25Threshold,
       bttsThreshold: state.settings.bttsThreshold,
       cardsThreshold: state.settings.cardsThreshold ?? 0.52,
+      attackerThreshold: state.settings.attackerThreshold ?? 0.5,
       summary: 'Post-mortem review is already running.',
     };
   }
@@ -3849,6 +4784,14 @@ async function runPostMortemAnalysis(
     const calAgent = state.agents.find((a) => a.agentCode === 'AGENT_15') || state.agents[0];
 
     const newLessons: PostMortemLesson[] = [];
+    const contributionMap = new Map<string, PostMortemProviderContribution>();
+    for (const prevContrib of pm.providerContributions ?? []) {
+      const k =
+        prevContrib.providerId === 'fallback'
+          ? `fallback:${prevContrib.modelUsed}`
+          : `${prevContrib.providerId}:${prevContrib.modelUsed}`;
+      contributionMap.set(k, { ...prevContrib });
+    }
 
     for (const pred of unanalyzed) {
       const scoreLabel = `${pred.actualHomeGoals ?? '?'}-${pred.actualAwayGoals ?? '?'}`;
@@ -3865,9 +4808,9 @@ async function runPostMortemAnalysis(
         const prompt =
           `Post-mortem LOSS audit: Explain in 1 crisp actionable sentence why this pick LOST and what critics/researchers missed so future picks avoid this trap. ` +
           `Facts: ${baseContext}`;
-        const res = await runPostMortemAgentCall(state, secrets, lossAgent, prompt);
+        const res = await runPostMortemAgentCall(state, secrets, lossAgent, prompt, contributionMap);
         const lessonText =
-          res.text.slice(0, 240) ||
+          res.text.slice(0, 300) ||
           `Tighten scrutiny on ${marketLabel} setups resembling ${pred.competition} (${scoreLabel}) where projected xG ${pred.expectedTotalGoals.toFixed(2)} failed to convert.`;
         newLessons.push({
           id: `pm_loss_${pred.id}_${Date.now().toString(36).slice(-4)}`,
@@ -3882,9 +4825,9 @@ async function runPostMortemAnalysis(
         const prompt =
           `Post-mortem WIN audit: Explain in 1 crisp actionable sentence what researchers, specialists, critics, or judges got RIGHT so future runs repeat this edge. ` +
           `Facts: ${baseContext}`;
-        const res = await runPostMortemAgentCall(state, secrets, winAgent, prompt);
+        const res = await runPostMortemAgentCall(state, secrets, winAgent, prompt, contributionMap);
         const lessonText =
-          res.text.slice(0, 240) ||
+          res.text.slice(0, 300) ||
           `Reward ${marketLabel} setups matching ${(pred.selectedProbability * 100).toFixed(1)}% prob and xG ${pred.expectedTotalGoals.toFixed(2)} (${scoreLabel}).`;
         newLessons.push({
           id: `pm_win_${pred.id}_${Date.now().toString(36).slice(-4)}`,
@@ -3920,13 +4863,13 @@ async function runPostMortemAnalysis(
       if (card.settlementStatus === 'LOST' && lossAgent?.enabled) {
         const prompt =
           `Post-mortem PLAYER CARD LOSS audit: Explain in 1 crisp actionable sentence why this player was NOT booked and what booking critics missed. Facts: ${cardContext}`;
-        const res = await runPostMortemAgentCall(state, secrets, lossAgent, prompt);
+        const res = await runPostMortemAgentCall(state, secrets, lossAgent, prompt, contributionMap);
         newLessons.push({
           id: `pm_card_loss_${card.id}_${Date.now().toString(36).slice(-4)}`,
           market: 'PLAYER_CARD',
           outcomeType: 'LOSS_WARNING',
           summary:
-            res.text.slice(0, 240) ||
+            res.text.slice(0, 300) ||
             `Re-check referee tolerance and defensive workload before selecting ${card.position} profiles in ${card.competition}.`,
           sourcePredictionId: card.id,
           modelUsed: res.modelUsed,
@@ -3935,13 +4878,13 @@ async function runPostMortemAnalysis(
       } else if (card.settlementStatus === 'WON' && winAgent?.enabled) {
         const prompt =
           `Post-mortem PLAYER CARD WIN audit: Explain in 1 crisp actionable sentence what holistic booking signals worked right here. Facts: ${cardContext}`;
-        const res = await runPostMortemAgentCall(state, secrets, winAgent, prompt);
+        const res = await runPostMortemAgentCall(state, secrets, winAgent, prompt, contributionMap);
         newLessons.push({
           id: `pm_card_win_${card.id}_${Date.now().toString(36).slice(-4)}`,
           market: 'PLAYER_CARD',
           outcomeType: 'WIN_SIGNAL',
           summary:
-            res.text.slice(0, 240) ||
+            res.text.slice(0, 300) ||
             `Prioritize verified ${card.position} starters with confirmed officiating context matching ${card.competition} (${card.settledCardType || 'CARD'}).`,
           sourcePredictionId: card.id,
           modelUsed: res.modelUsed,
@@ -3951,7 +4894,59 @@ async function runPostMortemAnalysis(
       seen.add(card.id);
     }
 
-    // Winning-games-only threshold calibration for Over 2.5, BTTS Yes, and Player Cards
+    // Also audit settled pre-kickoff Key Attacker (Score or Assist) predictions
+    const genuineSettledAttackers = (state.attackerPredictions ?? []).filter(
+      (a) =>
+        a.verificationStatus === 'VERIFIED' &&
+        a.publishedBeforeKickoff !== false &&
+        (a.settlementStatus === 'WON' || a.settlementStatus === 'LOST')
+    );
+    const unanalyzedAttackers = genuineSettledAttackers
+      .filter((a) => !seen.has(a.id))
+      .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
+      .slice(0, 8);
+
+    for (const att of unanalyzedAttackers) {
+      const attContext =
+        `${att.playerName} (${att.playerTeam}, ${att.attackerRole || att.position}) in ${att.homeTeam} vs ${att.awayTeam} (${att.competition}) · ` +
+        `Prob ${((att.goalAssistProbability ?? 0.55) * 100).toFixed(1)}% · Form: ${att.recentFormSummary || 'N/A'} · ` +
+        `Critics ${att.criticPasses ?? 0}/${att.criticCount ?? 10} · Angle: ${att.flairAngle} · Outcome: ${att.settledOutcomeType || att.settlementStatus}.`;
+
+      if (att.settlementStatus === 'LOST' && lossAgent?.enabled) {
+        const prompt =
+          `Post-mortem SCORE/ASSIST LOSS audit: Explain in 1 crisp actionable sentence why this attacking pick blanked and what risk checks missed. Facts: ${attContext}`;
+        const res = await runPostMortemAgentCall(state, secrets, lossAgent, prompt, contributionMap);
+        newLessons.push({
+          id: `pm_ga_loss_${att.id}_${Date.now().toString(36).slice(-4)}`,
+          market: 'SCORE_OR_ASSIST',
+          outcomeType: 'LOSS_WARNING',
+          summary:
+            res.text.slice(0, 300) ||
+            `Re-check recent shot volume and opponent defensive shape before backing ${att.position} profiles in ${att.competition}.`,
+          sourcePredictionId: att.id,
+          modelUsed: res.modelUsed,
+          createdAt: nowIso,
+        });
+      } else if (att.settlementStatus === 'WON' && winAgent?.enabled) {
+        const prompt =
+          `Post-mortem SCORE/ASSIST WIN audit: Explain in 1 crisp actionable sentence what attacking form and matchup signals worked right here. Facts: ${attContext}`;
+        const res = await runPostMortemAgentCall(state, secrets, winAgent, prompt, contributionMap);
+        newLessons.push({
+          id: `pm_ga_win_${att.id}_${Date.now().toString(36).slice(-4)}`,
+          market: 'SCORE_OR_ASSIST',
+          outcomeType: 'WIN_SIGNAL',
+          summary:
+            res.text.slice(0, 300) ||
+            `Reward verified ${att.position} starters with active goal-involvement form in ${att.competition} (${att.settledOutcomeType || 'G/A'}).`,
+          sourcePredictionId: att.id,
+          modelUsed: res.modelUsed,
+          createdAt: nowIso,
+        });
+      }
+      seen.add(att.id);
+    }
+
+    // Winning-games-only threshold calibration for Over 2.5, BTTS Yes, Player Cards, and Score/Assist
     const overCal = computeWinningOnlyThreshold(
       'OVER_2_5',
       state.predictions,
@@ -3966,6 +4961,11 @@ async function runPostMortemAnalysis(
     const cardsCal = computeWinningOnlyCardsThreshold(
       state.cardPredictions ?? [],
       currentCardsTh
+    );
+    const currentAttTh = state.settings.attackerThreshold ?? 0.5;
+    const attackerCal = computeWinningOnlyAttackersThreshold(
+      state.attackerPredictions ?? [],
+      currentAttTh
     );
 
     const newCalEvents: ThresholdCalibrationEvent[] = [];
@@ -4012,53 +5012,85 @@ async function runPostMortemAnalysis(
         });
         state.settings.cardsThreshold = cardsCal.nextThreshold;
       }
+      if (attackerCal.changed) {
+        newCalEvents.push({
+          id: `cal_ga_${Date.now().toString(36)}`,
+          market: 'SCORE_OR_ASSIST',
+          previousThreshold: currentAttTh,
+          newThreshold: attackerCal.nextThreshold,
+          winningSampleCount: attackerCal.winningCount,
+          losingSampleCount: attackerCal.losingCount,
+          winningAvgProb: attackerCal.winningAvgProb,
+          rationale: `Updated strictly from ${attackerCal.winningCount} winning Score/Assist picks (weighted winning avg ${(attackerCal.winningAvgProb * 100).toFixed(1)}%).`,
+          createdAt: nowIso,
+        });
+        state.settings.attackerThreshold = attackerCal.nextThreshold;
+      }
     }
 
-    const mergedLessons = [...newLessons, ...(pm.lessons || [])].slice(0, 80);
+    const mergedLessons = mergePostMortemLessons(newLessons, pm.lessons || [], 120);
     const over25WinSignals = mergedLessons
       .filter((l) => l.market === 'OVER_2_5' && l.outcomeType === 'WIN_SIGNAL')
       .map((l) => l.summary)
-      .slice(0, 4);
+      .slice(0, 5);
     const over25LossWarnings = mergedLessons
       .filter((l) => l.market === 'OVER_2_5' && l.outcomeType === 'LOSS_WARNING')
       .map((l) => l.summary)
-      .slice(0, 4);
+      .slice(0, 5);
     const bttsWinSignals = mergedLessons
       .filter((l) => l.market === 'BTTS_YES' && l.outcomeType === 'WIN_SIGNAL')
       .map((l) => l.summary)
-      .slice(0, 4);
+      .slice(0, 5);
     const bttsLossWarnings = mergedLessons
       .filter((l) => l.market === 'BTTS_YES' && l.outcomeType === 'LOSS_WARNING')
       .map((l) => l.summary)
-      .slice(0, 4);
+      .slice(0, 5);
     const cardsWinSignals = mergedLessons
       .filter((l) => l.market === 'PLAYER_CARD' && l.outcomeType === 'WIN_SIGNAL')
       .map((l) => l.summary)
-      .slice(0, 4);
+      .slice(0, 5);
     const cardsLossWarnings = mergedLessons
       .filter((l) => l.market === 'PLAYER_CARD' && l.outcomeType === 'LOSS_WARNING')
       .map((l) => l.summary)
-      .slice(0, 4);
+      .slice(0, 5);
+    const attackerWinSignals = mergedLessons
+      .filter((l) => l.market === 'SCORE_OR_ASSIST' && l.outcomeType === 'WIN_SIGNAL')
+      .map((l) => l.summary)
+      .slice(0, 5);
+    const attackerLossWarnings = mergedLessons
+      .filter((l) => l.market === 'SCORE_OR_ASSIST' && l.outcomeType === 'LOSS_WARNING')
+      .map((l) => l.summary)
+      .slice(0, 5);
 
-    const totalReviewed = unanalyzed.length + unanalyzedCards.length;
+    const totalReviewed = unanalyzed.length + unanalyzedCards.length + unanalyzedAttackers.length;
     const finalCardsTh = state.settings.cardsThreshold ?? 0.52;
+    const finalAttTh = state.settings.attackerThreshold ?? 0.5;
+    const activeProviderNames = Array.from(
+      new Set(Array.from(contributionMap.values()).filter((c) => c.status === 'OK').map((c) => c.providerName))
+    );
+    const ensembleTag =
+      activeProviderNames.length > 0 ? ` Ensemble: ${activeProviderNames.join(', ')}.` : '';
     const summary =
-      `Reviewed ${totalReviewed} newly settled picks (${unanalyzed.length} goals, ${unanalyzedCards.length} cards). ` +
+      `Reviewed ${totalReviewed} newly settled picks (${unanalyzed.length} goals, ${unanalyzedCards.length} cards, ${unanalyzedAttackers.length} G/A). ` +
       `Thresholds: Over 2.5 ${(state.settings.over25Threshold * 100).toFixed(0)}% (${overCal.winningCount}W), ` +
       `BTTS ${(state.settings.bttsThreshold * 100).toFixed(0)}% (${bttsCal.winningCount}W), ` +
-      `Cards ${(finalCardsTh * 100).toFixed(0)}% (${cardsCal.winningCount}W).`;
+      `Cards ${(finalCardsTh * 100).toFixed(0)}% (${cardsCal.winningCount}W), ` +
+      `G/A ${(finalAttTh * 100).toFixed(0)}% (${attackerCal.winningCount}W).${ensembleTag}`;
 
     state.postMortem = {
       lastAnalyzedIso: nowIso,
-      analyzedPredictionIds: Array.from(seen).slice(-600),
+      analyzedPredictionIds: Array.from(seen).slice(-1200),
       over25WinSignals,
       over25LossWarnings,
       bttsWinSignals,
       bttsLossWarnings,
       cardsWinSignals,
       cardsLossWarnings,
+      attackerWinSignals,
+      attackerLossWarnings,
       lessons: mergedLessons,
-      calibrationHistory: [...newCalEvents, ...(pm.calibrationHistory || [])].slice(0, 50),
+      calibrationHistory: [...newCalEvents, ...(pm.calibrationHistory || [])].slice(0, 60),
+      providerContributions: Array.from(contributionMap.values()).slice(0, 20),
       lastSummary: summary,
     };
 
@@ -4067,7 +5099,7 @@ async function runPostMortemAnalysis(
       pipelineRunId: `pm_${triggerLabel.toLowerCase()}`,
       agentId: calAgent?.id || 'agent_15',
       stage: triggerLabel,
-      inputRefs: `${totalReviewed} new settled / ${overCal.winningCount} O2.5W / ${bttsCal.winningCount} BTTSW / ${cardsCal.winningCount} CW`,
+      inputRefs: `${totalReviewed} new settled / ${overCal.winningCount} O2.5W / ${bttsCal.winningCount} BTTSW / ${cardsCal.winningCount} CW / ${attackerCal.winningCount} GAW`,
       outputSummary: summary,
       confidence: 0.9,
       evidenceRefs: `${lossAgent?.name}, ${winAgent?.name}`,
@@ -4082,6 +5114,7 @@ async function runPostMortemAnalysis(
       over25Threshold: state.settings.over25Threshold,
       bttsThreshold: state.settings.bttsThreshold,
       cardsThreshold: finalCardsTh,
+      attackerThreshold: finalAttTh,
       summary,
     };
   } finally {
@@ -4125,6 +5158,8 @@ function exportEncryptedVaultEnvelope(
     settings: {
       over25Threshold: state.settings.over25Threshold,
       bttsThreshold: state.settings.bttsThreshold,
+      cardsThreshold: state.settings.cardsThreshold ?? 0.52,
+      attackerThreshold: state.settings.attackerThreshold ?? 0.5,
       automationEnabled: state.settings.automationEnabled,
       postMortemProviderId: state.settings.postMortemProviderId ?? null,
       postMortemModelId: state.settings.postMortemModelId ?? null,
@@ -4221,7 +5256,11 @@ function restoreEncryptedVaultEnvelope(
       const target = state.providers.find((p) => p.id === pref.id);
       if (!target) continue;
       if (typeof pref.enabled === 'boolean') target.enabled = pref.enabled;
-      if (pref.endpoint) target.endpoint = pref.endpoint;
+      if (pref.endpoint) {
+        if (!validateExternalBaseUrl(pref.endpoint)) {
+          target.endpoint = pref.endpoint;
+        }
+      }
       if (pref.providerOptions) target.providerOptions = sanitizeProviderOptions(pref.providerOptions);
     }
   }
@@ -4241,14 +5280,32 @@ function restoreEncryptedVaultEnvelope(
   }
 
   if (payload.settings) {
-    if (typeof payload.settings.over25Threshold === 'number') {
-      state.settings.over25Threshold = Math.min(0.8, Math.max(0.45, payload.settings.over25Threshold));
+    if (
+      typeof payload.settings.over25Threshold === 'number' &&
+      Number.isFinite(payload.settings.over25Threshold)
+    ) {
+      state.settings.over25Threshold = Math.min(0.85, Math.max(0.45, payload.settings.over25Threshold));
     }
-    if (typeof payload.settings.bttsThreshold === 'number') {
-      state.settings.bttsThreshold = Math.min(0.8, Math.max(0.45, payload.settings.bttsThreshold));
+    if (
+      typeof payload.settings.bttsThreshold === 'number' &&
+      Number.isFinite(payload.settings.bttsThreshold)
+    ) {
+      state.settings.bttsThreshold = Math.min(0.85, Math.max(0.45, payload.settings.bttsThreshold));
     }
-    if (typeof payload.settings.cardsThreshold === 'number') {
-      state.settings.cardsThreshold = Math.min(0.8, Math.max(0.45, payload.settings.cardsThreshold));
+    if (
+      typeof payload.settings.cardsThreshold === 'number' &&
+      Number.isFinite(payload.settings.cardsThreshold)
+    ) {
+      state.settings.cardsThreshold = Math.min(0.85, Math.max(0.45, payload.settings.cardsThreshold));
+    }
+    if (
+      typeof payload.settings.attackerThreshold === 'number' &&
+      Number.isFinite(payload.settings.attackerThreshold)
+    ) {
+      state.settings.attackerThreshold = Math.min(
+        0.85,
+        Math.max(0.45, payload.settings.attackerThreshold)
+      );
     }
     if (typeof payload.settings.automationEnabled === 'boolean') {
       state.settings.automationEnabled = payload.settings.automationEnabled;
@@ -4265,12 +5322,13 @@ function restoreEncryptedVaultEnvelope(
   }
 
   if (payload.postMortem) {
-    state.postMortem = {
-      ...buildDefaultPostMortemState(),
-      ...payload.postMortem,
-    };
+    state.postMortem = mergePostMortemMemory(
+      state.postMortem ?? buildDefaultPostMortemState(),
+      payload.postMortem
+    );
   }
 
+  providerAuthBackoffUntil.clear();
   state.providers = syncProviderKeyMetadata(state.providers, secrets);
   for (const p of state.providers) {
     registerManualModelsForProvider(state, p);
@@ -4313,8 +5371,10 @@ async function runDailyFunnel(
     const fdProvider = state.providers.find((p) => p.providerType === 'FOOTBALL_DATA' && p.enabled);
     const fdKey = fdProvider ? getProviderSecretKey(fdProvider, secrets) : null;
     if (fdProvider && fdKey) {
+      const fdInfo = getProviderSecretInfo(fdProvider, secrets);
       const fdFixtures = await fetchFromFootballDataOrg(fdProvider, fdKey, state, {
         includeFinishedStandings: true,
+        keySource: fdInfo.source,
       });
       incomingFixtures = fuseFixturesWithStatsAndOdds(incomingFixtures, fdFixtures);
       if (fdFixtures.length > 0) fdProvider.status = 'CONNECTED';
@@ -4610,31 +5670,38 @@ async function runDailyFunnel(
     // Enrich verified predictions & fixtures with official API-Football club crests
     await hydrateCrestsWithApiFootball(state, secrets, 12);
 
-    // 9. Build standard 3/5/10/20 combinations AND Special 2/3/5/10 combinations strictly from above-threshold elite picks
+    // 9. Build Special 2/3/5/10 combinations strictly from above-threshold elite picks
     const verifiedPendingToday = state.predictions.filter(
       (p) => p.verificationStatus === 'VERIFIED' && p.settlementStatus === 'PENDING'
     );
-    const freshCombinations = generateCombinations(verifiedPendingToday);
     const aboveThresholdPending = verifiedPendingToday.filter(
       (p) => p.isAboveThreshold === true || (typeof p.thresholdMargin === 'number' && p.thresholdMargin > 0)
     );
     const specialCombinations = generateSpecialCombinations(aboveThresholdPending);
     const settledHistoricalCombos = state.combinations.filter(
-      (c) => c.settlementStatus !== 'PENDING'
+      (c) => c.settlementStatus !== 'PENDING' && isSpecialCombination(c)
     );
-    state.combinations = [...specialCombinations, ...freshCombinations, ...settledHistoricalCombos];
+    state.combinations = [...specialCombinations, ...settledHistoricalCombos];
 
-    // 10. Full multi-agent Player Cards booking pipeline (strictly verified starters, 10 critics + judge gate)
-    const cardPipelineRes = await runPlayerCardsPipeline(state, secrets, scheduledToday).catch(() => ({
-      records: [] as PlayerCardPrediction[],
-      verifiedCount: 0,
-      rejectedCount: 0,
-    }));
-    if (cardPipelineRes.records.length > 0) {
+    // 10. Full multi-agent Player Markets pipeline (To Be Carded + Key Attackers Score or Assist)
+    const playerPipelineRes = await runPlayerMarketsPipeline(state, secrets, scheduledToday).catch(
+      (err) => ({
+        cardRecords: [] as PlayerCardPrediction[],
+        cardVerifiedCount: 0,
+        cardRejectedCount: 0,
+        attackerRecords: [] as PlayerAttackerPrediction[],
+        attackerVerifiedCount: 0,
+        attackerRejectedCount: 0,
+        fixturesWithContext: 0,
+        skippedNoContext: scheduledToday.length,
+        errorNote: err instanceof Error ? err.message.slice(0, 140) : 'Player pipeline failed.',
+      })
+    );
+    if (playerPipelineRes.cardRecords.length > 0) {
       const cardMap = new Map<string, PlayerCardPrediction>(
         (state.cardPredictions ?? []).map((c) => [c.id, c])
       );
-      for (const cp of cardPipelineRes.records) {
+      for (const cp of playerPipelineRes.cardRecords) {
         const existingCard = cardMap.get(cp.id);
         if (existingCard && existingCard.settlementStatus !== 'PENDING') continue;
         cardMap.set(cp.id, cp);
@@ -4643,8 +5710,21 @@ async function runDailyFunnel(
         .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
         .slice(0, 120);
     }
+    if (playerPipelineRes.attackerRecords.length > 0) {
+      const attMap = new Map<string, PlayerAttackerPrediction>(
+        (state.attackerPredictions ?? []).map((a) => [a.id, a])
+      );
+      for (const ap of playerPipelineRes.attackerRecords) {
+        const existingAtt = attMap.get(ap.id);
+        if (existingAtt && existingAtt.settlementStatus !== 'PENDING') continue;
+        attMap.set(ap.id, ap);
+      }
+      state.attackerPredictions = Array.from(attMap.values())
+        .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
+        .slice(0, 120);
+    }
 
-    const providerErrors = [fdProvider?.lastError, afProvider?.lastError]
+    const providerErrors = [fdProvider?.lastError, afProvider?.lastError, playerPipelineRes.errorNote]
       .filter(Boolean)
       .join(' | ');
 
@@ -4653,10 +5733,10 @@ async function runDailyFunnel(
       pipelineRunId: runId,
       agentId: coordinator.id,
       stage: triggerLabel,
-      inputRefs: `${incomingFixtures.length} fetched (${scheduledToday.length} with stats) -> ${shortlisted.length} shortlisted`,
+      inputRefs: `${incomingFixtures.length} fetched (${scheduledToday.length} with stats, ${playerPipelineRes.fixturesWithContext} player ctx) -> ${shortlisted.length} shortlisted`,
       outputSummary: providerErrors
-        ? `${verifiedCount} verified (${providerErrors.slice(0, 110)})`
-        : `${verifiedCount} goal picks verified (${rejectedCount} rejected) · ${cardPipelineRes.verifiedCount} card picks verified (${cardPipelineRes.rejectedCount} rejected).`,
+        ? `${verifiedCount} goals, ${playerPipelineRes.cardVerifiedCount} cards, ${playerPipelineRes.attackerVerifiedCount} G/A (${providerErrors.slice(0, 100)})`
+        : `${verifiedCount} goal picks (${rejectedCount} rej) · ${playerPipelineRes.cardVerifiedCount} cards (${playerPipelineRes.cardRejectedCount} rej) · ${playerPipelineRes.attackerVerifiedCount} G/A (${playerPipelineRes.attackerRejectedCount} rej).`,
       confidence: verifiedCount > 0 ? 0.88 : 0.6,
       evidenceRefs: `${researcher.name}, ${judges.length} Judges`,
       executionStatus: providerErrors && incomingFixtures.length === 0 ? 'FAILED' : 'COMPLETED',
@@ -4674,7 +5754,7 @@ async function runDailyFunnel(
       shortlistedCount: shortlisted.length,
       verifiedCount,
       rejectedCount,
-      combinationsBuilt: freshCombinations.length,
+      combinationsBuilt: specialCombinations.length,
     };
   } finally {
     pipelineRunning = false;
@@ -4692,20 +5772,29 @@ async function runSettlementPass(state: ServerState, secrets: ServerSecrets) {
     const fdProvider = state.providers.find((p) => p.providerType === 'FOOTBALL_DATA' && p.enabled);
     const fdKey = fdProvider ? getProviderSecretKey(fdProvider, secrets) : null;
     if (fdProvider && fdKey) {
+      const fdInfo = getProviderSecretInfo(fdProvider, secrets);
       incomingFixtures = fuseFixturesWithStatsAndOdds(
         incomingFixtures,
-        await fetchFromFootballDataOrg(fdProvider, fdKey, state)
+        await fetchFromFootballDataOrg(fdProvider, fdKey, state, { keySource: fdInfo.source })
       );
     }
 
-    // Collect distinct dates of any pending predictions so yesterday's matches ALWAYS settle after midnight
+    // Collect distinct dates of ALL pending predictions (goals + cards + attackers) so yesterday's matches ALWAYS settle after midnight
     const pendingDates = new Set<string>([todayUtc3]);
-    for (const p of state.predictions) {
-      if (p.verificationStatus === 'VERIFIED' && p.settlementStatus === 'PENDING') {
-        const d = p.matchDateUtc3 || formatUtc3Date(p.kickoffIso);
+    const collectPendingDate = (item: {
+      verificationStatus: string;
+      settlementStatus: string;
+      matchDateUtc3?: string;
+      kickoffIso: string;
+    }) => {
+      if (item.verificationStatus === 'VERIFIED' && item.settlementStatus === 'PENDING') {
+        const d = item.matchDateUtc3 || formatUtc3Date(item.kickoffIso);
         if (/^\d{4}-\d{2}-\d{2}$/.test(d)) pendingDates.add(d);
       }
-    }
+    };
+    for (const p of state.predictions) collectPendingDate(p);
+    for (const c of state.cardPredictions ?? []) collectPendingDate(c);
+    for (const a of state.attackerPredictions ?? []) collectPendingDate(a);
     const afProvider = state.providers.find((p) => p.providerType === 'API_FOOTBALL' && p.enabled);
     const afKey = afProvider ? getProviderSecretKey(afProvider, secrets) : null;
     if (afProvider && afKey) {
@@ -4737,17 +5826,84 @@ async function runSettlementPass(state: ServerState, secrets: ServerSecrets) {
 
     const predById = new Map<string, MatchPrediction>(state.predictions.map((p) => [p.id, p]));
     state.combinations = state.combinations.map((c) => settleCombination(c, predById));
-    const settledCardsCount = await settlePlayerCardPredictions(state, secrets).catch(() => 0);
+    const sharedCaches = createFixtureSettlementCaches();
+    const settledCardsCount = await settlePlayerCardPredictions(state, secrets, sharedCaches).catch(
+      () => 0
+    );
+    const settledAttackersCount = await settlePlayerAttackerPredictions(
+      state,
+      secrets,
+      sharedCaches
+    ).catch(() => 0);
     state.settings.lastSettlementIso = new Date().toISOString();
     saveState(state);
 
-    // Automatically trigger post-mortem learning & winning-games-only threshold calibration after newly settled picks
-    if (settledCount > 0) {
+    // Automatically trigger post-mortem learning & threshold calibration after any newly settled pick
+    const totalSettledNow = settledCount + settledCardsCount + settledAttackersCount;
+    if (totalSettledNow > 0) {
       await runPostMortemAnalysis(state, secrets, 'AUTO_POST_SETTLEMENT').catch(() => {});
     }
-    return { settledCount: settledCount + settledCardsCount };
+    return { settledCount: totalSettledNow };
   } finally {
     settlementRunning = false;
+  }
+}
+
+let lastPlayerRefreshMs = 0;
+
+async function runPlayerMarketsRefresh(
+  triggerLabel: string,
+  state: ServerState,
+  secrets: ServerSecrets
+): Promise<void> {
+  if (pipelineRunning) return;
+  pipelineRunning = true;
+  try {
+    const nowMs = Date.now();
+    const scheduledToday = state.fixtures.filter(
+      (f) =>
+        f.matchStatus === 'SCHEDULED' &&
+        (f.kickoffEpochMs === 0 || f.kickoffEpochMs > nowMs - 15 * 60_000)
+    );
+    if (scheduledToday.length === 0) return;
+
+    const res = await runPlayerMarketsPipeline(state, secrets, scheduledToday);
+    if (res.cardRecords.length > 0) {
+      state.cardPredictions = mergeByIdPreferSettled(
+        res.cardRecords,
+        state.cardPredictions ?? []
+      ).slice(0, 120);
+    }
+    if (res.attackerRecords.length > 0) {
+      state.attackerPredictions = mergeByIdPreferSettled(
+        res.attackerRecords,
+        state.attackerPredictions ?? []
+      ).slice(0, 120);
+    }
+    const coordinator = state.agents.find((a) => a.agentCode === 'AGENT_01') || state.agents[0];
+    if (coordinator) {
+      state.agentTasks = [
+        {
+          id: `task_player_${Date.now()}`,
+          pipelineRunId: `player_${Date.now()}`,
+          agentId: coordinator.id,
+          stage: triggerLabel,
+          inputRefs: `${res.fixturesWithContext} fixtures with lineup/team news`,
+          outputSummary: `Refreshed player markets: ${res.cardVerifiedCount} cards, ${res.attackerVerifiedCount} G/A verified.`,
+          confidence: res.cardVerifiedCount + res.attackerVerifiedCount > 0 ? 0.85 : 0.55,
+          evidenceRefs: 'Player Markets Pipeline',
+          executionStatus:
+            res.errorNote && res.cardVerifiedCount + res.attackerVerifiedCount === 0
+              ? ('FAILED' as const)
+              : ('COMPLETED' as const),
+          createdAt: new Date().toISOString(),
+        },
+        ...state.agentTasks,
+      ].slice(0, 200);
+    }
+    saveState(state);
+  } finally {
+    pipelineRunning = false;
   }
 }
 
@@ -4767,40 +5923,78 @@ function triggerAutoRunIfNeeded(
       (p.matchDateUtc3 === todayUtc3 || koMs > now)
     );
   });
+  // Detect if fixtures are entering the ~75 min pre-kickoff official lineup window while player picks are still PROJECTED or missing
+  const activeCardsToday = (state.cardPredictions ?? []).filter(
+    (c) => c.verificationStatus === 'VERIFIED' && c.settlementStatus === 'PENDING' && c.matchDateUtc3 === todayUtc3
+  );
+  const activeAttackersToday = (state.attackerPredictions ?? []).filter(
+    (a) => a.verificationStatus === 'VERIFIED' && a.settlementStatus === 'PENDING' && a.matchDateUtc3 === todayUtc3
+  );
+  const lineupWindowDue = state.fixtures.some((f) => {
+    if (f.matchStatus !== 'SCHEDULED') return false;
+    const koMs = parseIsoEpochOrZero(f.kickoffIso);
+    const inWindow = koMs > now + 5 * 60_000 && koMs <= now + 75 * 60_000;
+    if (!inWindow) return false;
+    const hasConfirmedCard = activeCardsToday.some(
+      (c) => c.fixtureId === f.id && c.lineupStatus === 'CONFIRMED'
+    );
+    const hasConfirmedAtt = activeAttackersToday.some(
+      (a) => a.fixtureId === f.id && a.lineupStatus === 'CONFIRMED'
+    );
+    return !hasConfirmedCard || !hasConfirmedAtt;
+  });
+  const missingPlayerMarketsToday =
+    activeUpcoming.length > 0 && (activeCardsToday.length === 0 || activeAttackersToday.length === 0);
+
   const alreadyRanToday = state.lastScheduledRunDateUtc3 === todayUtc3;
   const lastRunMs = state.settings.lastRunIso ? Date.parse(state.settings.lastRunIso) : 0;
   const sinceLastRunMs = Number.isFinite(lastRunMs) && lastRunMs > 0 ? now - lastRunMs : Infinity;
 
-  const retryCooldownMs = alreadyRanToday
-    ? lastFetchHadFixtures
-      ? 30 * 60_000
-      : 10 * 60_000
-    : 5 * 60_000;
-
   if (
     !pipelineRunning &&
     state.settings.automationEnabled &&
-    (!alreadyRanToday || activeUpcoming.length === 0) &&
-    hasConfiguredFixtureProvider(state, secrets) &&
-    now - lastAutoBootstrapMs > retryCooldownMs &&
-    sinceLastRunMs > retryCooldownMs
+    hasConfiguredFixtureProvider(state, secrets)
   ) {
-    lastAutoBootstrapMs = now;
-    void runDailyFunnel(triggerLabel, state, secrets).catch(() => {});
-    return true;
+    if (!alreadyRanToday || activeUpcoming.length === 0) {
+      const fullCooldownMs = alreadyRanToday
+        ? lastFetchHadFixtures
+          ? 30 * 60_000
+          : 10 * 60_000
+        : 5 * 60_000;
+      if (now - lastAutoBootstrapMs > fullCooldownMs && sinceLastRunMs > fullCooldownMs) {
+        lastAutoBootstrapMs = now;
+        void runDailyFunnel(triggerLabel, state, secrets).catch(() => {});
+        return true;
+      }
+    } else if (lineupWindowDue || missingPlayerMarketsToday) {
+      const playerCooldownMs = lineupWindowDue ? 15 * 60_000 : 20 * 60_000;
+      if (now - lastPlayerRefreshMs > playerCooldownMs) {
+        lastPlayerRefreshMs = now;
+        void runPlayerMarketsRefresh(
+          lineupWindowDue ? 'LINEUP_WINDOW_REFRESH' : 'PLAYER_MARKETS_BACKFILL',
+          state,
+          secrets
+        ).catch(() => {});
+        return true;
+      }
+    }
   }
   return false;
 }
 
 function triggerSettlementIfDue(state: ServerState, secrets: ServerSecrets) {
   const now = Date.now();
-  const hasDuePending = state.predictions.some(
-    (p) =>
-      p.verificationStatus === 'VERIFIED' &&
-      p.settlementStatus === 'PENDING' &&
-      parseIsoEpochOrZero(p.kickoffIso) > 0 &&
-      now - parseIsoEpochOrZero(p.kickoffIso) > 115 * 60_000
-  );
+  const isDuePending = (item: { verificationStatus: string; settlementStatus: string; kickoffIso: string }) =>
+    item.verificationStatus === 'VERIFIED' &&
+    item.settlementStatus === 'PENDING' &&
+    parseIsoEpochOrZero(item.kickoffIso) > 0 &&
+    now - parseIsoEpochOrZero(item.kickoffIso) > 115 * 60_000;
+
+  const hasDuePending =
+    state.predictions.some(isDuePending) ||
+    (state.cardPredictions ?? []).some(isDuePending) ||
+    (state.attackerPredictions ?? []).some(isDuePending);
+
   if (
     hasDuePending &&
     !settlementRunning &&
@@ -4967,6 +6161,7 @@ async function startServer() {
     );
     res.setHeader('Content-Type', 'image/svg+xml');
     res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('Access-Control-Allow-Origin', '*');
     return res.send(fallbackSvg);
   });
 
@@ -5066,8 +6261,8 @@ async function startServer() {
         (c) =>
           c.verificationStatus === 'VERIFIED' &&
           c.publishedBeforeKickoff !== false &&
-          c.confirmedStarter === true &&
-          c.playerName
+          (c.confirmedStarter === true || c.lineupStatus === 'PROJECTED' || c.lineupStatus === 'CONFIRMED') &&
+          Boolean(c.playerName)
       )
       .map((c) => ({
         id: c.id,
@@ -5080,7 +6275,9 @@ async function startServer() {
         playerName: c.playerName,
         playerTeam: c.playerTeam,
         position: c.position,
-        confirmedStarter: true,
+        confirmedStarter: c.confirmedStarter === true,
+        lineupStatus: c.lineupStatus || (c.confirmedStarter ? 'CONFIRMED' : 'PROJECTED'),
+        dataBasis: c.dataBasis || (c.confirmedStarter ? 'Official Lineup' : 'Matchday Team News'),
         refereeName: c.refereeName ?? null,
         bookingAngle: scrubPublicBookingAngle(c.bookingAngle),
         bookingProbability:
@@ -5111,9 +6308,64 @@ async function startServer() {
         updatedAt: c.updatedAt,
       }));
 
+    const publicAttackerPredictions: PlayerAttackerPrediction[] = (state.attackerPredictions ?? [])
+      .filter(
+        (a) =>
+          a.verificationStatus === 'VERIFIED' &&
+          a.publishedBeforeKickoff !== false &&
+          (a.confirmedStarter === true || a.lineupStatus === 'PROJECTED' || a.lineupStatus === 'CONFIRMED') &&
+          Boolean(a.playerName)
+      )
+      .map((a) => ({
+        id: a.id,
+        fixtureId: a.fixtureId,
+        homeTeam: a.homeTeam,
+        awayTeam: a.awayTeam,
+        competition: a.competition,
+        kickoffIso: a.kickoffIso,
+        matchDateUtc3: a.matchDateUtc3 || formatUtc3Date(a.kickoffIso),
+        playerName: a.playerName,
+        playerTeam: a.playerTeam,
+        position: a.position,
+        attackerRole: a.attackerRole || a.position,
+        marketType: 'SCORE_OR_ASSIST' as const,
+        confirmedStarter: a.confirmedStarter === true,
+        lineupStatus: a.lineupStatus || (a.confirmedStarter ? 'CONFIRMED' : 'PROJECTED'),
+        dataBasis: a.dataBasis || (a.confirmedStarter ? 'Official Lineup' : 'Matchday Team News'),
+        flairAngle: scrubPublicBookingAngle(a.flairAngle),
+        recentFormSummary: a.recentFormSummary ? scrubPublicBookingAngle(a.recentFormSummary) : undefined,
+        goalAssistProbability:
+          typeof a.goalAssistProbability === 'number' ? a.goalAssistProbability : undefined,
+        confidenceScore: typeof a.confidenceScore === 'number' ? a.confidenceScore : undefined,
+        criticPasses: typeof a.criticPasses === 'number' ? a.criticPasses : undefined,
+        criticCount: typeof a.criticCount === 'number' ? a.criticCount : undefined,
+        verdictSummary: a.verdictSummary ? scrubPublicBookingAngle(a.verdictSummary) : undefined,
+        supportingClaims: (a.supportingClaims ?? []).map((sc) => ({
+          claim: scrubPublicBookingAngle(sc.claim),
+          source: sanitizePublicCopy(sc.source),
+        })),
+        contradictingClaims: (a.contradictingClaims ?? []).map((sc) => ({
+          claim: scrubPublicBookingAngle(sc.claim),
+          source: sanitizePublicCopy(sc.source),
+        })),
+        appliedThreshold: typeof a.appliedThreshold === 'number' ? a.appliedThreshold : undefined,
+        thresholdMargin: typeof a.thresholdMargin === 'number' ? a.thresholdMargin : undefined,
+        isAboveThreshold: typeof a.isAboveThreshold === 'boolean' ? a.isAboveThreshold : undefined,
+        homeCrestUrl: a.homeCrestUrl || getCachedTeamCrest(state, a.homeTeam),
+        awayCrestUrl: a.awayCrestUrl || getCachedTeamCrest(state, a.awayTeam),
+        verificationStatus: 'VERIFIED' as const,
+        settlementStatus: a.settlementStatus,
+        settledOutcomeType: a.settledOutcomeType ?? null,
+        publishedBeforeKickoff: a.publishedBeforeKickoff ?? true,
+        publishedAtIso: a.publishedAtIso ?? null,
+        createdAt: a.createdAt,
+        updatedAt: a.updatedAt,
+      }));
+
     const verifiedFixtureIds = new Set([
       ...verifiedPredictions.map((p) => p.fixtureId),
       ...publicCardPredictions.map((c) => c.fixtureId),
+      ...publicAttackerPredictions.map((a) => a.fixtureId),
     ]);
     const publicFixtures = state.fixtures
       .filter((f) => verifiedFixtureIds.has(f.id))
@@ -5122,17 +6374,20 @@ async function startServer() {
         homeCrestUrl: f.homeCrestUrl || getCachedTeamCrest(state, f.homeTeam),
         awayCrestUrl: f.awayCrestUrl || getCachedTeamCrest(state, f.awayTeam),
       }));
+    const specialCombinationsOnly = state.combinations.filter(isSpecialCombination);
     const performance = evaluatePerformance(
       verifiedPredictions,
-      state.combinations,
-      publicCardPredictions
+      specialCombinationsOnly,
+      publicCardPredictions,
+      publicAttackerPredictions
     );
 
     const payload: PublicDashboardPayload = {
       fixtures: publicFixtures,
       predictions: verifiedPredictions,
       cardPredictions: publicCardPredictions,
-      combinations: state.combinations,
+      attackerPredictions: publicAttackerPredictions,
+      combinations: specialCombinationsOnly,
       performance,
       metadata: {
         lastRunIso: state.settings.lastRunIso,
@@ -5155,6 +6410,7 @@ async function startServer() {
     res.json({
       authenticated,
       hasCustomPasscode: Boolean(secrets.passcodeHash),
+      passcodeConfigured: isAdminPasscodeConfigured(secrets),
     });
   });
 
@@ -5170,8 +6426,14 @@ async function startServer() {
         error: 'Too many login attempts. Wait 15 minutes or verify your code before retrying.',
       });
     }
+    if (!isAdminPasscodeConfigured(secrets)) {
+      return res.status(503).json({
+        authenticated: false,
+        error: 'Owner passcode is not configured on the server. Set ADMIN_PASSCODE in the environment.',
+      });
+    }
     const passphrase = String(req.body?.passphrase || '').trim();
-    const rememberDevice = req.body?.rememberDevice === true;
+    const rememberDevice = req.body?.rememberDevice !== false;
     if (!passphrase || !verifyAdminPasscode(passphrase, secrets)) {
       return res.status(401).json({ authenticated: false, error: 'Invalid owner passcode.' });
     }
@@ -5191,12 +6453,16 @@ async function startServer() {
   });
 
   app.post('/api/admin/logout', (req, res) => {
+    if (!isTrustedOriginOrClient(req)) {
+      return res.status(403).json({ authenticated: false, error: 'Cross-origin request rejected.' });
+    }
     const isHttps =
       req.secure || String(req.headers['x-forwarded-proto'] || '').toLowerCase().includes('https');
     res.clearCookie(SESSION_COOKIE_NAME, {
       path: '/',
       sameSite: isHttps ? 'none' : 'lax',
       secure: isHttps,
+      ...(isHttps ? { partitioned: true } : {}),
     });
     return res.json({ authenticated: false });
   });
@@ -5224,7 +6490,8 @@ async function startServer() {
       saveSecrets(secrets);
     }
 
-    const freshToken = signSessionToken(secrets.sessionSigningSecret);
+    const rememberDevice = req.body?.rememberDevice !== false;
+    const freshToken = signSessionToken(secrets.sessionSigningSecret, rememberDevice);
     const isHttps =
       req.secure || String(req.headers['x-forwarded-proto'] || '').toLowerCase().includes('https');
     res.cookie(SESSION_COOKIE_NAME, freshToken, {
@@ -5232,7 +6499,7 @@ async function startServer() {
       sameSite: isHttps ? 'none' : 'lax',
       secure: isHttps,
       ...(isHttps ? { partitioned: true } : {}),
-      maxAge: 7 * 24 * 3_600_000,
+      maxAge: (rememberDevice ? 30 : 1) * 24 * 3_600_000,
       path: '/',
     });
     return res.json({
@@ -5260,8 +6527,10 @@ async function startServer() {
           };
         }
         const base = provider.endpoint.replace(/\/+$/, '');
+        const { key: fdKeyVal, source: fdSource } = getProviderSecretInfo(provider, secrets);
+        const fdSourceLabel = fdSource === 'vault' ? 'vault key' : 'env secret';
         const resp = await fetch(`${base}/competitions`, {
-          headers: { 'X-Auth-Token': key },
+          headers: { 'X-Auth-Token': fdKeyVal || key },
           redirect: 'error',
           signal: AbortSignal.timeout(12_000),
         });
@@ -5271,12 +6540,16 @@ async function startServer() {
         if (!resp.ok) {
           provider.status = 'ERROR';
           provider.lastError = redactSensitiveText(
-            `football-data.org HTTP ${resp.status}: ${body.slice(0, 140) || 'Invalid token'}`,
+            `football-data.org HTTP ${resp.status} (${fdSourceLabel}): ${body.slice(0, 140) || 'Invalid token'}`,
             secrets
           );
+          if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+            providerAuthBackoffUntil.set(provider.id, Date.now() + 30 * 60_000);
+          }
           return { success: false, status: 'ERROR', latencyMs, message: provider.lastError };
         }
-        const parsed = JSON.parse(body || '{}');
+        providerAuthBackoffUntil.delete(provider.id);
+        const parsed = safeJsonParse<any>(body || '{}') || {};
         const count = Array.isArray(parsed?.competitions) ? parsed.competitions.length : 0;
         provider.status = 'CONNECTED';
         provider.lastError = null;
@@ -5331,7 +6604,7 @@ async function startServer() {
           );
           return { success: false, status: 'ERROR', latencyMs, message: provider.lastError };
         }
-        const parsed = JSON.parse(body || '{}');
+        const parsed = safeJsonParse<any>(body || '{}') || {};
         const apiErr = formatApiFootballErrors(parsed?.errors);
         if (apiErr) {
           provider.status = 'ERROR';
@@ -5538,6 +6811,7 @@ async function startServer() {
       fixturesCount: state.fixtures.length,
       predictionsCount: state.predictions.length,
       cardPredictionsCount: (state.cardPredictions ?? []).length,
+      attackerPredictionsCount: (state.attackerPredictions ?? []).length,
       combinationsCount: state.combinations.length,
       adminSecretPath: ADMIN_SECRET_PATH,
       hasCustomPasscode: Boolean(secrets.passcodeHash),
@@ -5562,14 +6836,25 @@ async function startServer() {
     if (typeof body.cardsThreshold === 'number' && Number.isFinite(body.cardsThreshold)) {
       state.settings.cardsThreshold = Math.min(0.85, Math.max(0.45, body.cardsThreshold));
     }
+    if (typeof body.attackerThreshold === 'number' && Number.isFinite(body.attackerThreshold)) {
+      state.settings.attackerThreshold = Math.min(0.85, Math.max(0.45, body.attackerThreshold));
+    }
     if (typeof body.automationEnabled === 'boolean') {
       state.settings.automationEnabled = body.automationEnabled;
     }
     if (body.postMortemProviderId === null || typeof body.postMortemProviderId === 'string') {
-      state.settings.postMortemProviderId = body.postMortemProviderId || null;
+      const nextProvId = body.postMortemProviderId ? body.postMortemProviderId.trim() : null;
+      if (nextProvId && !state.providers.some((p) => p.id === nextProvId)) {
+        return res.status(400).json({ error: 'Selected post-mortem provider does not exist.' });
+      }
+      state.settings.postMortemProviderId = nextProvId;
     }
     if (body.postMortemModelId === null || typeof body.postMortemModelId === 'string') {
-      state.settings.postMortemModelId = body.postMortemModelId || null;
+      const nextModelId = body.postMortemModelId ? body.postMortemModelId.trim() : null;
+      if (nextModelId && !state.models.some((m) => m.id === nextModelId)) {
+        return res.status(400).json({ error: 'Selected post-mortem model does not exist.' });
+      }
+      state.settings.postMortemModelId = nextModelId;
     }
     if (typeof body.autoTuneThresholdsEnabled === 'boolean') {
       state.settings.autoTuneThresholdsEnabled = body.autoTuneThresholdsEnabled;
@@ -5676,6 +6961,7 @@ async function startServer() {
       provider.status = 'UNTESTED';
       provider.enabled = true;
       provider.lastError = null;
+      providerAuthBackoffUntil.delete(provider.id);
     }
     provider.updatedAt = new Date().toISOString();
 
@@ -5699,6 +6985,7 @@ async function startServer() {
     if (!provider) return res.status(404).json({ error: 'Provider not found.' });
 
     delete secrets.providerKeys[provider.id];
+    providerAuthBackoffUntil.delete(provider.id);
     saveSecrets(secrets);
 
     provider.lastError = null;
@@ -5800,12 +7087,17 @@ async function startServer() {
     if (result.models.length > 0) {
       const existingById = new Map(state.models.map((m) => [m.id, m]));
       const alreadySelectedCount = state.models.filter(
-        (m) => m.providerId === provider.id && m.selectedForPool
+        (m) => m.providerId === provider.id && m.selectedForPool && isEligibleChatModel(m)
       ).length;
+      let picked = alreadySelectedCount;
 
-      result.models.forEach((dm, idx) => {
+      result.models.forEach((dm) => {
         const prev = existingById.get(dm.id);
-        const autoSelect = prev ? prev.selectedForPool : alreadySelectedCount === 0 && idx < 3;
+        const eligible = isEligibleChatModel(dm);
+        const autoSelect = prev
+          ? Boolean(prev.selectedForPool && eligible)
+          : alreadySelectedCount === 0 && eligible && picked < 3;
+        if (!prev && autoSelect) picked++;
         existingById.set(dm.id, { ...dm, selectedForPool: autoSelect });
       });
       state.models = Array.from(existingById.values());
@@ -5884,6 +7176,69 @@ async function startServer() {
     });
   });
 
+  app.get('/api/admin/post-mortem/memory', requireAdmin, (_req, res) => {
+    return res.json({
+      memory: state.postMortem ?? buildDefaultPostMortemState(),
+      thresholds: {
+        over25Threshold: state.settings.over25Threshold,
+        bttsThreshold: state.settings.bttsThreshold,
+        cardsThreshold: state.settings.cardsThreshold ?? 0.52,
+        attackerThreshold: state.settings.attackerThreshold ?? 0.5,
+      },
+    });
+  });
+
+  app.post('/api/admin/post-mortem/memory/merge', requireAdmin, (req, res) => {
+    const incomingMemory = req.body?.memory as Partial<PostMortemState> | undefined;
+    const incomingThresholds = req.body?.thresholds as
+      | {
+          over25Threshold?: number;
+          bttsThreshold?: number;
+          cardsThreshold?: number;
+          attackerThreshold?: number;
+        }
+      | undefined;
+    const localPm = state.postMortem ?? buildDefaultPostMortemState();
+    const merged = mergePostMortemMemory(localPm, incomingMemory);
+    state.postMortem = merged;
+
+    const cloudIsNewer = Boolean(
+      incomingMemory?.lastAnalyzedIso &&
+        (!localPm.lastAnalyzedIso || incomingMemory.lastAnalyzedIso > localPm.lastAnalyzedIso)
+    );
+    if (cloudIsNewer && incomingThresholds) {
+      if (
+        typeof incomingThresholds.over25Threshold === 'number' &&
+        Number.isFinite(incomingThresholds.over25Threshold)
+      ) {
+        state.settings.over25Threshold = Math.min(0.85, Math.max(0.45, incomingThresholds.over25Threshold));
+      }
+      if (
+        typeof incomingThresholds.bttsThreshold === 'number' &&
+        Number.isFinite(incomingThresholds.bttsThreshold)
+      ) {
+        state.settings.bttsThreshold = Math.min(0.85, Math.max(0.45, incomingThresholds.bttsThreshold));
+      }
+      if (
+        typeof incomingThresholds.cardsThreshold === 'number' &&
+        Number.isFinite(incomingThresholds.cardsThreshold)
+      ) {
+        state.settings.cardsThreshold = Math.min(0.85, Math.max(0.45, incomingThresholds.cardsThreshold));
+      }
+      if (
+        typeof incomingThresholds.attackerThreshold === 'number' &&
+        Number.isFinite(incomingThresholds.attackerThreshold)
+      ) {
+        state.settings.attackerThreshold = Math.min(
+          0.85,
+          Math.max(0.45, incomingThresholds.attackerThreshold)
+        );
+      }
+    }
+    saveState(state);
+    return res.json(buildAdminPayload());
+  });
+
   app.post('/api/admin/vault/export', requireAdmin, (req, res) => {
     const passcode = String(req.body?.passcode || '').trim();
     if (!passcode || !verifyAdminPasscode(passcode, secrets)) {
@@ -5932,7 +7287,70 @@ async function startServer() {
   });
 
   app.post('/api/admin/manual-settle', requireAdmin, (req, res) => {
-    const { predictionId, homeGoals, awayGoals, matchStatus = 'FINISHED' } = req.body ?? {};
+    const {
+      predictionId,
+      cardPredictionId,
+      attackerPredictionId,
+      outcomeStatus,
+      settledCardType,
+      settledOutcomeType,
+      homeGoals,
+      awayGoals,
+      matchStatus = 'FINISHED',
+    } = req.body ?? {};
+    const nowIso = new Date().toISOString();
+
+    if (typeof cardPredictionId === 'string' && cardPredictionId.trim()) {
+      const cards = state.cardPredictions ?? [];
+      const card = cards.find((c) => c.id === cardPredictionId.trim());
+      if (!card) return res.status(404).json({ error: 'Card prediction not found.' });
+      const ALLOWED_OUTCOMES = new Set(['WON', 'LOST', 'VOID', 'POSTPONED']);
+      if (!ALLOWED_OUTCOMES.has(outcomeStatus)) {
+        return res.status(400).json({ error: 'Valid outcomeStatus (WON/LOST/VOID/POSTPONED) is required.' });
+      }
+      const nextCardType: CardSettlementType =
+        outcomeStatus === 'WON'
+          ? settledCardType === 'RED' || settledCardType === 'SECOND_YELLOW'
+            ? settledCardType
+            : 'YELLOW'
+          : 'NONE';
+      state.cardPredictions = cards.map((c) =>
+        c.id === card.id
+          ? { ...c, settlementStatus: outcomeStatus, settledCardType: nextCardType, updatedAt: nowIso }
+          : c
+      );
+      saveState(state);
+      return res.json(buildAdminPayload());
+    }
+
+    if (typeof attackerPredictionId === 'string' && attackerPredictionId.trim()) {
+      const attackers = state.attackerPredictions ?? [];
+      const att = attackers.find((a) => a.id === attackerPredictionId.trim());
+      if (!att) return res.status(404).json({ error: 'Attacker prediction not found.' });
+      const ALLOWED_OUTCOMES = new Set(['WON', 'LOST', 'VOID', 'POSTPONED']);
+      if (!ALLOWED_OUTCOMES.has(outcomeStatus)) {
+        return res.status(400).json({ error: 'Valid outcomeStatus (WON/LOST/VOID/POSTPONED) is required.' });
+      }
+      const nextOutcomeType: AttackerSettlementType =
+        outcomeStatus === 'WON'
+          ? settledOutcomeType === 'ASSIST' || settledOutcomeType === 'GOAL_AND_ASSIST'
+            ? settledOutcomeType
+            : 'GOAL'
+          : 'NONE';
+      state.attackerPredictions = attackers.map((a) =>
+        a.id === att.id
+          ? {
+              ...a,
+              settlementStatus: outcomeStatus,
+              settledOutcomeType: nextOutcomeType,
+              updatedAt: nowIso,
+            }
+          : a
+      );
+      saveState(state);
+      return res.json(buildAdminPayload());
+    }
+
     if (typeof predictionId !== 'string' || !predictionId.trim()) {
       return res.status(400).json({ error: 'Valid predictionId is required.' });
     }
@@ -5955,16 +7373,27 @@ async function startServer() {
     const pred = state.predictions.find((p) => p.id === predictionId);
     if (!pred) return res.status(404).json({ error: 'Prediction not found.' });
     const fx = state.fixtures.find((f) => f.id === pred.fixtureId);
-    if (fx) {
-      fx.matchStatus = matchStatus;
-      fx.homeGoals = typeof homeGoals === 'number' ? homeGoals : fx.homeGoals;
-      fx.awayGoals = typeof awayGoals === 'number' ? awayGoals : fx.awayGoals;
-      const settled = settlePrediction(pred, fx);
-      state.predictions = state.predictions.map((p) => (p.id === pred.id ? settled : p));
-      const predMap = new Map(state.predictions.map((p) => [p.id, p]));
-      state.combinations = state.combinations.map((c) => settleCombination(c, predMap));
-      saveState(state);
+    if (!fx) return res.status(404).json({ error: 'Fixture for prediction not found.' });
+
+    const resolvedHome = typeof homeGoals === 'number' ? homeGoals : fx.homeGoals;
+    const resolvedAway = typeof awayGoals === 'number' ? awayGoals : fx.awayGoals;
+    if (
+      matchStatus === 'FINISHED' &&
+      (typeof resolvedHome !== 'number' || typeof resolvedAway !== 'number')
+    ) {
+      return res
+        .status(400)
+        .json({ error: 'homeGoals and awayGoals are required when settling a FINISHED match.' });
     }
+
+    fx.matchStatus = matchStatus;
+    fx.homeGoals = resolvedHome;
+    fx.awayGoals = resolvedAway;
+    const settled = settlePrediction(pred, fx);
+    state.predictions = state.predictions.map((p) => (p.id === pred.id ? settled : p));
+    const predMap = new Map(state.predictions.map((p) => [p.id, p]));
+    state.combinations = state.combinations.map((c) => settleCombination(c, predMap));
+    saveState(state);
     return res.json(buildAdminPayload());
   });
 
@@ -5996,13 +7425,20 @@ async function startServer() {
         await runDailyFunnel('AUTO_SCHEDULE_00_00_UTC3', state, secrets);
       }
 
-      const hasDuePending = state.predictions.some(
-        (p) =>
-          p.verificationStatus === 'VERIFIED' &&
-          p.settlementStatus === 'PENDING' &&
-          parseIsoEpochOrZero(p.kickoffIso) > 0 &&
-          now - parseIsoEpochOrZero(p.kickoffIso) > 110 * 60_000
-      );
+      const isDue = (item: {
+        verificationStatus: string;
+        settlementStatus: string;
+        kickoffIso: string;
+      }) =>
+        item.verificationStatus === 'VERIFIED' &&
+        item.settlementStatus === 'PENDING' &&
+        parseIsoEpochOrZero(item.kickoffIso) > 0 &&
+        now - parseIsoEpochOrZero(item.kickoffIso) > 110 * 60_000;
+
+      const hasDuePending =
+        state.predictions.some(isDue) ||
+        (state.cardPredictions ?? []).some(isDue) ||
+        (state.attackerPredictions ?? []).some(isDue);
       if (hasDuePending) {
         await runSettlementPass(state, secrets);
       } else {
@@ -6012,6 +7448,28 @@ async function startServer() {
       // keep background scheduler resilient
     }
   }, 60_000);
+
+  // Unknown API routes always return JSON 404 instead of falling through to SPA HTML
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  // Global JSON error handler (handles malformed JSON request bodies cleanly)
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) {
+      return;
+    }
+    if (
+      err instanceof SyntaxError &&
+      'status' in err &&
+      (err as { status?: number }).status === 400
+    ) {
+      return res.status(400).json({ error: 'Malformed JSON request body.' });
+    }
+    console.error('Unhandled server error:', err instanceof Error ? err.message : err);
+    return res.status(500).json({ error: 'Internal server error.' });
+  });
 
   // ---------------- VITE / STATIC SERVING ----------------
   if (process.env.NODE_ENV !== 'production') {
@@ -6037,4 +7495,7 @@ async function startServer() {
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

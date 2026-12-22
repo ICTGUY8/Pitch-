@@ -40,9 +40,11 @@ import {
   discoverModelsForProviderApi,
   exportEncryptedVaultApi,
   fetchAdminState,
+  fetchPostMortemMemoryApi,
   fetchPublicDashboard,
   loginAdmin,
   logoutAdmin,
+  mergePostMortemMemoryApi,
   restoreEncryptedVaultApi,
   saveProviderConfigApi,
   testProviderConnectionApi,
@@ -57,7 +59,9 @@ import {
 import {
   OWNER_EMAIL,
   loadOwnerVaultFromFirestore,
+  loadPostMortemMemoryFromFirestore,
   saveOwnerVaultToFirestore,
+  savePostMortemMemoryToFirestore,
   signInOwnerWithGoogle,
   signOutOwner,
   subscribeOwnerAuth,
@@ -83,9 +87,12 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
   const [authenticated, setAuthenticated] = useState(false);
   const [hasCustomPasscodeHint, setHasCustomPasscodeHint] = useState(false);
   const [passphrase, setPassphrase] = useState('');
-  const [rememberDevice, setRememberDevice] = useState(false);
+  const [rememberDevice, setRememberDevice] = useState(true);
   const [authError, setAuthError] = useState<AppErrorState | null>(null);
   const sessionPasscodeRef = useRef<string | null>(null);
+  const [lastMemorySyncIso, setLastMemorySyncIso] = useState<string | null>(null);
+  const [reauthDraft, setReauthDraft] = useState('');
+  const [reauthPending, setReauthPending] = useState<{ label: string; retry: () => Promise<void> } | null>(null);
 
   const [adminData, setAdminData] = useState<AdminDashboardPayload | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -93,7 +100,16 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
   const [errorModal, setErrorModal] = useState<{ state: AppErrorState; onRetry?: () => void } | null>(null);
   const [baseUrlAlertId, setBaseUrlAlertId] = useState<string | null>(null);
 
+  const isSessionExpiredError = (err: unknown): boolean => {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    return /\b401\b|session|unauthorized|access required|verification/i.test(msg);
+  };
+
   const showError = (err: unknown, context: string, onRetry?: () => void) => {
+    if (isSessionExpiredError(err) && onRetry) {
+      setReauthPending({ label: context, retry: async () => { onRetry(); } });
+      return;
+    }
     setErrorModal({
       state: parseFriendlyError(err, context),
       onRetry,
@@ -131,8 +147,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
   const [over25Th, setOver25Th] = useState(0.52);
   const [bttsTh, setBttsTh] = useState(0.52);
   const [cardsTh, setCardsTh] = useState(0.52);
-  const [pmProviderId, setPmProviderId] = useState<string>('');
-  const [pmModelId, setPmModelId] = useState<string>('');
+  const [attackerTh, setAttackerTh] = useState(0.5);
   const [autoTuneEnabled, setAutoTuneEnabled] = useState(true);
 
   // Owner Google Sign-In & Firestore Cloud Sync
@@ -144,8 +159,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
     setOver25Th(payload.settings.over25Threshold);
     setBttsTh(payload.settings.bttsThreshold);
     setCardsTh(payload.settings.cardsThreshold ?? 0.52);
-    setPmProviderId(payload.settings.postMortemProviderId || '');
-    setPmModelId(payload.settings.postMortemModelId || '');
+    setAttackerTh(payload.settings.attackerThreshold ?? 0.5);
     setAutoTuneEnabled(payload.settings.autoTuneThresholdsEnabled !== false);
     setHasCustomPasscodeHint(Boolean(payload.hasCustomPasscode));
   };
@@ -165,9 +179,45 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
     }
   };
 
+  const syncPostMortemMemoryToCloud = async (): Promise<boolean> => {
+    if (!ownerUser) return false;
+    try {
+      const serverMem = await fetchPostMortemMemoryApi();
+      const syncedAt = await savePostMortemMemoryToFirestore(
+        serverMem.memory,
+        serverMem.thresholds
+      );
+      setLastMemorySyncIso(syncedAt);
+      return true;
+    } catch (err) {
+      console.warn('Auto Post-Mortem memory backup skipped:', err);
+      return false;
+    }
+  };
+
+  const restorePostMortemMemoryFromCloud = async (): Promise<AdminDashboardPayload | null> => {
+    if (!ownerUser) return null;
+    try {
+      const cloud = await loadPostMortemMemoryFromFirestore();
+      if (!cloud?.memory) return null;
+      const merged = await mergePostMortemMemoryApi({
+        memory: cloud.memory,
+        thresholds: cloud.thresholds,
+      });
+      syncFromPayload(merged);
+      setLastMemorySyncIso(cloud.updatedAt || new Date().toISOString());
+      return merged;
+    } catch (err) {
+      console.warn('Auto Post-Mortem memory restore skipped:', err);
+      return null;
+    }
+  };
+
   const autoBackupEncryptedVault = async (passcodeOverride?: string): Promise<boolean> => {
     const activePass = (passcodeOverride ?? sessionPasscodeRef.current ?? '').trim();
-    if (!ownerUser || !activePass) return false;
+    if (!ownerUser) return false;
+    void syncPostMortemMemoryToCloud();
+    if (!activePass) return false;
     try {
       const envelope = await exportEncryptedVaultApi(activePass);
       await saveOwnerVaultToFirestore(envelope);
@@ -191,6 +241,29 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
   useEffect(() => {
     return subscribeOwnerAuth((u) => setOwnerUser(u));
   }, []);
+
+  // Automatically restore durable Post-Mortem memory (and vault keys when passcode is known) after Google sign-in
+  useEffect(() => {
+    if (!ownerUser || !authenticated) return;
+    let cancelled = false;
+    (async () => {
+      await restorePostMortemMemoryFromCloud();
+      if (cancelled) return;
+      if ((adminData?.storedProviderKeysCount ?? 0) === 0 && sessionPasscodeRef.current) {
+        try {
+          const restored = await tryRestoreVaultFromCloud(sessionPasscodeRef.current);
+          if (!cancelled && restored) {
+            setBanner('Auto-restored encrypted API keys, custom providers & learning memory from cloud.');
+          }
+        } catch {
+          // Non-blocking: passcode might differ from backup seal passcode
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [ownerUser?.uid, authenticated]);
 
   useEffect(() => {
     (async () => {
@@ -375,8 +448,8 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
             style={{ background: 'var(--surface-subtle)' }}
           >
             {hasCustomPasscodeHint
-              ? 'Enter your saved custom owner passcode, or your configured AI Studio Secret (ADMIN_PASSCODE) to unlock.'
-              : 'Enter your AI Studio Secret (ADMIN_PASSCODE) to unlock the server vault and desk controls.'}
+              ? 'Enter your saved custom owner passcode, or your configured AI Studio Secret (ADMIN_PASSCODE) if set, to unlock.'
+              : 'Enter your AI Studio Secret (ADMIN_PASSCODE). If no custom passcode is saved yet, ADMIN_PASSCODE must be configured on the server.'}
           </div>
 
           <div className="space-y-2">
@@ -402,7 +475,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               onChange={(e) => setRememberDevice(e.target.checked)}
               className="accent-[var(--accent)]"
             />
-            <span>Remember this device for 30 days (optional)</span>
+            <span>Keep me signed in on this device for 30 days</span>
           </label>
 
           {authError && (
@@ -436,7 +509,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
   }
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+    <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 xl:px-10 py-6 space-y-6">
       {/* Admin Top Header */}
       <header className="pitch-glass-card rounded-3xl p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
@@ -579,7 +652,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                       const summary = await syncPublicDashboardToFirestore(pub);
                       setCloudSyncSummary(summary);
                       setBanner(
-                        `Synced ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced ?? 0} cards, ${summary.combinationsSynced} multi-picks, and ${summary.fixturesSynced} fixtures permanently to Firestore.`
+                        `Synced ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced ?? 0} cards, ${summary.attackerPredictionsSynced ?? 0} G/A, ${summary.combinationsSynced} multi-picks, and ${summary.fixturesSynced} fixtures permanently to Firestore.`
                       );
                     } catch (err: unknown) {
                       showError(err, 'Cloud sync failed');
@@ -617,7 +690,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                     const summary = await syncPublicDashboardToFirestore(pub);
                     setCloudSyncSummary(summary);
                     setBanner(
-                      `Google Cloud Sync active for ${u.email}. Synced ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced ?? 0} cards & ${summary.combinationsSynced} multi-picks.`
+                      `Google Cloud Sync active for ${u.email}. Synced ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced ?? 0} cards, ${summary.attackerPredictionsSynced ?? 0} G/A & ${summary.combinationsSynced} multi-picks.`
                     );
                   } catch (err: unknown) {
                     showError(err, 'Google Sign-In failed');
@@ -638,8 +711,9 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num text-[var(--text-muted)] pt-2">
           <span>
             Vault keys stored: <strong className="text-[var(--text-primary)]">{adminData?.storedProviderKeysCount ?? 0}</strong>
-            {lastVaultSyncIso ? ` · Last vault seal: ${formatLocalDateTime(lastVaultSyncIso)}` : ''}
-            {cloudSyncSummary ? ` · Ledger synced: ${cloudSyncSummary.predictionsSynced} picks, ${cloudSyncSummary.cardPredictionsSynced ?? 0} cards` : ''}
+            {lastVaultSyncIso ? ` · Vault synced: ${formatLocalDateTime(lastVaultSyncIso)}` : ''}
+            {lastMemorySyncIso ? ` · Memory synced: ${formatLocalDateTime(lastMemorySyncIso)}` : ''}
+            {cloudSyncSummary ? ` · Ledger: ${cloudSyncSummary.predictionsSynced} picks, ${cloudSyncSummary.cardPredictionsSynced ?? 0} cards, ${cloudSyncSummary.attackerPredictionsSynced ?? 0} G/A` : ''}
           </span>
         </div>
 
@@ -736,8 +810,8 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
             </div>
             <p className="text-xs text-[var(--text-muted)] mt-0.5">
               Set a custom scrypt-hashed passcode right here so you can always unlock /ops-gate
-              without touching environment variables. Your non-default AI Studio Secret remains a
-              recovery key.
+              without touching environment variables. Configure ADMIN_PASSCODE in server secrets if
+              you want an environment recovery key.
             </p>
           </div>
           <div className="text-[11px] font-mono-num text-[var(--text-muted)]">
@@ -939,6 +1013,24 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               />
             </div>
 
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span className="font-semibold text-[var(--text-secondary)]">Score / Assist Min Prob</span>
+                <span className="font-mono-num font-bold text-[var(--accent)]">
+                  {Math.round(attackerTh * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.45}
+                max={0.8}
+                step={0.01}
+                value={attackerTh}
+                onChange={(e) => setAttackerTh(Number(e.target.value))}
+                className="w-full accent-[var(--accent)]"
+              />
+            </div>
+
             <button
               type="button"
               onClick={async () => {
@@ -948,6 +1040,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                     over25Threshold: over25Th,
                     bttsThreshold: bttsTh,
                     cardsThreshold: cardsTh,
+                    attackerThreshold: attackerTh,
                   });
                   syncFromPayload(res);
                   void autoBackupEncryptedVault();
@@ -974,7 +1067,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               Provider Usage &amp; Volume Meters
             </div>
             <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
-              {adminData?.fixturesCount ?? 0} fixtures · {adminData?.predictionsCount ?? 0} picks · {adminData?.cardPredictionsCount ?? 0} cards
+              {adminData?.fixturesCount ?? 0} fixtures · {adminData?.predictionsCount ?? 0} picks · {adminData?.cardPredictionsCount ?? 0} cards · {adminData?.attackerPredictionsCount ?? 0} G/A
             </span>
           </div>
 
@@ -1024,7 +1117,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               Post-Mortem Learning Agents &amp; Self-Improvement
             </div>
             <p className="text-xs text-[var(--text-muted)] mt-0.5 max-w-2xl">
-              Assign a separate API provider/model to analyze settled wins &amp; losses and extract lessons for future specialists and critics. Default thresholds auto-tune using <strong className="text-[var(--text-primary)]">winning games only</strong> (recency-weighted mean probability of settled wins per market).
+              Automatically analyzes settled wins &amp; losses across <strong className="text-[var(--text-primary)]">all connected providers and selected models</strong> (1 to 3+ allowed). Extracted lessons and winning-only calibrations feed straight back into every internal researcher, specialist, critic, card, and Score/Assist agent.
             </p>
           </div>
 
@@ -1036,10 +1129,11 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               try {
                 const res = await triggerPostMortemRunApi();
                 syncFromPayload(res);
+                void autoBackupEncryptedVault();
                 const pm = res.postMortemResult;
                 setBanner(
                   pm
-                    ? `Post-mortem complete (${pm.analyzedCount} analyzed) · Over 2.5: ${Math.round(pm.over25Threshold * 100)}% · BTTS: ${Math.round(pm.bttsThreshold * 100)}% · Cards: ${Math.round((pm.cardsThreshold ?? cardsTh) * 100)}%. ${pm.summary}`
+                    ? `Post-mortem complete (${pm.analyzedCount} analyzed) · Over 2.5: ${Math.round(pm.over25Threshold * 100)}% · BTTS: ${Math.round(pm.bttsThreshold * 100)}% · Cards: ${Math.round((pm.cardsThreshold ?? cardsTh) * 100)}% · G/A: ${Math.round((pm.attackerThreshold ?? attackerTh) * 100)}%. ${pm.summary}`
                     : 'Post-mortem run finished.'
                 );
               } catch (err: unknown) {
@@ -1057,91 +1151,81 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
         </div>
 
         <div
-          className="rounded-2xl p-4 grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
+          className="rounded-2xl p-4 space-y-3"
           style={{ background: 'var(--surface-subtle)' }}
         >
-          <div className="md:col-span-4 space-y-1">
-            <label className="block text-[11px] font-semibold text-[var(--text-secondary)]">
-              Dedicated Post-Mortem Provider
-            </label>
-            <select
-              value={pmProviderId}
-              onChange={(e) => {
-                setPmProviderId(e.target.value);
-                setPmModelId('');
-              }}
-              className="w-full px-3 py-2 rounded-xl text-xs text-[var(--text-primary)]"
-              style={{ background: 'var(--card-bg)' }}
-            >
-              <option value="">Use Agent 13 to 15 Default Routing</option>
-              {aiProviders.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.providerType})
-                </option>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs font-semibold text-[var(--text-primary)]">
+              Auto-Active Ensemble:{' '}
+              <span className="font-mono-num text-[var(--accent)]">
+                {aiProviders.filter((p) => p.enabled && p.hasKey).length} connected{' '}
+                {aiProviders.filter((p) => p.enabled && p.hasKey).length === 1 ? 'provider' : 'providers'}
+              </span>
+              {' · '}
+              <span className="font-mono-num text-[var(--text-secondary)]">
+                {(adminData?.models ?? []).filter((m) => m.selectedForPool && m.available).length} selected models
+              </span>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoTuneEnabled}
+                  onChange={async (e) => {
+                    const nextVal = e.target.checked;
+                    setAutoTuneEnabled(nextVal);
+                    setBusyAction('pm_settings');
+                    try {
+                      const res = await updatePipelineSettingsApi({
+                        postMortemProviderId: null,
+                        postMortemModelId: null,
+                        autoTuneThresholdsEnabled: nextVal,
+                      });
+                      syncFromPayload(res);
+                      void autoBackupEncryptedVault();
+                      setBanner(
+                        nextVal
+                          ? 'Auto-tune enabled across all connected providers & winning games only.'
+                          : 'Auto-tune paused; manual thresholds will hold.'
+                      );
+                    } catch (err: unknown) {
+                      showError(err, 'Failed to save learning settings');
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Winning-Only Auto-Tune</span>
+              </label>
+            </div>
+          </div>
+
+          {(adminData?.postMortem?.providerContributions ?? []).length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {(adminData?.postMortem?.providerContributions ?? []).map((c) => (
+                <div
+                  key={`${c.providerId}:${c.modelUsed}`}
+                  className="px-2.5 py-1.5 rounded-lg text-[11px] font-mono-num"
+                  style={{ background: 'var(--card-bg)' }}
+                >
+                  <span className="font-bold text-[var(--text-primary)]">{c.providerName}</span>
+                  <span className="text-[var(--text-muted)]"> · {c.modelUsed}</span>
+                  <span
+                    className={
+                      c.status === 'OK'
+                        ? ' text-[var(--accent)] font-bold'
+                        : ' text-[var(--text-muted)]'
+                    }
+                  >
+                    {' · '}
+                    {c.status === 'OK' ? `${c.lessonCount} lessons` : c.status}
+                  </span>
+                </div>
               ))}
-            </select>
-          </div>
-
-          <div className="md:col-span-4 space-y-1">
-            <label className="block text-[11px] font-semibold text-[var(--text-secondary)]">
-              Post-Mortem Model
-            </label>
-            <select
-              value={pmModelId}
-              onChange={(e) => setPmModelId(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl text-xs text-[var(--text-primary)]"
-              style={{ background: 'var(--card-bg)' }}
-            >
-              <option value="">Auto-pick best available model</option>
-              {(adminData?.models ?? [])
-                .filter((m) => !pmProviderId || m.providerId === pmProviderId)
-                .map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.providerName}: {m.displayName}
-                  </option>
-                ))}
-            </select>
-          </div>
-
-          <div className="md:col-span-2 flex items-center pb-2">
-            <label className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={autoTuneEnabled}
-                onChange={(e) => setAutoTuneEnabled(e.target.checked)}
-                className="accent-[var(--accent)]"
-              />
-              <span>Auto-Tune</span>
-            </label>
-          </div>
-
-          <div className="md:col-span-2">
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={async () => {
-                setBusyAction('pm_settings');
-                try {
-                  const res = await updatePipelineSettingsApi({
-                    postMortemProviderId: pmProviderId || null,
-                    postMortemModelId: pmModelId || null,
-                    autoTuneThresholdsEnabled: autoTuneEnabled,
-                  });
-                  syncFromPayload(res);
-                  void autoBackupEncryptedVault();
-                  setBanner('Post-mortem provider & winning-games-only auto-tune settings saved.');
-                } catch (err: unknown) {
-                  showError(err, 'Failed to save learning settings');
-                } finally {
-                  setBusyAction(null);
-                }
-              }}
-              className="w-full px-3 py-2 rounded-xl text-xs font-bold text-[var(--accent)] cursor-pointer disabled:opacity-50"
-              style={{ background: 'var(--accent-soft)' }}
-            >
-              Save Learning
-            </button>
-          </div>
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -1177,8 +1261,10 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                         {ev.market === 'OVER_2_5'
                           ? 'Over 2.5'
                           : ev.market === 'PLAYER_CARD'
-                          ? 'Player Cards'
-                          : 'BTTS Yes'}
+                            ? 'Player Cards'
+                            : ev.market === 'SCORE_OR_ASSIST'
+                              ? 'Score / Assist'
+                              : 'BTTS Yes'}
                       </span>
                       <span className="text-[var(--accent)]">
                         {Math.round(ev.previousThreshold * 100)}% &rarr; {Math.round(ev.newThreshold * 100)}%
@@ -1230,8 +1316,10 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                         {lesson.market === 'OVER_2_5'
                           ? 'Over 2.5'
                           : lesson.market === 'PLAYER_CARD'
-                          ? 'Cards'
-                          : 'BTTS'}
+                            ? 'Cards'
+                            : lesson.market === 'SCORE_OR_ASSIST'
+                              ? 'Score / Assist'
+                              : 'BTTS'}
                       </span>
                       <span className="text-[var(--text-muted)] truncate max-w-[140px]">
                         {lesson.modelUsed}
@@ -1259,7 +1347,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
           </p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 2xl:gap-4">
           {dataProviders.map((prov) => (
             <div
               key={prov.id}
@@ -1707,6 +1795,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                         try {
                           const res = await discoverModelsForProviderApi(prov.id);
                           syncFromPayload(res);
+                          void autoBackupEncryptedVault();
                           if (res.discoveryResult?.needsBaseUrl) {
                             setBaseUrlAlertId(prov.id);
                           }
@@ -1737,6 +1826,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                           try {
                             const res = await clearProviderOverrideApi(prov.id);
                             syncFromPayload(res);
+                            void autoBackupEncryptedVault();
                             setBanner(
                               res.testResult
                                 ? `${prov.name}: cleared override, switched to AI Studio Secret (${res.testResult.message})`
@@ -1960,15 +2050,18 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                       min="0"
                       max="2"
                       value={optionsDrafts[prov.id]?.temperature ?? 0.7}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        const parsed = raw === '' ? 0.7 : Number(raw);
+                        if (!Number.isFinite(parsed)) return;
                         setOptionsDrafts((d) => ({
                           ...d,
                           [prov.id]: {
                             ...d[prov.id],
-                            temperature: Number(e.target.value),
+                            temperature: Math.min(2, Math.max(0, parsed)),
                           },
-                        }))
-                      }
+                        }));
+                      }}
                       className="sm:col-span-1 px-2 py-1 rounded-lg font-mono-num"
                       style={{ background: 'var(--surface-subtle)' }}
                     />
@@ -1978,15 +2071,18 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                       min="128"
                       max="32768"
                       value={optionsDrafts[prov.id]?.maxTokens ?? 2048}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        const parsed = raw === '' ? 2048 : Number(raw);
+                        if (!Number.isFinite(parsed)) return;
                         setOptionsDrafts((d) => ({
                           ...d,
                           [prov.id]: {
                             ...d[prov.id],
-                            maxTokens: Number(e.target.value),
+                            maxTokens: Math.min(32768, Math.max(128, Math.round(parsed))),
                           },
-                        }))
-                      }
+                        }));
+                      }}
                       className="sm:col-span-1 px-2 py-1 rounded-lg font-mono-num"
                       style={{ background: 'var(--surface-subtle)' }}
                     />
@@ -2054,6 +2150,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                           try {
                             const res = await toggleModelInPoolApi(model.id);
                             syncFromPayload(res);
+                            void autoBackupEncryptedVault();
                           } catch (err: unknown) {
                             showError(err, `Failed to toggle ${model.displayName}`);
                           }
@@ -2096,6 +2193,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               try {
                 const res = await autoSpreadAgentsApi();
                 syncFromPayload(res);
+                void autoBackupEncryptedVault();
                 setBanner('Distributed selected pool models and fallbacks across all 15 roles.');
               } catch (err: unknown) {
                 showError(err, 'Failed to distribute pool models');
@@ -2139,6 +2237,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                             assignedModelId: e.target.value,
                           });
                           syncFromPayload(res);
+                          void autoBackupEncryptedVault();
                         } catch (err: unknown) {
                           showError(err, `Failed to update primary model for ${agent.name}`);
                         }
@@ -2162,6 +2261,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                             fallbackModelId: e.target.value,
                           });
                           syncFromPayload(res);
+                          void autoBackupEncryptedVault();
                         } catch (err: unknown) {
                           showError(err, `Failed to update fallback model for ${agent.name}`);
                         }
@@ -2186,6 +2286,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                             enabled: e.target.checked,
                           });
                           syncFromPayload(res);
+                          void autoBackupEncryptedVault();
                         } catch (err: unknown) {
                           showError(err, `Failed to update ${agent.name}`);
                         }
@@ -2199,6 +2300,77 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
           </table>
         </div>
       </section>
+
+      {reauthPending && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ background: 'rgba(2, 6, 23, 0.72)' }}
+        >
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const pw = reauthDraft.trim();
+              if (!pw) return;
+              setBusyAction('reauth');
+              try {
+                const loginRes = await loginAdmin(pw, true);
+                if (!loginRes.authenticated) {
+                  showError(loginRes.error || 'Invalid owner passcode.', 'Re-verification failed');
+                  return;
+                }
+                sessionPasscodeRef.current = pw;
+                setReauthDraft('');
+                const pending = reauthPending;
+                setReauthPending(null);
+                setBanner('Session refreshed for 30 days. Continuing your action...');
+                await pending.retry();
+              } finally {
+                setBusyAction(null);
+              }
+            }}
+            className="pitch-glass-card rounded-3xl p-6 max-w-sm w-full space-y-4"
+          >
+            <div className="space-y-1">
+              <h3 className="font-display font-bold text-base text-[var(--text-primary)]">
+                Quick Session Refresh
+              </h3>
+              <p className="text-xs text-[var(--text-muted)]">
+                Re-enter your owner passcode to renew your 30-day session and continue ({reauthPending.label}).
+              </p>
+            </div>
+            <input
+              type="password"
+              value={reauthDraft}
+              onChange={(e) => setReauthDraft(e.target.value)}
+              placeholder="Owner passcode"
+              autoFocus
+              required
+              className="w-full px-3.5 py-2.5 rounded-xl text-sm text-[var(--text-primary)]"
+              style={{ background: 'var(--surface-subtle)' }}
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setReauthPending(null);
+                  setReauthDraft('');
+                }}
+                className="px-3.5 py-2 rounded-xl text-xs font-semibold text-[var(--text-secondary)] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busyAction === 'reauth'}
+                className="px-4 py-2 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-60"
+                style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+              >
+                {busyAction === 'reauth' ? 'Verifying...' : 'Renew & Retry'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       <ErrorDialog
         error={errorModal?.state ?? null}

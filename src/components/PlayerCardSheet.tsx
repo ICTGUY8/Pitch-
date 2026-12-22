@@ -1,17 +1,32 @@
 import React, { useEffect } from 'react';
-import { AlertTriangle, Calendar, CheckCircle2, ShieldCheck, UserCheck, X } from 'lucide-react';
-import type { CardSettlementType, PlayerCardPrediction } from '../types/pitch';
 import {
+  AlertTriangle,
+  Calendar,
+  CheckCircle2,
+  ShieldCheck,
+  Sparkles,
+  UserCheck,
+  X,
+} from 'lucide-react';
+import type {
+  AttackerSettlementType,
+  CardSettlementType,
+  PlayerAttackerPrediction,
+  PlayerCardPrediction,
+} from '../types/pitch';
+import {
+  formatLocalDate,
   formatLocalDateReadable,
   formatLocalTime,
   sanitizePublicCopy,
 } from '../utils/formatting';
 import { TeamCrestBadge } from './TeamCrestBadge';
 import { ConfidenceRing } from './ConfidenceRing';
-import { PlayerCardIcon, TacticalShieldIcon } from './PitchIcons';
+import { PlayerCardIcon, ScoreAssistIcon, TacticalShieldIcon } from './PitchIcons';
 
 interface PlayerCardSheetProps {
   card: PlayerCardPrediction | null;
+  attacker?: PlayerAttackerPrediction | null;
   onClose: () => void;
 }
 
@@ -30,27 +45,71 @@ function settledCardLabel(type?: CardSettlementType | null): string {
   }
 }
 
-export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({ card, onClose }) => {
+function settledAttackerLabel(type?: AttackerSettlementType | null): string {
+  switch (type) {
+    case 'GOAL_AND_ASSIST':
+      return 'Goal & Assist';
+    case 'GOAL':
+      return 'Scored a Goal';
+    case 'ASSIST':
+      return 'Registered an Assist';
+    case 'NONE':
+      return 'No Goal or Assist';
+    default:
+      return 'Awaiting Full Time';
+  }
+}
+
+function formatLineupStatus(pick: {
+  confirmedStarter?: boolean;
+  lineupStatus?: 'CONFIRMED' | 'PROJECTED';
+}): string {
+  if (pick.lineupStatus === 'PROJECTED' && !pick.confirmedStarter) {
+    return 'Projected Starter';
+  }
+  if (pick.confirmedStarter || pick.lineupStatus === 'CONFIRMED') {
+    return 'Confirmed Starter';
+  }
+  return 'Pending Lineup';
+}
+
+export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
+  card,
+  attacker = null,
+  onClose,
+}) => {
+  const isOpen = Boolean(card || attacker);
+
   useEffect(() => {
-    if (!card) return;
+    if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [card, onClose]);
+  }, [isOpen, onClose]);
 
-  if (!card) return null;
+  if (!card && !attacker) return null;
 
-  const isSettled = card.settlementStatus !== 'PENDING';
-  const isWon = card.settlementStatus === 'WON';
-  const isLost = card.settlementStatus === 'LOST';
-  const hasCriticTally = typeof card.criticPasses === 'number';
-  const hasConfidence = typeof card.confidenceScore === 'number';
-  const supportingClaims = card.supportingClaims ?? [];
-  const contradictingClaims = card.contradictingClaims ?? [];
+  const isAttackerMode = Boolean(attacker && !card);
+  const active = (isAttackerMode ? attacker : card)!;
+  const isSettled = active.settlementStatus !== 'PENDING';
+  const isWon = active.settlementStatus === 'WON';
+  const isLost = active.settlementStatus === 'LOST';
+  const hasCriticTally = typeof active.criticPasses === 'number';
+  const hasConfidence = typeof active.confidenceScore === 'number';
+  const supportingClaims = active.supportingClaims ?? [];
+  const contradictingClaims = active.contradictingClaims ?? [];
   const hasScreeningSummary =
-    hasConfidence || hasCriticTally || Boolean(card.verdictSummary);
+    hasConfidence || hasCriticTally || Boolean(active.verdictSummary);
+
+  const primaryNote = isAttackerMode
+    ? (attacker as PlayerAttackerPrediction).flairAngle
+    : (card as PlayerCardPrediction).bookingAngle;
+  const secondaryLabel = isAttackerMode ? 'Attacking Role' : 'Match Official';
+  const secondaryValue = isAttackerMode
+    ? (attacker as PlayerAttackerPrediction).attackerRole || active.position
+    : (card as PlayerCardPrediction).refereeName || 'Not yet posted';
 
   return (
     <div
@@ -58,7 +117,7 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({ card, onClose 
       style={{ background: 'var(--backdrop)' }}
       role="dialog"
       aria-modal="true"
-      aria-label={`${card.playerName} booking preview`}
+      aria-label={`${active.playerName} ${isAttackerMode ? 'goal or assist' : 'booking'} preview`}
       onClick={onClose}
     >
       <div
@@ -68,20 +127,28 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({ card, onClose 
         <div className="flex items-start justify-between gap-4">
           <div className="space-y-1 min-w-0">
             <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[var(--accent)]">
-              <PlayerCardIcon className="w-3.5 h-3.5 shrink-0" />
-              <span>To Be Carded · Any Card Counts</span>
+              {isAttackerMode ? (
+                <ScoreAssistIcon className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <PlayerCardIcon className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>
+                {isAttackerMode
+                  ? 'Score or Assist · Key Attacker'
+                  : 'To Be Carded · Any Card Counts'}
+              </span>
             </div>
             <h2 className="font-display font-extrabold text-2xl text-[var(--text-primary)] tracking-tight truncate">
-              {card.playerName}
+              {active.playerName}
             </h2>
             <p className="text-xs font-medium text-[var(--text-secondary)]">
-              {card.playerTeam} · {card.position}
+              {active.playerTeam} · {active.position}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close player card details"
+            aria-label="Close player pick details"
             className="shrink-0 w-10 h-10 rounded-xl flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
@@ -95,25 +162,25 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({ card, onClose 
         >
           <div className="flex items-center gap-3 min-w-0">
             <div className="flex items-center -space-x-2 shrink-0">
-              <TeamCrestBadge teamName={card.homeTeam} crestUrl={card.homeCrestUrl} size="sm" />
-              <TeamCrestBadge teamName={card.awayTeam} crestUrl={card.awayCrestUrl} size="sm" />
+              <TeamCrestBadge teamName={active.homeTeam} crestUrl={active.homeCrestUrl} size="sm" />
+              <TeamCrestBadge teamName={active.awayTeam} crestUrl={active.awayCrestUrl} size="sm" />
             </div>
             <div className="min-w-0">
               <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
-                {card.homeTeam} vs {card.awayTeam}
+                {active.homeTeam} vs {active.awayTeam}
               </div>
               <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
-                {card.competition}
+                {active.competition}
               </div>
             </div>
           </div>
           <div className="text-right shrink-0 font-mono-num">
             <div className="text-xs font-bold text-[var(--text-primary)]">
-              {formatLocalTime(card.kickoffIso)}
+              {formatLocalTime(active.kickoffIso)}
             </div>
             <div className="text-[10px] text-[var(--text-muted)] flex items-center justify-end gap-1 mt-0.5">
               <Calendar className="w-3 h-3" />
-              {formatLocalDateReadable(card.matchDateUtc3)}
+              {formatLocalDateReadable(formatLocalDate(active.kickoffIso) || active.matchDateUtc3)}
             </div>
           </div>
         </div>
@@ -129,8 +196,13 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({ card, onClose 
               Lineup Status
             </div>
             <div className="text-xs font-semibold text-[var(--text-primary)]">
-              {card.confirmedStarter ? 'Verified Starter' : 'Pending'}
+              {formatLineupStatus(active)}
             </div>
+            {active.dataBasis && (
+              <div className="text-[10px] leading-snug text-[var(--text-muted)]">
+                {sanitizePublicCopy(active.dataBasis)}
+              </div>
+            )}
           </div>
 
           <div
@@ -138,27 +210,46 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({ card, onClose 
             style={{ background: 'var(--surface-subtle)' }}
           >
             <div className="text-[11px] text-[var(--text-muted)] flex items-center gap-1.5">
-              <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent)]" />
-              Match Official
+              {isAttackerMode ? (
+                <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" />
+              ) : (
+                <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent)]" />
+              )}
+              {secondaryLabel}
             </div>
             <div className="text-xs font-semibold text-[var(--text-primary)] truncate">
-              {card.refereeName || 'Not yet posted'}
+              {secondaryValue}
             </div>
           </div>
         </div>
 
-        {/* Booking Context Note */}
+        {/* Primary Match Note */}
         <div
           className="rounded-2xl p-4 space-y-1.5"
           style={{ background: 'var(--surface-subtle)' }}
         >
           <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-            Match Note
+            {isAttackerMode ? 'Attacking & Flair Note' : 'Match Note'}
           </div>
           <p className="text-sm leading-relaxed text-[var(--text-primary)]">
-            {sanitizePublicCopy(card.bookingAngle)}
+            {sanitizePublicCopy(primaryNote)}
           </p>
         </div>
+
+        {/* Recent Form Summary for Attackers */}
+        {isAttackerMode && (attacker as PlayerAttackerPrediction).recentFormSummary && (
+          <div
+            className="rounded-2xl p-4 space-y-1.5"
+            style={{ background: 'var(--surface-subtle)' }}
+          >
+            <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+              Recent Form
+            </div>
+            <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+              {sanitizePublicCopy((attacker as PlayerAttackerPrediction).recentFormSummary || '')}
+            </p>
+          </div>
+        )}
 
         {/* Screening Consensus Proof */}
         {hasScreeningSummary && (
@@ -167,7 +258,7 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({ card, onClose 
             style={{ background: 'var(--accent-soft)' }}
           >
             {hasConfidence && (
-              <ConfidenceRing value={card.confidenceScore as number} size={54} label="Index" />
+              <ConfidenceRing value={active.confidenceScore as number} size={54} label="Index" />
             )}
             <div className="min-w-0 flex-1 space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -177,13 +268,13 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({ card, onClose 
                 </div>
                 {hasCriticTally && (
                   <span className="font-mono-num text-[11px] font-bold text-[var(--text-primary)]">
-                    {card.criticPasses}/{card.criticCount ?? 10} checks cleared
+                    {active.criticPasses}/{active.criticCount ?? 10} checks cleared
                   </span>
                 )}
               </div>
-              {card.verdictSummary && (
+              {active.verdictSummary && (
                 <p className="text-xs leading-relaxed text-[var(--text-primary)]">
-                  {sanitizePublicCopy(card.verdictSummary)}
+                  {sanitizePublicCopy(active.verdictSummary)}
                 </p>
               )}
             </div>
@@ -250,8 +341,8 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({ card, onClose 
             background: isWon
               ? 'var(--accent-soft)'
               : isLost
-              ? 'rgba(225, 29, 72, 0.14)'
-              : 'var(--surface-subtle)',
+                ? 'rgba(225, 29, 72, 0.14)'
+                : 'var(--surface-subtle)',
           }}
         >
           <div className="flex items-center gap-2.5">
@@ -260,21 +351,23 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({ card, onClose 
                 isWon
                   ? 'text-[var(--accent)]'
                   : isLost
-                  ? 'text-rose-500'
-                  : 'text-[var(--text-muted)]'
+                    ? 'text-rose-500'
+                    : 'text-[var(--text-muted)]'
               }`}
             />
             <div>
               <div className="text-xs font-semibold text-[var(--text-primary)]">
-                {isSettled ? card.settlementStatus : 'Live Tracking'}
+                {isSettled ? active.settlementStatus : 'Live Tracking'}
               </div>
               <div className="text-[11px] text-[var(--text-secondary)]">
-                {settledCardLabel(card.settledCardType)}
+                {isAttackerMode
+                  ? settledAttackerLabel((attacker as PlayerAttackerPrediction).settledOutcomeType)
+                  : settledCardLabel((card as PlayerCardPrediction).settledCardType)}
               </div>
             </div>
           </div>
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">
-            Yellow, 2nd Yellow, or Red
+          <span className="text-[11px] font-medium text-[var(--text-muted)] text-right">
+            {isAttackerMode ? 'Goal, Assist, or Both' : 'Yellow, 2nd Yellow, or Red'}
           </span>
         </div>
       </div>

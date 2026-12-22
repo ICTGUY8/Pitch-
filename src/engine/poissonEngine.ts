@@ -216,7 +216,8 @@ export function buildCandidatePredictions(
     if (prob < threshold) return;
 
     const hasRealOdds = odds != null && odds >= 1.01;
-    const impliedMarketOdds = Number((0.99 / Math.max(0.45, Math.min(0.69, prob))).toFixed(2));
+    const rawImpliedOdds = Number((0.99 / Math.max(0.45, Math.min(0.685, prob))).toFixed(2));
+    const impliedMarketOdds = Math.min(MAX_PUBLIC_ODDS, Math.max(MIN_PUBLIC_ODDS, rawImpliedOdds));
     const effectiveOdds = hasRealOdds ? Number(odds.toFixed(2)) : impliedMarketOdds;
 
     // Exclude heavy sub-1.44 favorites (e.g. 1.10-1.39) and out-of-band >2.20 prices

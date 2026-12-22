@@ -4,9 +4,10 @@ import type {
   OddsCombination,
   RiskRating,
 } from '../types/pitch';
+import { MAX_PUBLIC_ODDS, MIN_PUBLIC_ODDS } from './poissonEngine';
 import { getTierName } from '../utils/tierLabels';
 
-export const TARGET_ODDS_TIERS: Array<'3' | '5' | '10' | '20'> = ['3', '5', '10', '20'];
+let comboIdCounter = 0;
 
 export function calculateCombinedOdds(odds: number[]): number {
   if (odds.length === 0) return 1.0;
@@ -26,11 +27,10 @@ function signatureOf(picks: MatchPrediction[]): string {
     .join('|');
 }
 
-function toOddsCombination(
-  targetTier: '2' | '3' | '5' | '10' | '20',
+function toSpecialCombination(
+  targetTier: '2' | '3' | '5' | '10',
   cand: CandidateCombo,
-  idx: number,
-  combinationKind: 'STANDARD' | 'SPECIAL' = 'STANDARD'
+  idx: number
 ): OddsCombination {
   const roundedOdds = Math.round(cand.combinedOdds * 100.0) / 100.0;
   let risk: RiskRating = 'ELEVATED';
@@ -52,13 +52,13 @@ function toOddsCombination(
   const sources = Array.from(new Set(cand.picks.map((p) => p.dataSource).filter(Boolean))).join(', ');
   const timestamp = cand.picks[0]?.kickoffIso || new Date().toISOString();
   const now = new Date().toISOString();
-  const prefix = combinationKind === 'SPECIAL' ? 'special_combo' : 'combo';
 
+  const seq = (comboIdCounter++).toString(36);
   return {
-    id: `${prefix}_t${targetTier}_${idx + 1}_${Date.now().toString(36).slice(-4)}`,
+    id: `special_combo_t${targetTier}_${idx + 1}_${Date.now().toString(36).slice(-4)}_${seq}`,
     targetGroup: targetTier,
-    combinationKind,
-    rangeGroup: getTierName(targetTier, combinationKind),
+    combinationKind: 'SPECIAL',
+    rangeGroup: getTierName(targetTier),
     combinedOdds: roundedOdds,
     jointProbability: Math.min(1.0, Math.max(0.0, cand.jointProbability)),
     riskRating: risk,
@@ -71,120 +71,6 @@ function toOddsCombination(
     createdAt: now,
     updatedAt: now,
   };
-}
-
-/**
- * Generates verified accumulator combinations specifically targeting
- * total odds tiers of 3, 5, 10, and 20 from today's verified picks.
- * Enforces at most 1 market leg per fixture.
- */
-export function generateCombinations(
-  verifiedPredictions: MatchPrediction[],
-  minOdds = 2.4,
-  maxOdds = 24.5,
-  maxPerTarget = 3,
-  maxLegsPerSlip = 7
-): OddsCombination[] {
-  const eligible = verifiedPredictions
-    .filter(
-      (p) =>
-        p.verificationStatus === 'VERIFIED' &&
-        p.settlementStatus === 'PENDING' &&
-        p.decimalOdds >= 1.44 &&
-        p.decimalOdds <= 2.20 &&
-        p.selectedProbability >= 0.44
-    )
-    .sort(
-      (a, b) =>
-        b.selectedProbability * 0.55 +
-        Math.max(0, b.edgeValue) * 0.3 +
-        b.confidenceScore * 0.25 -
-        (a.selectedProbability * 0.55 + Math.max(0, a.edgeValue) * 0.3 + a.confidenceScore * 0.25)
-    );
-
-  if (eligible.length < 2) return [];
-
-  // Keep strongest market per fixture
-  const byFixture = new Map<string, MatchPrediction>();
-  for (const pred of eligible) {
-    const cur = byFixture.get(pred.fixtureId);
-    const score = pred.selectedProbability + pred.edgeValue * 0.4;
-    if (!cur || score > cur.selectedProbability + cur.edgeValue * 0.4) {
-      byFixture.set(pred.fixtureId, pred);
-    }
-  }
-
-  const bestPerFixture = Array.from(byFixture.values()).slice(0, 18);
-  if (bestPerFixture.length < 2) return [];
-
-  const candidates: CandidateCombo[] = [];
-
-  function dfs(
-    startIdx: number,
-    current: MatchPrediction[],
-    currentOdds: number,
-    currentJointProb: number
-  ) {
-    if (current.length >= 2 && currentOdds >= minOdds && currentOdds <= maxOdds) {
-      candidates.push({
-        picks: [...current],
-        combinedOdds: currentOdds,
-        jointProbability: currentJointProb,
-      });
-    }
-    if (current.length >= maxLegsPerSlip || currentOdds > maxOdds || candidates.length > 4000) return;
-
-    for (let i = startIdx; i < bestPerFixture.length; i++) {
-      const pick = bestPerFixture[i];
-      if (current.some((c) => c.fixtureId === pick.fixtureId)) continue;
-      const nextOdds = currentOdds * pick.decimalOdds;
-      if (nextOdds > maxOdds) continue;
-      const sameLeagueCount = current.filter((c) => c.competition === pick.competition).length;
-      const corrPenalty = sameLeagueCount > 0 ? 0.96 : 1.0;
-      const nextProb = currentJointProb * pick.selectedProbability * corrPenalty;
-      current.push(pick);
-      dfs(i + 1, current, nextOdds, nextProb);
-      current.pop();
-    }
-  }
-
-  dfs(0, [], 1.0, 1.0);
-  if (candidates.length === 0) return [];
-
-  const results: OddsCombination[] = [];
-  const globalSeen = new Set<string>();
-
-  for (const tier of TARGET_ODDS_TIERS) {
-    const targetVal = Number(tier);
-    const toleranceMin = targetVal * 0.72;
-    const toleranceMax = targetVal * 1.32;
-
-    const rankedForTier = candidates
-      .filter((c) => c.combinedOdds >= toleranceMin && c.combinedOdds <= toleranceMax)
-      .sort((a, b) => {
-        const scoreA =
-          Math.abs(a.combinedOdds - targetVal) / targetVal +
-          a.picks.length * 0.04 -
-          a.jointProbability * 1.6;
-        const scoreB =
-          Math.abs(b.combinedOdds - targetVal) / targetVal +
-          b.picks.length * 0.04 -
-          b.jointProbability * 1.6;
-        return scoreA - scoreB;
-      });
-
-    let added = 0;
-    for (const cand of rankedForTier) {
-      if (added >= maxPerTarget) break;
-      const sig = signatureOf(cand.picks);
-      if (globalSeen.has(sig)) continue;
-      globalSeen.add(sig);
-      results.push(toOddsCombination(tier, cand, added, 'STANDARD'));
-      added++;
-    }
-  }
-
-  return results.sort((a, b) => Number(a.targetGroup) - Number(b.targetGroup) || a.combinedOdds - b.combinedOdds);
 }
 
 export const SPECIAL_ODDS_TIERS: Array<'2' | '3' | '5' | '10'> = ['2', '3', '5', '10'];
@@ -203,8 +89,8 @@ export function generateSpecialCombinations(
       (p) =>
         p.verificationStatus === 'VERIFIED' &&
         p.settlementStatus === 'PENDING' &&
-        p.decimalOdds >= 1.44 &&
-        p.decimalOdds <= 2.2 &&
+        p.decimalOdds >= MIN_PUBLIC_ODDS &&
+        p.decimalOdds <= MAX_PUBLIC_ODDS &&
         (p.isAboveThreshold === true || (typeof p.thresholdMargin === 'number' && p.thresholdMargin > 0))
     )
     .sort((a, b) => {
@@ -297,7 +183,7 @@ export function generateSpecialCombinations(
       const sig = signatureOf(cand.picks);
       if (globalSeen.has(sig)) continue;
       globalSeen.add(sig);
-      results.push(toOddsCombination(tier, cand, added, 'SPECIAL'));
+      results.push(toSpecialCombination(tier, cand, added));
       added++;
     }
   }

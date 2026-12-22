@@ -1,19 +1,26 @@
 import React, { useMemo } from 'react';
 import { Calendar } from 'lucide-react';
-import type { MatchPrediction, PlayerCardPrediction, PublicDashboardPayload } from '../types/pitch';
+import type {
+  MatchPrediction,
+  PlayerAttackerPrediction,
+  PlayerCardPrediction,
+  PublicDashboardPayload,
+} from '../types/pitch';
+import { isEligibleVerifiedPlayerPick } from '../engine/performanceEvaluator';
 import {
   formatLocalDate,
   formatLocalDateReadable,
   formatLocalTime,
   getLocalDateKey,
 } from '../utils/formatting';
-import { PlayerCardIcon, VerifiedLedgerIcon } from '../components/PitchIcons';
+import { PlayerCardIcon, ScoreAssistIcon, VerifiedLedgerIcon } from '../components/PitchIcons';
 
 interface ResultsHistoryScreenProps {
   data: PublicDashboardPayload | null;
   loading: boolean;
   onSelectPrediction: (pred: MatchPrediction) => void;
   onSelectCard?: (card: PlayerCardPrediction) => void;
+  onSelectAttacker?: (attacker: PlayerAttackerPrediction) => void;
 }
 
 export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
@@ -21,6 +28,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
   loading,
   onSelectPrediction,
   onSelectCard,
+  onSelectAttacker,
 }) => {
   const perf = data?.performance;
 
@@ -28,11 +36,6 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
     p.wasRetroactiveReplay !== true &&
     p.publishedBeforeKickoff !== false &&
     !(typeof p.agentVerdictSummary === 'string' && p.agentVerdictSummary.startsWith('Settled from '));
-
-  const isCardPreKickoff = (c: PlayerCardPrediction) =>
-    c.verificationStatus === 'VERIFIED' &&
-    c.confirmedStarter === true &&
-    c.publishedBeforeKickoff !== false;
 
   const settledByDate = useMemo(() => {
     if (!data) return [];
@@ -58,9 +61,17 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
   const settledCards = useMemo(
     () =>
       (data?.cardPredictions ?? [])
-        .filter((c) => isCardPreKickoff(c) && c.settlementStatus !== 'PENDING')
+        .filter((c) => isEligibleVerifiedPlayerPick(c) && c.settlementStatus !== 'PENDING')
         .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso)),
     [data?.cardPredictions]
+  );
+
+  const settledAttackers = useMemo(
+    () =>
+      (data?.attackerPredictions ?? [])
+        .filter((a) => isEligibleVerifiedPlayerPick(a) && a.settlementStatus !== 'PENDING')
+        .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso)),
+    [data?.attackerPredictions]
   );
 
   const weeklyMonSun = useMemo(() => {
@@ -80,10 +91,17 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
       byDate.set(d, list);
     }
     for (const c of data?.cardPredictions ?? []) {
-      if (!isCardPreKickoff(c)) continue;
+      if (!isEligibleVerifiedPlayerPick(c)) continue;
       const d = formatLocalDate(c.kickoffIso) || c.matchDateUtc3;
       const list = byDate.get(d) ?? [];
       list.push(c);
+      byDate.set(d, list);
+    }
+    for (const a of data?.attackerPredictions ?? []) {
+      if (!isEligibleVerifiedPlayerPick(a)) continue;
+      const d = formatLocalDate(a.kickoffIso) || a.matchDateUtc3;
+      const list = byDate.get(d) ?? [];
+      list.push(a);
       byDate.set(d, list);
     }
 
@@ -175,12 +193,12 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                 Results History
               </h1>
               <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
-                Every pre-kickoff match and player card pick graded automatically from official
-                full-time results.
+                Every pre-kickoff match, booking, and Score or Assist pick graded automatically from
+                official full-time results.
               </p>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-2 xl:grid-cols-3 gap-2.5">
               <div
                 className="rounded-2xl px-3.5 py-3 shadow-xs"
                 style={{ background: 'var(--surface-subtle)' }}
@@ -189,7 +207,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                 <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)] mt-0.5">
                   {perf && (perf.matchSettledCount ?? perf.settledCount) > 0
                     ? `${perf.over25HitRate}%`
-                    : '0'}
+                    : '0%'}
                 </div>
               </div>
 
@@ -201,7 +219,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                 <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)] mt-0.5">
                   {perf && (perf.matchSettledCount ?? perf.settledCount) > 0
                     ? `${perf.bttsHitRate}%`
-                    : '0'}
+                    : '0%'}
                 </div>
               </div>
 
@@ -213,16 +231,30 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                 <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)] mt-0.5">
                   {perf && (perf.cardSettledCount ?? 0) > 0
                     ? `${perf.cardHitRate ?? 0}%`
-                    : '0'}
+                    : '0%'}
                 </div>
               </div>
 
               <div
                 className="rounded-2xl px-3.5 py-3 shadow-xs"
+                style={{ background: 'var(--surface-subtle)' }}
+              >
+                <div className="text-[11px] font-semibold text-[var(--text-muted)]">
+                  Score / Assist
+                </div>
+                <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)] mt-0.5">
+                  {perf && (perf.attackerSettledCount ?? 0) > 0
+                    ? `${perf.attackerHitRate ?? 0}%`
+                    : '0%'}
+                </div>
+              </div>
+
+              <div
+                className="col-span-2 sm:col-span-2 lg:col-span-2 xl:col-span-2 rounded-2xl px-3.5 py-3 shadow-xs flex items-center justify-between"
                 style={{ background: 'var(--accent-soft)' }}
               >
                 <div className="text-[11px] font-semibold text-[var(--accent)]">Flat ROI</div>
-                <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)] mt-0.5">
+                <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)]">
                   {perf && (perf.matchSettledCount ?? perf.settledCount) > 0
                     ? `${perf.roiPercent >= 0 ? '+' : ''}${perf.roiPercent.toFixed(1)}%`
                     : '0%'}
@@ -425,7 +457,10 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
         </div>
       )}
 
-      {!loading && settledByDate.length === 0 && settledCards.length === 0 && (
+      {!loading &&
+        settledByDate.length === 0 &&
+        settledCards.length === 0 &&
+        settledAttackers.length === 0 && (
         <div className="pitch-glass-card rounded-3xl p-10 text-center space-y-2.5">
           <div
             className="w-11 h-11 rounded-2xl mx-auto flex items-center justify-center"
@@ -441,7 +476,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
           <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto">
             {data?.metadata?.pipelineUpdating
               ? 'Updating official full-time scores from recent fixtures.'
-              : 'Completed pre-kickoff match and player card picks appear here after full-time results post.'}
+              : 'Completed pre-kickoff match, booking, and Score or Assist picks appear here after full-time results post.'}
           </p>
         </div>
       )}
@@ -545,6 +580,59 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
           </div>
         </section>
       )}
+
+      {!loading && settledAttackers.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between px-1">
+            <h2 className="font-display font-bold text-base text-[var(--text-primary)] flex items-center gap-2">
+              <ScoreAssistIcon className="w-4 h-4 text-[var(--accent)]" />
+              Score or Assist Outcomes
+            </h2>
+            <span className="font-mono-num text-xs font-semibold text-[var(--text-muted)]">
+              {settledAttackers.filter((a) => a.settlementStatus === 'WON').length}W ·{' '}
+              {settledAttackers.filter((a) => a.settlementStatus === 'LOST').length}L
+            </span>
+          </div>
+          <div className="pitch-glass-card rounded-2xl p-2 space-y-1">
+            {settledAttackers.map((attacker) => (
+              <button
+                key={attacker.id}
+                type="button"
+                onClick={() => onSelectAttacker?.(attacker)}
+                className="w-full text-left rounded-xl px-3.5 py-3 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex items-center justify-between gap-3 cursor-pointer"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
+                    {attacker.playerName}{' '}
+                    <span className="font-normal text-[var(--text-muted)]">
+                      · {attacker.playerTeam}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
+                    {attacker.homeTeam} vs {attacker.awayTeam}
+                  </div>
+                </div>
+                <span
+                  style={statusStyle(attacker.settlementStatus)}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center shrink-0"
+                >
+                  {attacker.settlementStatus}
+                </span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Disclaimer Footer — displayed exclusively on Results tab */}
+      <footer className="pt-2">
+        <div className="pitch-glass-footer rounded-2xl px-5 py-3.5 text-center sm:text-left flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
+          <p className="font-medium text-[var(--text-secondary)]">
+            Matchday previews and results updated daily.
+          </p>
+          <p className="font-mono-num">For informational reference only</p>
+        </div>
+      </footer>
     </div>
   );
 };

@@ -237,3 +237,34 @@ export const PlayerCardIcon: React.FC<IconProps> = ({ className = 'w-4 h-4' }) =
     />
   </svg>
 );
+
+/**
+ * Curving assist pass arc into target strike circle for Score or Assist tab.
+ */
+export const ScoreAssistIcon: React.FC<IconProps> = ({ className = 'w-4 h-4' }) => (
+  <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    <circle cx="17" cy="8" r="3.2" stroke="currentColor" strokeWidth="1.8" />
+    <circle cx="17" cy="8" r="1" fill="currentColor" />
+    <path
+      d="M4 18.5C6.5 12 10 9.5 13.5 8.5"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+    />
+    <path
+      d="M10.8 6.8L13.8 8.4L12 11.2"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M4 19.5H19.5"
+      stroke="currentColor"
+      strokeOpacity="0.35"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+    />
+  </svg>
+);
+

@@ -16,6 +16,7 @@ import {
   PlayerCardIcon,
   TacticalShieldIcon,
 } from '../components/PitchIcons';
+import { isEligibleVerifiedPlayerPick } from '../engine/performanceEvaluator';
 const ThreeCompetitionOrbitHero = lazy(() => import('../components/ThreeCompetitionOrbitHero').then((module) => ({ default: module.ThreeCompetitionOrbitHero }))); 
 import {
   matchesCompetitionFilter,
@@ -39,18 +40,22 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
   onNavigateTab,
 }) => {
   const [selectedCompetitionCode, setSelectedCompetitionCode] = useState<string | null>(null);
-  const [todayLocalStr, setTodayLocalStr] = useState(getLocalDateKey);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const todayLocalStr = getLocalDateKey(nowMs);
   useEffect(() => {
-    const updateDate = () => setTodayLocalStr(getLocalDateKey());
-    const timer = window.setInterval(updateDate, 60_000);
-    document.addEventListener('visibilitychange', updateDate);
-    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', updateDate); };
+    const updateClock = () => setNowMs(Date.now());
+    const timer = window.setInterval(updateClock, 60_000);
+    document.addEventListener('visibilitychange', updateClock);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', updateClock);
+    };
   }, []);
 
   // Strict browser-local calendar date filtering so tomorrow's UTC+3 games stay separated
   const todayPredictions = useMemo(() => {
     if (!data) return [];
-    const minKickoffMs = Date.now() - 3 * 3_600_000;
+    const minKickoffMs = nowMs - 3 * 3_600_000;
     return data.predictions
       .filter((p) => {
         if (p.verificationStatus !== 'VERIFIED' || p.settlementStatus !== 'PENDING') return false;
@@ -60,7 +65,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
         return Number.isFinite(koMs) ? koMs >= minKickoffMs : true;
       })
       .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
-  }, [data, todayLocalStr]);
+  }, [data, todayLocalStr, nowMs]);
 
   const upcomingPredictions = useMemo(() => {
     if (!data) return [];
@@ -74,17 +79,17 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
   }, [data, todayLocalStr]);
 
   const featuredCards = useMemo(() => {
-    const minKickoffMs = Date.now() - 3 * 3_600_000;
+    const minKickoffMs = nowMs - 3 * 3_600_000;
     return (data?.cardPredictions ?? [])
       .filter((c) => {
-        if (c.verificationStatus !== 'VERIFIED' || !c.confirmedStarter) return false;
+        if (!isEligibleVerifiedPlayerPick(c)) return false;
         if (c.settlementStatus !== 'PENDING') return false;
         const koMs = Date.parse(c.kickoffIso);
         return !Number.isFinite(koMs) || koMs >= minKickoffMs;
       })
       .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso))
       .slice(0, 4);
-  }, [data?.cardPredictions]);
+  }, [data?.cardPredictions, nowMs]);
 
   const parsedCompetitions = useMemo(
     () => parseTrackedCompetitions(data?.metadata?.supportedLeagues),
@@ -129,9 +134,9 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
     <div className="space-y-6">
       {/* Borderless Matchday Editorial Hero + Three.js 3D Competition Orbit */}
       <section className="pitch-hero-surface pitch-tactical-grid matchday-hero rounded-3xl p-5 sm:p-7 overflow-hidden relative">
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-center">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 xl:gap-8 items-stretch">
           {/* Editorial Lead & KPI Readout */}
-          <div className="xl:col-span-6 space-y-5">
+          <div className="lg:col-span-5 flex flex-col justify-center space-y-5">
             <div className="space-y-3">
               <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--accent)]">
                 <TacticalShieldIcon className="w-4 h-4 shrink-0" />
@@ -199,8 +204,8 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
           </div>
 
           {/* Interactive 3D Three.js Competition Orbit */}
-          <div className="xl:col-span-6">
-            <Suspense fallback={<div className="pitch-skeleton rounded-3xl min-h-[280px]" aria-label="Loading competitions" />}><ThreeCompetitionOrbitHero
+          <div className="lg:col-span-7 flex flex-col justify-center">
+            <Suspense fallback={<div className="pitch-skeleton rounded-3xl aspect-[4/3] sm:aspect-[16/10] w-full" aria-label="Loading competitions" />}><ThreeCompetitionOrbitHero
               supportedLeagues={data?.metadata?.supportedLeagues}
               matchCountByCode={matchCountByCode}
               selectedCompetitionCode={selectedCompetitionCode}
@@ -241,7 +246,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
 
       {/* Loading Skeletons */}
       {loading && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
           {Array.from({ length: 4 }).map((_, i) => (
             <MatchCardSkeleton key={i} />
           ))}
@@ -267,7 +272,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
               </p>
             </div>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
             {Array.from({ length: 4 }).map((_, i) => (
               <MatchCardSkeleton key={i} />
             ))}
@@ -336,7 +341,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
               </span>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
               {picks.map((pred) => (
                 <MatchCard key={pred.id} prediction={pred} onSelect={onSelectPrediction} />
               ))}
@@ -356,7 +361,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
               {upcomingPredictions.length} scheduled ahead
             </span>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
             {upcomingPredictions.map((pred) => (
               <MatchCard key={pred.id} prediction={pred} onSelect={onSelectPrediction} />
             ))}
@@ -379,7 +384,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
               View all cards
             </button>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
             {featuredCards.map((card) => (
               <button
                 key={card.id}
@@ -406,11 +411,11 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
                     <div className="text-[11px] font-semibold text-[var(--accent)]">
                       {formatLocalTime(card.kickoffIso)}
                     </div>
-                    {typeof card.criticPasses === 'number' && (
-                      <div className="text-[10px] font-medium text-[var(--text-muted)] mt-0.5">
-                        {card.criticPasses}/{card.criticCount ?? 10} checks
-                      </div>
-                    )}
+                    <div className="text-[10px] font-medium text-[var(--text-muted)] mt-0.5">
+                      {card.confirmedStarter || card.lineupStatus === 'CONFIRMED'
+                        ? 'Confirmed XI'
+                        : 'Projected XI'}
+                    </div>
                   </div>
                 </div>
                 <p className="text-xs text-[var(--text-secondary)] line-clamp-2 leading-relaxed">

@@ -3,6 +3,7 @@ import type {
   MatchPrediction,
   OddsCombination,
   PerformanceSummary,
+  PlayerAttackerPrediction,
   PlayerCardPrediction,
 } from '../types/pitch';
 
@@ -82,13 +83,34 @@ export function settleCombination(
   };
 }
 
+export function isEligibleVerifiedPlayerPick(pick: {
+  verificationStatus: string;
+  publishedBeforeKickoff?: boolean;
+  wasRetroactiveReplay?: boolean;
+  confirmedStarter?: boolean;
+  lineupStatus?: 'CONFIRMED' | 'PROJECTED';
+}): boolean {
+  return (
+    pick.verificationStatus === 'VERIFIED' &&
+    pick.publishedBeforeKickoff !== false &&
+    pick.wasRetroactiveReplay !== true &&
+    (pick.confirmedStarter === true ||
+      pick.lineupStatus === 'CONFIRMED' ||
+      pick.lineupStatus === 'PROJECTED')
+  );
+}
+
 export function evaluatePerformance(
   predictions: MatchPrediction[],
   combinations: OddsCombination[],
-  cardPredictions: PlayerCardPrediction[] = []
+  cardPredictions: PlayerCardPrediction[] = [],
+  attackerPredictions: PlayerAttackerPrediction[] = []
 ): PerformanceSummary {
   const verifiedMatches = predictions.filter(
-    (p) => p.verificationStatus === 'VERIFIED' && p.publishedBeforeKickoff !== false && p.wasRetroactiveReplay !== true
+    (p) =>
+      p.verificationStatus === 'VERIFIED' &&
+      p.publishedBeforeKickoff !== false &&
+      p.wasRetroactiveReplay !== true
   );
   const settledMatches = verifiedMatches.filter(
     (p) => p.settlementStatus === 'WON' || p.settlementStatus === 'LOST'
@@ -102,9 +124,7 @@ export function evaluatePerformance(
     (p) => p.settlementStatus === 'PENDING' || p.settlementStatus === 'UNVERIFIED'
   ).length;
 
-  const verifiedCards = cardPredictions.filter(
-    (c) => c.verificationStatus === 'VERIFIED' && c.publishedBeforeKickoff !== false && c.confirmedStarter === true
-  );
+  const verifiedCards = cardPredictions.filter((c) => isEligibleVerifiedPlayerPick(c));
   const settledCards = verifiedCards.filter(
     (c) => c.settlementStatus === 'WON' || c.settlementStatus === 'LOST'
   );
@@ -117,16 +137,29 @@ export function evaluatePerformance(
     (c) => c.settlementStatus === 'PENDING' || c.settlementStatus === 'UNVERIFIED'
   ).length;
 
+  const verifiedAttackers = attackerPredictions.filter((a) => isEligibleVerifiedPlayerPick(a));
+  const settledAttackers = verifiedAttackers.filter(
+    (a) => a.settlementStatus === 'WON' || a.settlementStatus === 'LOST'
+  );
+  const attackerWonCount = settledAttackers.filter((a) => a.settlementStatus === 'WON').length;
+  const attackerLostCount = settledAttackers.filter((a) => a.settlementStatus === 'LOST').length;
+  const attackerVoidCount = verifiedAttackers.filter(
+    (a) => a.settlementStatus === 'VOID' || a.settlementStatus === 'POSTPONED'
+  ).length;
+  const attackerPendingCount = verifiedAttackers.filter(
+    (a) => a.settlementStatus === 'PENDING' || a.settlementStatus === 'UNVERIFIED'
+  ).length;
+
   const overSettled = settledMatches.filter((p) => p.market === 'OVER_2_5');
   const overWon = overSettled.filter((p) => p.settlementStatus === 'WON').length;
   const bttsSettled = settledMatches.filter((p) => p.market === 'BTTS_YES');
   const bttsWon = bttsSettled.filter((p) => p.settlementStatus === 'WON').length;
 
-  const totalSettled = settledMatches.length + settledCards.length;
-  const totalWon = matchWonCount + cardWonCount;
-  const totalLost = matchLostCount + cardLostCount;
-  const totalVoid = matchVoidCount + cardVoidCount;
-  const totalPending = matchPendingCount + cardPendingCount;
+  const totalSettled = settledMatches.length + settledCards.length + settledAttackers.length;
+  const totalWon = matchWonCount + cardWonCount + attackerWonCount;
+  const totalLost = matchLostCount + cardLostCount + attackerLostCount;
+  const totalVoid = matchVoidCount + cardVoidCount + attackerVoidCount;
+  const totalPending = matchPendingCount + cardPendingCount + attackerPendingCount;
 
   const settledCombos = combinations.filter(
     (c) => c.settlementStatus === 'WON' || c.settlementStatus === 'LOST'
@@ -135,10 +168,14 @@ export function evaluatePerformance(
 
   const cardHitRate =
     settledCards.length > 0 ? Number(((cardWonCount / settledCards.length) * 100).toFixed(1)) : 0;
+  const attackerHitRate =
+    settledAttackers.length > 0
+      ? Number(((attackerWonCount / settledAttackers.length) * 100).toFixed(1))
+      : 0;
 
   if (totalSettled === 0) {
     return {
-      totalPredictions: verifiedMatches.length + verifiedCards.length,
+      totalPredictions: verifiedMatches.length + verifiedCards.length + verifiedAttackers.length,
       settledCount: 0,
       wonCount: 0,
       lostCount: 0,
@@ -165,6 +202,10 @@ export function evaluatePerformance(
       cardWonCount: 0,
       cardLostCount: 0,
       cardHitRate: 0,
+      attackerSettledCount: 0,
+      attackerWonCount: 0,
+      attackerLostCount: 0,
+      attackerHitRate: 0,
     };
   }
 
@@ -177,12 +218,14 @@ export function evaluatePerformance(
   let equity = 0;
   let maxDrawdown = 0;
   let probSum = 0;
+  let brierOutcomeSum = 0;
   let brierCount = 0;
 
   for (const p of settledMatches) {
     const y = p.settlementStatus === 'WON' ? 1.0 : 0.0;
     const prob = Math.min(0.99, Math.max(0.01, p.selectedProbability));
-    probSum += p.selectedProbability;
+    probSum += prob;
+    brierOutcomeSum += y;
     brierSum += (prob - y) ** 2;
     logLossSum += -(y * Math.log(prob) + (1.0 - y) * Math.log(1.0 - prob));
     brierCount++;
@@ -200,6 +243,19 @@ export function evaluatePerformance(
       const y = c.settlementStatus === 'WON' ? 1.0 : 0.0;
       const prob = Math.min(0.99, Math.max(0.01, c.bookingProbability));
       probSum += prob;
+      brierOutcomeSum += y;
+      brierSum += (prob - y) ** 2;
+      logLossSum += -(y * Math.log(prob) + (1.0 - y) * Math.log(1.0 - prob));
+      brierCount++;
+    }
+  }
+
+  for (const a of settledAttackers) {
+    if (typeof a.goalAssistProbability === 'number' && Number.isFinite(a.goalAssistProbability)) {
+      const y = a.settlementStatus === 'WON' ? 1.0 : 0.0;
+      const prob = Math.min(0.99, Math.max(0.01, a.goalAssistProbability));
+      probSum += prob;
+      brierOutcomeSum += y;
       brierSum += (prob - y) ** 2;
       logLossSum += -(y * Math.log(prob) + (1.0 - y) * Math.log(1.0 - prob));
       brierCount++;
@@ -209,14 +265,15 @@ export function evaluatePerformance(
   const brierScore = brierCount > 0 ? brierSum / brierCount : 0;
   const logLoss = brierCount > 0 ? logLossSum / brierCount : 0;
   const meanPred = brierCount > 0 ? probSum / brierCount : combinedAccuracy;
-  const calibrationError = Math.abs(meanPred - combinedAccuracy);
+  const meanActual = brierCount > 0 ? brierOutcomeSum / brierCount : combinedAccuracy;
+  const calibrationError = Math.abs(meanPred - meanActual);
   const roiPercent =
     settledMatches.length > 0 ? (netProfit / settledMatches.length) * 100.0 : 0;
   const maxDrawdownPercent =
     settledMatches.length > 0 ? (maxDrawdown / Math.max(1.0, settledMatches.length)) * 100.0 : 0;
 
   return {
-    totalPredictions: verifiedMatches.length + verifiedCards.length,
+    totalPredictions: verifiedMatches.length + verifiedCards.length + verifiedAttackers.length,
     settledCount: totalSettled,
     wonCount: totalWon,
     lostCount: totalLost,
@@ -245,6 +302,10 @@ export function evaluatePerformance(
     cardWonCount,
     cardLostCount,
     cardHitRate,
+    attackerSettledCount: settledAttackers.length,
+    attackerWonCount,
+    attackerLostCount,
+    attackerHitRate,
   };
 }
 

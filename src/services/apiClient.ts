@@ -1,6 +1,7 @@
 import type {
   AdminDashboardPayload,
   EncryptedVaultEnvelope,
+  PostMortemState,
   ProviderOptions,
   ProviderType,
   PublicDashboardPayload,
@@ -41,28 +42,32 @@ export async function fetchPublicDashboard(): Promise<PublicDashboardPayload> {
 export async function checkAdminSession(): Promise<{
   authenticated: boolean;
   hasCustomPasscode: boolean;
+  passcodeConfigured: boolean;
 }> {
   try {
     const resp = await fetch('/api/admin/session', {
       headers: adminHeaders(false),
       credentials: 'include',
     });
-    if (!resp.ok) return { authenticated: false, hasCustomPasscode: false };
+    if (!resp.ok) {
+      return { authenticated: false, hasCustomPasscode: false, passcodeConfigured: true };
+    }
     const data = await resp.json();
     const ok = Boolean(data?.authenticated);
     if (!ok) storeSessionBearer(null);
     return {
       authenticated: ok,
       hasCustomPasscode: Boolean(data?.hasCustomPasscode),
+      passcodeConfigured: data?.passcodeConfigured !== false,
     };
   } catch {
-    return { authenticated: false, hasCustomPasscode: false };
+    return { authenticated: false, hasCustomPasscode: false, passcodeConfigured: true };
   }
 }
 
 export async function loginAdmin(
   passphrase: string,
-  rememberDevice = false
+  rememberDevice = true
 ): Promise<{ authenticated: boolean; error?: string }> {
   const resp = await fetch('/api/admin/login', {
     method: 'POST',
@@ -123,6 +128,7 @@ export async function updatePipelineSettingsApi(payload: {
   over25Threshold?: number;
   bttsThreshold?: number;
   cardsThreshold?: number;
+  attackerThreshold?: number;
   automationEnabled?: boolean;
   postMortemProviderId?: string | null;
   postMortemModelId?: string | null;
@@ -342,9 +348,14 @@ export async function triggerAdminSettleNowApi(): Promise<
 }
 
 export async function manualSettlePredictionApi(payload: {
-  predictionId: string;
-  homeGoals: number;
-  awayGoals: number;
+  predictionId?: string;
+  cardPredictionId?: string;
+  attackerPredictionId?: string;
+  outcomeStatus?: 'WON' | 'LOST' | 'VOID' | 'POSTPONED';
+  settledCardType?: 'YELLOW' | 'SECOND_YELLOW' | 'RED' | 'NONE';
+  settledOutcomeType?: 'GOAL' | 'ASSIST' | 'GOAL_AND_ASSIST' | 'NONE';
+  homeGoals?: number;
+  awayGoals?: number;
   matchStatus?: 'FINISHED' | 'POSTPONED' | 'CANCELLED';
 }): Promise<AdminDashboardPayload> {
   const resp = await fetch('/api/admin/manual-settle', {
@@ -365,6 +376,7 @@ export async function triggerPostMortemRunApi(): Promise<
       over25Threshold: number;
       bttsThreshold: number;
       cardsThreshold?: number;
+      attackerThreshold?: number;
       summary: string;
     };
   }
@@ -382,9 +394,56 @@ export async function triggerPostMortemRunApi(): Promise<
       over25Threshold: number;
       bttsThreshold: number;
       cardsThreshold?: number;
+      attackerThreshold?: number;
       summary: string;
     };
   };
+}
+
+export async function fetchPostMortemMemoryApi(): Promise<{
+  memory: PostMortemState;
+  thresholds: {
+    over25Threshold: number;
+    bttsThreshold: number;
+    cardsThreshold: number;
+    attackerThreshold: number;
+  };
+}> {
+  const resp = await fetch('/api/admin/post-mortem/memory', {
+    headers: adminHeaders(false),
+    credentials: 'include',
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  if (!resp.ok) throw new Error('Failed to load post-mortem memory');
+  return (await resp.json()) as {
+    memory: PostMortemState;
+    thresholds: {
+      over25Threshold: number;
+      bttsThreshold: number;
+      cardsThreshold: number;
+      attackerThreshold: number;
+    };
+  };
+}
+
+export async function mergePostMortemMemoryApi(payload: {
+  memory: Partial<PostMortemState>;
+  thresholds?: {
+    over25Threshold?: number;
+    bttsThreshold?: number;
+    cardsThreshold?: number;
+    attackerThreshold?: number;
+  };
+}): Promise<AdminDashboardPayload> {
+  const resp = await fetch('/api/admin/post-mortem/memory/merge', {
+    method: 'POST',
+    headers: adminHeaders(true),
+    credentials: 'include',
+    body: JSON.stringify(payload),
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  if (!resp.ok) throw new Error('Failed to merge post-mortem memory');
+  return (await resp.json()) as AdminDashboardPayload;
 }
 
 export async function exportEncryptedVaultApi(passcode: string): Promise<EncryptedVaultEnvelope> {

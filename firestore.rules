@@ -220,6 +220,8 @@ service cloud.firestore {
           'playerTeam',
           'position',
           'confirmedStarter',
+          'lineupStatus',
+          'dataBasis',
           'refereeName',
           'bookingAngle',
           'bookingProbability',
@@ -254,6 +256,8 @@ service cloud.firestore {
         && strBound(data.playerTeam, 128)
         && strBound(data.position, 64)
         && data.confirmedStarter is bool
+        && (!('lineupStatus' in data) || data.lineupStatus in ['CONFIRMED', 'PROJECTED'])
+        && (!('dataBasis' in data) || strBound(data.dataBasis, 64))
         && (!('refereeName' in data) || data.refereeName == null || strBound(data.refereeName, 128))
         && strBound(data.bookingAngle, 600)
         && (!('bookingProbability' in data) || (data.bookingProbability is number && data.bookingProbability >= 0 && data.bookingProbability <= 1))
@@ -261,8 +265,8 @@ service cloud.firestore {
         && (!('criticPasses' in data) || (data.criticPasses is int && data.criticPasses >= 0 && data.criticPasses <= 10))
         && (!('criticCount' in data) || (data.criticCount is int && data.criticCount >= 0 && data.criticCount <= 10))
         && (!('verdictSummary' in data) || strBound(data.verdictSummary, 600))
-        && (!('supportingClaims' in data) || (data.supportingClaims is list && data.supportingClaims.size() <= 8))
-        && (!('contradictingClaims' in data) || (data.contradictingClaims is list && data.contradictingClaims.size() <= 8))
+        && (!('supportingClaims' in data) || (data.supportingClaims is list && data.supportingClaims.size() <= 8 && (data.supportingClaims.size() == 0 || data.supportingClaims[0] is map)))
+        && (!('contradictingClaims' in data) || (data.contradictingClaims is list && data.contradictingClaims.size() <= 8 && (data.contradictingClaims.size() == 0 || data.contradictingClaims[0] is map)))
         && (!('appliedThreshold' in data) || (data.appliedThreshold is number && data.appliedThreshold >= 0 && data.appliedThreshold <= 1))
         && (!('thresholdMargin' in data) || (data.thresholdMargin is number && data.thresholdMargin >= -1 && data.thresholdMargin <= 1))
         && (!('isAboveThreshold' in data) || data.isAboveThreshold is bool)
@@ -271,6 +275,103 @@ service cloud.firestore {
         && data.verificationStatus == 'VERIFIED'
         && data.settlementStatus in ['PENDING', 'WON', 'LOST', 'VOID', 'POSTPONED', 'UNVERIFIED']
         && (!('settledCardType' in data) || data.settledCardType == null || data.settledCardType in ['YELLOW', 'SECOND_YELLOW', 'RED', 'NONE'])
+        && strBound(data.ownerUid, 128)
+        && data.ownerUid == request.auth.uid
+        && data.syncedAt is timestamp
+        && strBound(data.updatedAt, 64);
+    }
+
+    function isValidAttackerPrediction(data) {
+      return data.keys().hasAll([
+          'id',
+          'fixtureId',
+          'homeTeam',
+          'awayTeam',
+          'competition',
+          'kickoffIso',
+          'playerName',
+          'playerTeam',
+          'position',
+          'marketType',
+          'confirmedStarter',
+          'flairAngle',
+          'verificationStatus',
+          'settlementStatus',
+          'ownerUid',
+          'syncedAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'fixtureId',
+          'homeTeam',
+          'awayTeam',
+          'competition',
+          'kickoffIso',
+          'matchDateUtc3',
+          'playerName',
+          'playerTeam',
+          'position',
+          'attackerRole',
+          'marketType',
+          'confirmedStarter',
+          'lineupStatus',
+          'dataBasis',
+          'flairAngle',
+          'recentFormSummary',
+          'goalAssistProbability',
+          'confidenceScore',
+          'criticPasses',
+          'criticCount',
+          'verdictSummary',
+          'supportingClaims',
+          'contradictingClaims',
+          'appliedThreshold',
+          'thresholdMargin',
+          'isAboveThreshold',
+          'homeCrestUrl',
+          'awayCrestUrl',
+          'verificationStatus',
+          'settlementStatus',
+          'settledOutcomeType',
+          'publishedBeforeKickoff',
+          'publishedAtIso',
+          'ownerUid',
+          'syncedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && strBound(data.id, 128)
+        && strBound(data.fixtureId, 128)
+        && strBound(data.homeTeam, 128)
+        && strBound(data.awayTeam, 128)
+        && strBound(data.competition, 128)
+        && strBound(data.kickoffIso, 64)
+        && strBound(data.playerName, 128)
+        && strBound(data.playerTeam, 128)
+        && strBound(data.position, 64)
+        && (!('attackerRole' in data) || strBound(data.attackerRole, 64))
+        && data.marketType == 'SCORE_OR_ASSIST'
+        && data.confirmedStarter is bool
+        && (!('lineupStatus' in data) || data.lineupStatus in ['CONFIRMED', 'PROJECTED'])
+        && (!('dataBasis' in data) || strBound(data.dataBasis, 64))
+        && strBound(data.flairAngle, 600)
+        && (!('recentFormSummary' in data) || strBound(data.recentFormSummary, 240))
+        && (!('goalAssistProbability' in data) || (data.goalAssistProbability is number && data.goalAssistProbability >= 0 && data.goalAssistProbability <= 1))
+        && (!('confidenceScore' in data) || (data.confidenceScore is number && data.confidenceScore >= 0 && data.confidenceScore <= 1))
+        && (!('criticPasses' in data) || (data.criticPasses is int && data.criticPasses >= 0 && data.criticPasses <= 10))
+        && (!('criticCount' in data) || (data.criticCount is int && data.criticCount >= 0 && data.criticCount <= 10))
+        && (!('verdictSummary' in data) || strBound(data.verdictSummary, 600))
+        && (!('supportingClaims' in data) || (data.supportingClaims is list && data.supportingClaims.size() <= 8 && (data.supportingClaims.size() == 0 || data.supportingClaims[0] is map)))
+        && (!('contradictingClaims' in data) || (data.contradictingClaims is list && data.contradictingClaims.size() <= 8 && (data.contradictingClaims.size() == 0 || data.contradictingClaims[0] is map)))
+        && (!('appliedThreshold' in data) || (data.appliedThreshold is number && data.appliedThreshold >= 0 && data.appliedThreshold <= 1))
+        && (!('thresholdMargin' in data) || (data.thresholdMargin is number && data.thresholdMargin >= -1 && data.thresholdMargin <= 1))
+        && (!('isAboveThreshold' in data) || data.isAboveThreshold is bool)
+        && (!('homeCrestUrl' in data) || data.homeCrestUrl == null || strBound(data.homeCrestUrl, 512))
+        && (!('awayCrestUrl' in data) || data.awayCrestUrl == null || strBound(data.awayCrestUrl, 512))
+        && data.verificationStatus == 'VERIFIED'
+        && data.settlementStatus in ['PENDING', 'WON', 'LOST', 'VOID', 'POSTPONED', 'UNVERIFIED']
+        && (!('settledOutcomeType' in data) || data.settledOutcomeType == null || data.settledOutcomeType in ['GOAL', 'ASSIST', 'GOAL_AND_ASSIST', 'NONE'])
         && strBound(data.ownerUid, 128)
         && data.ownerUid == request.auth.uid
         && data.syncedAt is timestamp
@@ -337,6 +438,7 @@ service cloud.firestore {
           'syncedAtIso',
           'predictionsCount',
           'cardPredictionsCount',
+          'attackerPredictionsCount',
           'settledCount',
           'combinationsCount',
           'ownerUid',
@@ -360,10 +462,12 @@ service cloud.firestore {
       allow create: if isValidId(fixtureId)
         && isVerifiedOwner()
         && isValidFixture(incoming())
+        && incoming().id == fixtureId
         && incoming().syncedAt == request.time;
       allow update: if isValidId(fixtureId)
         && isVerifiedOwner()
         && isValidFixture(incoming())
+        && incoming().id == fixtureId
         && incoming().syncedAt == request.time;
       allow delete: if isValidId(fixtureId) && isVerifiedOwner();
     }
@@ -374,10 +478,12 @@ service cloud.firestore {
       allow create: if isValidId(predictionId)
         && isVerifiedOwner()
         && isValidPrediction(incoming())
+        && incoming().id == predictionId
         && incoming().syncedAt == request.time;
       allow update: if isValidId(predictionId)
         && isVerifiedOwner()
         && isValidPrediction(incoming())
+        && incoming().id == predictionId
         && incoming().syncedAt == request.time;
       allow delete: if isValidId(predictionId) && isVerifiedOwner();
     }
@@ -388,12 +494,30 @@ service cloud.firestore {
       allow create: if isValidId(cardId)
         && isVerifiedOwner()
         && isValidCardPrediction(incoming())
+        && incoming().id == cardId
         && incoming().syncedAt == request.time;
       allow update: if isValidId(cardId)
         && isVerifiedOwner()
         && isValidCardPrediction(incoming())
+        && incoming().id == cardId
         && incoming().syncedAt == request.time;
       allow delete: if isValidId(cardId) && isVerifiedOwner();
+    }
+
+    match /public_attacker_predictions/{attackerId} {
+      allow get: if isValidId(attackerId);
+      allow list: if true;
+      allow create: if isValidId(attackerId)
+        && isVerifiedOwner()
+        && isValidAttackerPrediction(incoming())
+        && incoming().id == attackerId
+        && incoming().syncedAt == request.time;
+      allow update: if isValidId(attackerId)
+        && isVerifiedOwner()
+        && isValidAttackerPrediction(incoming())
+        && incoming().id == attackerId
+        && incoming().syncedAt == request.time;
+      allow delete: if isValidId(attackerId) && isVerifiedOwner();
     }
 
     match /public_combinations/{combinationId} {
@@ -402,10 +526,12 @@ service cloud.firestore {
       allow create: if isValidId(combinationId)
         && isVerifiedOwner()
         && isValidCombination(incoming())
+        && incoming().id == combinationId
         && incoming().syncedAt == request.time;
       allow update: if isValidId(combinationId)
         && isVerifiedOwner()
         && isValidCombination(incoming())
+        && incoming().id == combinationId
         && incoming().syncedAt == request.time;
       allow delete: if isValidId(combinationId) && isVerifiedOwner();
     }
@@ -490,6 +616,60 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'version', 'alg', 'kdf', 'salt', 'iv', 'tag', 'ct',
           'providerCount', 'customProviderCount', 'updatedAt', 'syncedAt'
+        ]);
+      allow delete: if isValidId(docId) && isVerifiedOwner();
+    }
+
+    function isValidPostMortemMemory(data) {
+      return data.keys().hasAll([
+          'version',
+          'memoryJson',
+          'thresholdsJson',
+          'lessonCount',
+          'analyzedCount',
+          'updatedAt',
+          'ownerUid',
+          'syncedAt'
+        ])
+        && data.keys().hasOnly([
+          'version',
+          'memoryJson',
+          'thresholdsJson',
+          'lessonCount',
+          'analyzedCount',
+          'updatedAt',
+          'ownerUid',
+          'syncedAt'
+        ])
+        && data.version is number
+        && strBound(data.memoryJson, 200000)
+        && strBound(data.thresholdsJson, 4096)
+        && data.lessonCount is number
+        && data.lessonCount >= 0
+        && data.analyzedCount is number
+        && data.analyzedCount >= 0
+        && strBound(data.updatedAt, 64)
+        && strBound(data.ownerUid, 128)
+        && data.ownerUid == request.auth.uid
+        && data.syncedAt is timestamp;
+    }
+
+    // Owner-only permanent Post-Mortem learning memory (zero public access)
+    match /post_mortem_memory/{docId} {
+      allow get: if isValidId(docId) && isVerifiedOwner();
+      allow list: if isVerifiedOwner();
+      allow create: if isValidId(docId)
+        && isVerifiedOwner()
+        && isValidPostMortemMemory(incoming())
+        && incoming().syncedAt == request.time;
+      allow update: if isValidId(docId)
+        && isVerifiedOwner()
+        && isValidPostMortemMemory(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().syncedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'version', 'memoryJson', 'thresholdsJson', 'lessonCount',
+          'analyzedCount', 'updatedAt', 'syncedAt'
         ]);
       allow delete: if isValidId(docId) && isVerifiedOwner();
     }

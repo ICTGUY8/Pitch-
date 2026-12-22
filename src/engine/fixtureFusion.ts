@@ -8,13 +8,22 @@ export function parseIsoEpochOrZero(iso: string): number {
 }
 
 export function normalizeTeamName(raw: string): string {
-  const noDiacritics = raw
+  const transliterated = raw
     .toLowerCase()
+    .replace(/ø/g, 'o')
+    .replace(/ł/g, 'l')
+    .replace(/ß/g, 'ss')
+    .replace(/đ/g, 'd')
+    .replace(/ð/g, 'd')
+    .replace(/þ/g, 'th')
+    .replace(/æ/g, 'ae')
+    .replace(/œ/g, 'oe');
+  const noDiacritics = transliterated
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
   const cleaned = noDiacritics
     .replace(
-      /\b(fc|cf|sc|ac|afc|ssc|cd|ud|rc|rcd|as|us|ss|fk|sk|bk|sv|tsg|vfl|vfb|fsv|bsc|rb|calcio|tilburg|albion|club|sporting|1963)\b/g,
+      /\b(fc|cf|sc|ac|afc|ssc|cd|ud|rc|rcd|as|us|ss|fk|sk|bk|sv|tsg|vfl|vfb|fsv|bsc|rb|calcio|tilburg|club|sporting|1963)\b/g,
       ' '
     )
     .replace(/\bmunchen\b/g, 'munich')
@@ -53,6 +62,8 @@ export function normalizeTeamName(raw: string): string {
     case 'west bromwich':
     case 'west brom':
       return 'west bromwich';
+    case 'west bromwich albion':
+      return 'west bromwich';
     case 'willem ii':
       return 'willem ii';
     case 'werder bremen':
@@ -65,14 +76,55 @@ export function normalizeTeamName(raw: string): string {
   }
 }
 
+const DISTINCT_SQUAD_TOKENS = new Set([
+  'castilla',
+  'reserves',
+  'reserve',
+  'b',
+  'ii',
+  'u19',
+  'u20',
+  'u21',
+  'u23',
+  'women',
+  'femenino',
+  'ladies',
+  'youth',
+  'athletic',
+  'city',
+  'united',
+  'rovers',
+  'county',
+  'town',
+  'albion',
+  'wanderers',
+]);
+
 export function teamsEquivalent(rawA: string, rawB: string): boolean {
   const a = normalizeTeamName(rawA);
   const b = normalizeTeamName(rawB);
   if (!a || !b) return false;
   if (a === b) return true;
+
+  const allTokensA = a.split(' ').filter(Boolean);
+  const allTokensB = b.split(' ').filter(Boolean);
+  const setAllA = new Set(allTokensA);
+  const setAllB = new Set(allTokensB);
+  const diffTokens: string[] = [];
+  for (const t of allTokensA) {
+    if (!setAllB.has(t)) diffTokens.push(t);
+  }
+  for (const t of allTokensB) {
+    if (!setAllA.has(t)) diffTokens.push(t);
+  }
+  // Reject matches where unmatched tokens mark a distinct club or reserve/youth/women squad
+  if (diffTokens.some((t) => DISTINCT_SQUAD_TOKENS.has(t))) {
+    return false;
+  }
+
   if (a.length >= 5 && b.length >= 5 && (a.includes(b) || b.includes(a))) return true;
-  const tokensA = a.split(' ').filter((t) => t.length >= 3);
-  const tokensB = b.split(' ').filter((t) => t.length >= 3);
+  const tokensA = allTokensA.filter((t) => t.length >= 3);
+  const tokensB = allTokensB.filter((t) => t.length >= 3);
   if (tokensA.length === 0 || tokensB.length === 0) return false;
   const setA = new Set(tokensA);
   const setB = new Set(tokensB);
@@ -102,13 +154,18 @@ export function fuseFixturesWithStatsAndOdds(
     );
     if (idx >= 0) {
       const cur = merged[idx];
-      const nextStatus =
-        item.matchStatus === 'FINISHED' ||
-        item.matchStatus === 'POSTPONED' ||
-        item.matchStatus === 'CANCELLED' ||
-        item.matchStatus === 'LIVE'
-          ? item.matchStatus
-          : cur.matchStatus;
+      let nextStatus = cur.matchStatus;
+      if (item.matchStatus === 'FINISHED') {
+        nextStatus = 'FINISHED';
+      } else if (cur.matchStatus !== 'FINISHED') {
+        if (
+          item.matchStatus === 'POSTPONED' ||
+          item.matchStatus === 'CANCELLED' ||
+          item.matchStatus === 'LIVE'
+        ) {
+          nextStatus = item.matchStatus;
+        }
+      }
 
       merged[idx] = {
         ...cur,
@@ -126,6 +183,8 @@ export function fuseFixturesWithStatsAndOdds(
         awayAvgGoalsConceded:
           item.awayAvgGoalsConceded > 0 ? item.awayAvgGoalsConceded : cur.awayAvgGoalsConceded,
         leagueAvgGoals: item.sampleSizeMatches > 0 ? item.leagueAvgGoals : cur.leagueAvgGoals,
+        homeForm: item.homeForm || cur.homeForm,
+        awayForm: item.awayForm || cur.awayForm,
         homeXg: item.homeXg ?? cur.homeXg,
         awayXg: item.awayXg ?? cur.awayXg,
         over25Odds: item.over25Odds ?? cur.over25Odds,

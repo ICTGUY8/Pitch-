@@ -6,6 +6,7 @@ import type {
   OddsCombination,
   PitchAccent,
   PitchTheme,
+  PlayerAttackerPrediction,
   PlayerCardPrediction,
   PublicDashboardPayload,
 } from './types/pitch';
@@ -23,7 +24,6 @@ import { MatchDetailSheet } from './components/MatchDetailSheet';
 import { PlayerCardSheet } from './components/PlayerCardSheet';
 import { StadiumBackdrop, type PublicTabId } from './components/StadiumBackdrop';
 import {
-  CouponTicketIcon,
   GoalpostOverIcon,
   MatchdayPitchIcon,
   MutualStrikeBttsIcon,
@@ -36,7 +36,6 @@ import { PublicTodayScreen } from './screens/PublicTodayScreen';
 import { PublicMarketScreen } from './screens/PublicMarketScreen';
 import { CardsScreen } from './screens/CardsScreen';
 import { SpecialAccumulatorScreen } from './screens/SpecialAccumulatorScreen';
-import { OddsPickerScreen } from './screens/OddsPickerScreen';
 import { ResultsHistoryScreen } from './screens/ResultsHistoryScreen';
 const HiddenAdminScreen = lazy(() => import('./screens/HiddenAdminScreen').then((module) => ({ default: module.HiddenAdminScreen })));
 const ThreePitchBallLogo = lazy(() =>
@@ -54,7 +53,6 @@ const TABS: Array<{
   { id: 'btts', label: 'BTTS', mobileLabel: 'BTTS', icon: MutualStrikeBttsIcon },
   { id: 'cards', label: 'Cards', mobileLabel: 'Cards', icon: PlayerCardIcon },
   { id: 'special', label: 'Special', mobileLabel: 'Special', icon: SpecialPickIcon },
-  { id: 'odds', label: 'Multi-Picks', mobileLabel: 'Multi', icon: CouponTicketIcon },
   { id: 'results', label: 'Results', mobileLabel: 'Results', icon: VerifiedLedgerIcon },
 ];
 
@@ -65,6 +63,7 @@ const HISTORY_CACHE_KEY = 'pitchiq_history_cache_v2';
 interface CachedPublicHistory {
   predictions: MatchPrediction[];
   cardPredictions?: PlayerCardPrediction[];
+  attackerPredictions?: PlayerAttackerPrediction[];
   combinations: OddsCombination[];
   fixtures: FootballFixture[];
   lastRunIso?: string | null;
@@ -74,17 +73,34 @@ function readCachedHistory(): CachedPublicHistory {
   try {
     const raw =
       localStorage.getItem(HISTORY_CACHE_KEY) || localStorage.getItem('pitchiq_history_cache_v1');
-    if (!raw) return { predictions: [], cardPredictions: [], combinations: [], fixtures: [] };
+    if (!raw) {
+      return {
+        predictions: [],
+        cardPredictions: [],
+        attackerPredictions: [],
+        combinations: [],
+        fixtures: [],
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<CachedPublicHistory>;
     return {
       predictions: Array.isArray(parsed.predictions) ? parsed.predictions : [],
       cardPredictions: Array.isArray(parsed.cardPredictions) ? parsed.cardPredictions : [],
+      attackerPredictions: Array.isArray(parsed.attackerPredictions)
+        ? parsed.attackerPredictions
+        : [],
       combinations: Array.isArray(parsed.combinations) ? parsed.combinations : [],
       fixtures: Array.isArray(parsed.fixtures) ? parsed.fixtures : [],
       lastRunIso: typeof parsed.lastRunIso === 'string' ? parsed.lastRunIso : null,
     };
   } catch {
-    return { predictions: [], cardPredictions: [], combinations: [], fixtures: [] };
+    return {
+      predictions: [],
+      cardPredictions: [],
+      attackerPredictions: [],
+      combinations: [],
+      fixtures: [],
+    };
   }
 }
 
@@ -101,8 +117,13 @@ function savePublicHistoryCache(payload: PublicDashboardPayload) {
       }
     }
 
-    const comboMap = new Map<string, OddsCombination>(cached.combinations.map((c) => [c.id, c]));
+    const comboMap = new Map<string, OddsCombination>(
+      cached.combinations
+        .filter((c) => c.combinationKind === 'SPECIAL' || c.id.startsWith('special_'))
+        .map((c) => [c.id, c])
+    );
     for (const c of payload.combinations) {
+      if (c.combinationKind !== 'SPECIAL' && !c.id.startsWith('special_')) continue;
       const prev = comboMap.get(c.id);
       if (!prev || c.settlementStatus !== 'PENDING' || prev.settlementStatus === 'PENDING') {
         comboMap.set(c.id, c);
@@ -116,13 +137,13 @@ function savePublicHistoryCache(payload: PublicDashboardPayload) {
 
     const predictions = Array.from(predMap.values())
       .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-      .slice(0, 500);
+      .slice(0, 1200);
     const combinations = Array.from(comboMap.values())
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, 150);
     const fixtures = Array.from(fixMap.values())
       .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-      .slice(0, 200);
+      .slice(0, 300);
 
     const cardMap = new Map<string, PlayerCardPrediction>(
       (cached.cardPredictions ?? []).map((c) => [c.id, c])
@@ -136,13 +157,28 @@ function savePublicHistoryCache(payload: PublicDashboardPayload) {
       }
     }
 
+    const attackerMap = new Map<string, PlayerAttackerPrediction>(
+      (cached.attackerPredictions ?? []).map((a) => [a.id, a])
+    );
+    for (const a of payload.attackerPredictions ?? []) {
+      if (a.verificationStatus === 'VERIFIED') {
+        const prev = attackerMap.get(a.id);
+        if (!prev || a.settlementStatus !== 'PENDING' || prev.settlementStatus === 'PENDING') {
+          attackerMap.set(a.id, a);
+        }
+      }
+    }
+
     localStorage.setItem(
       HISTORY_CACHE_KEY,
       JSON.stringify({
         predictions,
         cardPredictions: Array.from(cardMap.values())
           .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-          .slice(0, 120),
+          .slice(0, 300),
+        attackerPredictions: Array.from(attackerMap.values())
+          .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
+          .slice(0, 300),
         combinations,
         fixtures,
         lastRunIso: payload.metadata.lastRunIso,
@@ -163,6 +199,7 @@ function mergeSources(
     !fsData &&
     cached.predictions.length === 0 &&
     (cached.cardPredictions?.length ?? 0) === 0 &&
+    (cached.attackerPredictions?.length ?? 0) === 0 &&
     cached.combinations.length === 0
   ) {
     return null;
@@ -221,20 +258,32 @@ function mergeSources(
   for (const c of cached.combinations) {
     if (c.settlementStatus !== 'PENDING') comboMap.set(c.id, c);
   }
-  const orderedComboSources =
-    fsCombos.length > 0 && (apiCombos.length === 0 || fsLastRun > apiLastRun)
-      ? [apiCombos, fsCombos]
-      : [fsCombos, apiCombos];
+  const fsIsNewer = Boolean(fsLastRun && (!apiLastRun || fsLastRun > apiLastRun));
+  const orderedComboSources: Array<{ list: OddsCombination[]; isFresher: boolean }> = fsIsNewer
+    ? [
+        { list: apiCombos, isFresher: false },
+        { list: fsCombos, isFresher: true },
+      ]
+    : [
+        { list: fsCombos, isFresher: false },
+        { list: apiCombos, isFresher: true },
+      ];
 
-  for (const list of orderedComboSources) {
+  for (const { list, isFresher } of orderedComboSources) {
     for (const c of list) {
       const prev = comboMap.get(c.id);
-      if (!prev || c.settlementStatus !== 'PENDING' || prev.settlementStatus === 'PENDING') {
+      if (
+        !prev ||
+        c.settlementStatus !== 'PENDING' ||
+        (prev.settlementStatus === 'PENDING' && isFresher)
+      ) {
         comboMap.set(c.id, c);
       }
     }
   }
-  const mergedCombinations = Array.from(comboMap.values());
+  const mergedCombinations = Array.from(comboMap.values()).filter(
+    (c) => c.combinationKind === 'SPECIAL' || c.id.startsWith('special_')
+  );
 
   // Merge fixtures by id
   const fixMap = new Map<string, FootballFixture>();
@@ -267,7 +316,11 @@ function mergeSources(
 
   const cardMap = new Map<string, PlayerCardPrediction>();
   for (const c of cached.cardPredictions ?? []) {
-    if (c.verificationStatus === 'VERIFIED') cardMap.set(c.id, c);
+    if (c.verificationStatus !== 'VERIFIED') continue;
+    const ko = Date.parse(c.kickoffIso);
+    if (c.settlementStatus !== 'PENDING' || (Number.isFinite(ko) && ko >= minPendingEpoch)) {
+      cardMap.set(c.id, c);
+    }
   }
   for (const c of fsData?.cardPredictions ?? []) {
     if (c.verificationStatus === 'VERIFIED') {
@@ -297,12 +350,54 @@ function mergeSources(
     b.kickoffIso.localeCompare(a.kickoffIso)
   );
 
+  const attackerMap = new Map<string, PlayerAttackerPrediction>();
+  for (const a of cached.attackerPredictions ?? []) {
+    if (a.verificationStatus !== 'VERIFIED') continue;
+    const ko = Date.parse(a.kickoffIso);
+    if (a.settlementStatus !== 'PENDING' || (Number.isFinite(ko) && ko >= minPendingEpoch)) {
+      attackerMap.set(a.id, a);
+    }
+  }
+  for (const a of fsData?.attackerPredictions ?? []) {
+    if (a.verificationStatus === 'VERIFIED') {
+      const prev = attackerMap.get(a.id);
+      if (
+        !prev ||
+        a.settlementStatus !== 'PENDING' ||
+        (prev.settlementStatus === 'PENDING' && (a.updatedAt || '') >= (prev.updatedAt || ''))
+      ) {
+        attackerMap.set(a.id, a);
+      }
+    }
+  }
+  for (const a of apiData?.attackerPredictions ?? []) {
+    if (a.verificationStatus === 'VERIFIED') {
+      const prev = attackerMap.get(a.id);
+      if (
+        !prev ||
+        a.settlementStatus !== 'PENDING' ||
+        (prev.settlementStatus === 'PENDING' && (a.updatedAt || '') >= (prev.updatedAt || ''))
+      ) {
+        attackerMap.set(a.id, a);
+      }
+    }
+  }
+  const mergedAttackerPredictions = Array.from(attackerMap.values()).sort((a, b) =>
+    b.kickoffIso.localeCompare(a.kickoffIso)
+  );
+
   return {
     fixtures: Array.from(fixMap.values()),
     predictions: mergedPredictions,
     cardPredictions: mergedCardPredictions,
+    attackerPredictions: mergedAttackerPredictions,
     combinations: mergedCombinations,
-    performance: evaluatePerformance(mergedPredictions, mergedCombinations, mergedCardPredictions),
+    performance: evaluatePerformance(
+      mergedPredictions,
+      mergedCombinations,
+      mergedCardPredictions,
+      mergedAttackerPredictions
+    ),
     metadata: fallbackMeta,
   };
 }
@@ -346,6 +441,15 @@ export const App: React.FC = () => {
   const [loadError, setLoadError] = useState<AppErrorState | null>(null);
   const [selectedPrediction, setSelectedPrediction] = useState<MatchPrediction | null>(null);
   const [selectedCard, setSelectedCard] = useState<PlayerCardPrediction | null>(null);
+  const [selectedAttacker, setSelectedAttacker] = useState<PlayerAttackerPrediction | null>(null);
+  const [isScrolled, setIsScrolled] = useState(false);
+
+  useEffect(() => {
+    const onScroll = () => setIsScrolled(window.scrollY > 12);
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -360,10 +464,17 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     document.documentElement.dataset.tabMood = isHiddenAdminRoute ? 'admin' : activeTab;
+    setSelectedPrediction(null);
+    setSelectedCard(null);
+    setSelectedAttacker(null);
+    window.scrollTo({ top: 0 });
   }, [activeTab, isHiddenAdminRoute]);
 
   useEffect(() => {
     const onPop = () => {
+      setSelectedPrediction(null);
+      setSelectedCard(null);
+      setSelectedAttacker(null);
       setIsHiddenAdminRoute(isOpsGatePath());
     };
     window.addEventListener('popstate', onPop);
@@ -434,20 +545,21 @@ export const App: React.FC = () => {
     const refreshPublic = async () => {
       try {
         const fresh = await fetchPublicDashboard().catch(() => null);
-        if (!cancelled && fresh) {
-          const needsFallback =
-            fresh.predictions.length === 0 ||
-            (fresh.cardPredictions?.length ?? 0) === 0 ||
-            fresh.combinations.length === 0;
-          const fsFallback = needsFallback
-            ? await loadPublicFirestoreDashboard().catch(() => null)
-            : null;
-          const merged = mergeSources(fresh, fsFallback);
-          if (merged) {
-            savePublicHistoryCache(merged);
-            setDashboard(merged);
-            setLoadError(null);
-          }
+        if (cancelled) return;
+        const allEmpty =
+          !fresh ||
+          (fresh.predictions.length === 0 &&
+            (fresh.cardPredictions?.length ?? 0) === 0 &&
+            (fresh.attackerPredictions?.length ?? 0) === 0 &&
+            fresh.combinations.length === 0);
+        const fsFallback = allEmpty
+          ? await loadPublicFirestoreDashboard().catch(() => null)
+          : null;
+        const merged = mergeSources(fresh, fsFallback);
+        if (merged) {
+          savePublicHistoryCache(merged);
+          setDashboard(merged);
+          setLoadError(null);
         }
       } catch {
         // ignore transient poll error
@@ -506,9 +618,12 @@ export const App: React.FC = () => {
       <StadiumBackdrop activeTab={activeTab} />
       <div className="relative z-10 min-h-screen flex flex-col">
         <a href="#main-content" className="skip-link">Skip to content</a>
-        {/* Borderless Smoked-Glass Top Editorial Bar */}
-        <header className="pitch-glass-header sticky top-0 z-30">
-          <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+        {/* High-Contrast Smoked-Glass Top Editorial Bar */}
+        <header
+          className="pitch-glass-header sticky top-0 z-30"
+          data-scrolled={isScrolled ? 'true' : 'false'}
+        >
+          <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 xl:px-10 h-16 flex items-center justify-between gap-3">
             <button
               type="button"
               onClick={() => setActiveTab('today')}
@@ -567,7 +682,7 @@ export const App: React.FC = () => {
         </header>
 
         {/* Main Content */}
-        <main id="main-content" tabIndex={-1} className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6">
+        <main id="main-content" tabIndex={-1} className="flex-1 max-w-[1600px] w-full mx-auto px-4 sm:px-6 lg:px-8 xl:px-10 py-6">
           {loadError && !loading && (
             <ErrorNotice
               error={loadError}
@@ -611,7 +726,14 @@ export const App: React.FC = () => {
             <CardsScreen
               data={dashboard}
               loading={loading}
-              onSelectCard={setSelectedCard}
+              onSelectCard={(c) => {
+                setSelectedAttacker(null);
+                setSelectedCard(c);
+              }}
+              onSelectAttacker={(a) => {
+                setSelectedCard(null);
+                setSelectedAttacker(a);
+              }}
             />
           )}
           {activeTab === 'special' && (
@@ -621,31 +743,28 @@ export const App: React.FC = () => {
               onSelectPrediction={setSelectedPrediction}
             />
           )}
-          {activeTab === 'odds' && <OddsPickerScreen data={dashboard} loading={loading} />}
           {activeTab === 'results' && (
             <ResultsHistoryScreen
               data={dashboard}
               loading={loading}
               onSelectPrediction={setSelectedPrediction}
-              onSelectCard={setSelectedCard}
+              onSelectCard={(c) => {
+                setSelectedAttacker(null);
+                setSelectedCard(c);
+              }}
+              onSelectAttacker={(a) => {
+                setSelectedCard(null);
+                setSelectedAttacker(a);
+              }}
             />
           )}
         </main>
 
-        {/* Smoked-Glass Disclaimer Footer */}
-        <footer className="max-w-6xl w-full mx-auto px-4 sm:px-6 pb-6 pt-2">
-          <div className="pitch-glass-footer rounded-2xl px-5 py-3.5 text-center sm:text-left flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
-            <p className="font-medium text-[var(--text-secondary)]">
-              Matchday previews and results updated daily.
-            </p>
-            <p className="font-mono-num">For informational reference only</p>
-          </div>
-        </footer>
-
         {/* Mobile Bottom Navigation */}
         <nav
           aria-label="Mobile navigation"
-          className="mobile-nav pitch-glass-header md:hidden fixed bottom-0 inset-x-0 z-30 flex items-stretch overflow-x-auto"
+          data-scrolled={isScrolled ? 'true' : 'false'}
+          className="mobile-nav pitch-glass-header md:hidden fixed bottom-0 inset-x-0 z-30 flex items-stretch"
         >
           {TABS.map(({ id, mobileLabel, label, icon: Icon }) => {
             const active = activeTab === id;
@@ -656,12 +775,12 @@ export const App: React.FC = () => {
                 onClick={() => setActiveTab(id)}
                 aria-current={active ? 'page' : undefined}
                 aria-label={label}
-                className={`flex-1 min-w-[66px] min-h-[56px] py-2 px-1.5 flex flex-col items-center justify-center gap-1 text-[10.5px] font-bold leading-none whitespace-nowrap shrink-0 cursor-pointer ${
-                  active ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
+                className={`flex-1 min-w-0 min-h-[56px] py-2 px-0.5 flex flex-col items-center justify-center gap-1 text-[10px] font-bold leading-none whitespace-nowrap cursor-pointer ${
+                  active ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]'
                 }`}
               >
                 <Icon className="w-[18px] h-[18px] shrink-0" />
-                <span>{mobileLabel}</span>
+                <span className="truncate max-w-full">{mobileLabel}</span>
               </button>
             );
           })}
@@ -674,10 +793,14 @@ export const App: React.FC = () => {
           onClose={() => setSelectedPrediction(null)}
         />
 
-        {/* Player Booking Card Drawer */}
+        {/* Player Booking & Score/Assist Drawer */}
         <PlayerCardSheet
           card={selectedCard}
-          onClose={() => setSelectedCard(null)}
+          attacker={selectedAttacker}
+          onClose={() => {
+            setSelectedCard(null);
+            setSelectedAttacker(null);
+          }}
         />
       </div>
     </div>
