@@ -131,10 +131,45 @@ export interface FootballFixture {
   oddsSource?: string | null;
   oddsAgeMinutes: number;
   sampleSizeMatches: number;
+  competitionTier?: 1 | 2 | 3 | 4 | 5;
+  kickoffWindow?: KickoffWindow;
+  statsBasis?: StatsBasis;
+  coordinatorBatchId?: string;
   homeCrestUrl?: string | null;
   awayCrestUrl?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export type KickoffWindow = 'EARLY' | 'MIDDAY' | 'PRIME' | 'LATE' | 'HORIZON';
+export type StatsBasis =
+  | 'LEAGUE_STANDINGS'
+  | 'CROSS_COMP_CACHE'
+  | 'TEAM_STATS_API'
+  | 'RECENT_FORM'
+  | 'LEAGUE_PRIOR_WITH_NEWS'
+  | 'NONE';
+
+export interface CoordinatorSlateSummary {
+  runId: string;
+  runIso: string;
+  todayUtc3: string;
+  totalFetched: number;
+  scheduledCount: number;
+  scoredCount: number;
+  shortlistedCount: number;
+  activeCompetitionsCount: number;
+  verifiedGoals: number;
+  verifiedCards: number;
+  verifiedAttackers: number;
+  verifiedShots: number;
+  byTier: Record<string, number>;
+  byWindow: Record<string, number>;
+  byStatsBasis: Record<string, number>;
+  quotaStandingsSpent: number;
+  quotaFormSpent: number;
+  quotaCrestSpent: number;
+  apiFootballRemaining: number;
 }
 
 export interface MatchPrediction {
@@ -182,6 +217,9 @@ export interface MatchPrediction {
   appliedThreshold?: number;
   thresholdMargin?: number;
   isAboveThreshold?: boolean;
+  competitionTier?: 1 | 2 | 3 | 4 | 5;
+  kickoffWindow?: KickoffWindow;
+  statsBasis?: StatsBasis;
   scorelineGrid?: number[][];
   createdAt: string;
   updatedAt: string;
@@ -474,6 +512,7 @@ export interface PublicDashboardPayload {
     scheduleTimeUtc3: string;
     coverageNote: string;
     supportedLeagues: string[];
+    activeCompetitionsCount?: number;
     activeModelVersion: string;
     pipelineUpdating?: boolean;
     feedNotice?: string | null;
@@ -497,4 +536,5 @@ export interface AdminDashboardPayload {
   passcodeUpdatedAt?: string | null;
   postMortem?: PostMortemState;
   storedProviderKeysCount?: number;
+  coordinatorSummary?: CoordinatorSlateSummary | null;
 }

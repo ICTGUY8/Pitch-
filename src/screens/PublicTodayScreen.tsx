@@ -218,7 +218,29 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
 
       <div className="matchday-section-heading">
         <div><span className="section-eyebrow">TODAY&apos;S BOARD</span><h2>Today&apos;s selections</h2><p>Explore the fixtures that made the shortlist.</p></div>
-        <span className="section-count font-mono-num">{loading ? 'Updating' : `${visiblePredictions.length} ${visiblePredictions.length === 1 ? 'selection' : 'selections'}`}</span>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {parsedCompetitions.some((c) => (matchCountByCode[c.code] ?? 0) > 0) && (
+            <select
+              aria-label="Filter by competition"
+              value={selectedCompetitionCode ?? ''}
+              onChange={(e) => setSelectedCompetitionCode(e.target.value || null)}
+              className="min-h-[36px] px-3 rounded-xl text-xs font-semibold text-[var(--text-primary)] cursor-pointer focus:outline-none"
+              style={{ background: 'var(--surface-subtle)' }}
+            >
+              <option value="">
+                All active leagues ({parsedCompetitions.filter((c) => (matchCountByCode[c.code] ?? 0) > 0).length})
+              </option>
+              {parsedCompetitions
+                .filter((c) => (matchCountByCode[c.code] ?? 0) > 0)
+                .map((comp) => (
+                  <option key={comp.code} value={comp.code}>
+                    {comp.shortName} ({matchCountByCode[comp.code]})
+                  </option>
+                ))}
+            </select>
+          )}
+          <span className="section-count font-mono-num">{loading ? 'Updating' : `${visiblePredictions.length} ${visiblePredictions.length === 1 ? 'selection' : 'selections'}`}</span>
+        </div>
       </div>
 
       {/* Active League Filter Indicator */}

@@ -124,7 +124,7 @@ export const ThreeCompetitionOrbitHero: React.FC<ThreeCompetitionOrbitHeroProps>
   onSelectCompetition,
 }) => {
   const competitions = useMemo(
-    () => parseTrackedCompetitions(supportedLeagues),
+    () => parseTrackedCompetitions(supportedLeagues).slice(0, 12),
     [supportedLeagues]
   );
 

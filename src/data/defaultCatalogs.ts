@@ -266,7 +266,7 @@ export function buildDefaultAgents(): AiAgentConfig[] {
       code: 'AGENT_01',
       name: 'Chief Coordinator',
       roleGroup: 'COORDINATOR',
-      desc: 'Routes shortlisted matches across specialists, critics, and judges; publishes verified picks.',
+      desc: 'Scans every daily fixture across all API-accessible leagues and cups, tiers and buckets them by kickoff timeframe, protects quota reserves, and dispatches balanced batches across specialists, critics, judges, and player markets.',
       model: 'gemini_35_flash_lite',
       fallback: 'gemini_25_flash',
     },

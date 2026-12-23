@@ -1,5 +1,6 @@
 import type { FootballFixture, MatchPrediction, SourcedClaim } from '../types/pitch';
 import { formatUtc3Date } from '../utils/formatting';
+import { formatStatsBasisLabel } from './coordinatorEngine.ts';
 
 const MAX_GOALS = 10;
 const HOME_ADVANTAGE_FACTOR = 1.08;
@@ -78,6 +79,8 @@ function calibrateProbability(raw: number): number {
 function computeDataConfidence(fixture: FootballFixture): number {
   let score = 0.45;
   score += Math.min(0.25, (fixture.sampleSizeMatches / 20.0) * 0.25);
+  if (fixture.statsBasis === 'LEAGUE_PRIOR_WITH_NEWS') score -= 0.08;
+  else if (fixture.statsBasis === 'RECENT_FORM') score += 0.02;
   if (fixture.homeXg != null && fixture.awayXg != null) score += 0.15;
   if (fixture.oddsAgeMinutes <= 30) score += 0.1;
   else if (fixture.oddsAgeMinutes <= 90) score += 0.05;
@@ -121,7 +124,11 @@ export function analyzeFixture(fixture: FootballFixture): PoissonCalculationResu
   const confidenceScore = computeDataConfidence(fixture);
   const expectedTotalGoals = lambdaHome + lambdaAway;
 
-  const statSource = `${fixture.source} standings (${fixture.sampleSizeMatches} matches)`;
+  const basisLabel = formatStatsBasisLabel(fixture.statsBasis);
+  const statSource =
+    fixture.sampleSizeMatches > 0
+      ? `${fixture.source} · ${basisLabel} (${fixture.sampleSizeMatches} matches)`
+      : `${fixture.source} · ${basisLabel}`;
   const supportingClaims: SourcedClaim[] = [
     {
       claim: `Goal tempo projection: Home xG ${lambdaHome.toFixed(2)}, Away xG ${lambdaAway.toFixed(2)} (total ${expectedTotalGoals.toFixed(2)} xG).`,
@@ -138,9 +145,14 @@ export function analyzeFixture(fixture: FootballFixture): PoissonCalculationResu
   ];
 
   const contradictingClaims: SourcedClaim[] = [];
-  if (fixture.sampleSizeMatches < 8) {
+  if (fixture.statsBasis === 'LEAGUE_PRIOR_WITH_NEWS') {
     contradictingClaims.push({
-      claim: `Small league sample (${fixture.sampleSizeMatches} matches) widens goal variance.`,
+      claim: `Full competition standings unavailable; baseline goal tempo paired with matchday scouting widens variance.`,
+      source: statSource,
+    });
+  } else if (fixture.sampleSizeMatches < 8) {
+    contradictingClaims.push({
+      claim: `Compact match sample (${fixture.sampleSizeMatches} matches) widens goal variance.`,
       source: statSource,
     });
   }
@@ -193,7 +205,16 @@ export function buildCandidatePredictions(
   maxOddsAgeMinutes = 180
 ): MatchPrediction[] {
   if (fixture.matchStatus !== 'SCHEDULED') return [];
-  if (fixture.sampleSizeMatches < 3) return [];
+  const hasPositiveRates =
+    fixture.homeAvgGoalsScored > 0 &&
+    fixture.awayAvgGoalsScored > 0 &&
+    fixture.homeAvgGoalsConceded > 0 &&
+    fixture.awayAvgGoalsConceded > 0;
+  const hasLabeledBasis =
+    fixture.sampleSizeMatches >= 2 ||
+    (hasPositiveRates &&
+      (fixture.statsBasis === 'RECENT_FORM' || fixture.statsBasis === 'LEAGUE_PRIOR_WITH_NEWS'));
+  if (!hasLabeledBasis) return [];
 
   const calc = analyzeFixture(fixture);
   const candidates: MatchPrediction[] = [];
@@ -226,11 +247,11 @@ export function buildCandidatePredictions(
 
     const edge = prob * effectiveOdds - 1.0;
     const stale = fixture.oddsAgeMinutes > maxOddsAgeMinutes;
-    const lowSample = fixture.sampleSizeMatches < 3;
+    const missingData = !hasLabeledBasis;
     const rejectedReason = stale
       ? `Rejected by QA: Stale odds (${fixture.oddsAgeMinutes}m > ${maxOddsAgeMinutes}m)`
-      : lowSample
-        ? `Rejected by QA: Insufficient sample (${fixture.sampleSizeMatches} < 3)`
+      : missingData
+        ? `Rejected by QA: Insufficient match sample`
         : null;
 
     const shortReason =
@@ -275,6 +296,9 @@ export function buildCandidatePredictions(
       settlementStatus: 'PENDING',
       homeCrestUrl: fixture.homeCrestUrl ?? null,
       awayCrestUrl: fixture.awayCrestUrl ?? null,
+      competitionTier: fixture.competitionTier,
+      kickoffWindow: fixture.kickoffWindow,
+      statsBasis: fixture.statsBasis,
       createdAt: now,
       updatedAt: now,
     });

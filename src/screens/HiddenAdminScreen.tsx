@@ -1313,6 +1313,75 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
         </section>
       </div>
 
+      {/* Active Coordinator Slate Matrix (Owner-Only) */}
+      {adminData?.coordinatorSummary && (
+        <section className="pitch-glass-card rounded-3xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2 text-sm font-display font-bold text-[var(--text-primary)]">
+                <Activity className="w-4 h-4 text-[var(--accent)]" />
+                Coordinator Daily Slate Matrix
+              </div>
+              <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                Date {adminData.coordinatorSummary.todayUtc3} (UTC+3) · {adminData.coordinatorSummary.activeCompetitionsCount} active competitions tracked
+              </p>
+            </div>
+            <span className="font-mono-num text-[11px] font-bold text-[var(--accent)]">
+              API-Football Reserve: {adminData.coordinatorSummary.apiFootballRemaining} left
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
+            {[
+              { label: 'Fetched', val: adminData.coordinatorSummary.totalFetched },
+              { label: 'Scored', val: adminData.coordinatorSummary.scoredCount },
+              { label: 'Shortlisted', val: adminData.coordinatorSummary.shortlistedCount },
+              { label: 'Goals Ver.', val: adminData.coordinatorSummary.verifiedGoals },
+              { label: 'Cards Ver.', val: adminData.coordinatorSummary.verifiedCards },
+              { label: 'G/A Ver.', val: adminData.coordinatorSummary.verifiedAttackers },
+              { label: '2+ SoT Ver.', val: adminData.coordinatorSummary.verifiedShots },
+            ].map((item) => (
+              <div
+                key={item.label}
+                className="rounded-2xl p-3 text-center"
+                style={{ background: 'var(--surface-subtle)' }}
+              >
+                <div className="font-mono-num text-base font-extrabold text-[var(--text-primary)]">
+                  {item.val}
+                </div>
+                <div className="text-[10px] font-semibold text-[var(--text-muted)]">
+                  {item.label}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-[11px]">
+            <div className="rounded-2xl p-3 space-y-1" style={{ background: 'var(--surface-subtle)' }}>
+              <div className="font-bold text-[var(--text-primary)]">By Competition Tier</div>
+              <div className="font-mono-num text-[var(--text-secondary)]">
+                T1: {adminData.coordinatorSummary.byTier.T1 ?? 0} · T2: {adminData.coordinatorSummary.byTier.T2 ?? 0} · T3: {adminData.coordinatorSummary.byTier.T3 ?? 0} · T4: {adminData.coordinatorSummary.byTier.T4 ?? 0} · T5: {adminData.coordinatorSummary.byTier.T5 ?? 0}
+              </div>
+            </div>
+            <div className="rounded-2xl p-3 space-y-1" style={{ background: 'var(--surface-subtle)' }}>
+              <div className="font-bold text-[var(--text-primary)]">By Kickoff Window (UTC+3)</div>
+              <div className="font-mono-num text-[var(--text-secondary)]">
+                Early: {adminData.coordinatorSummary.byWindow.EARLY ?? 0} · Mid: {adminData.coordinatorSummary.byWindow.MIDDAY ?? 0} · Prime: {adminData.coordinatorSummary.byWindow.PRIME ?? 0} · Late: {adminData.coordinatorSummary.byWindow.LATE ?? 0} · Next: {adminData.coordinatorSummary.byWindow.HORIZON ?? 0}
+              </div>
+            </div>
+            <div className="rounded-2xl p-3 space-y-1" style={{ background: 'var(--surface-subtle)' }}>
+              <div className="font-bold text-[var(--text-primary)]">Stats Basis &amp; Pool Spend</div>
+              <div className="font-mono-num text-[var(--text-secondary)]">
+                Std: {adminData.coordinatorSummary.byStatsBasis.LEAGUE_STANDINGS ?? 0} · Cross: {adminData.coordinatorSummary.byStatsBasis.CROSS_COMP_CACHE ?? 0} · Form: {adminData.coordinatorSummary.byStatsBasis.RECENT_FORM ?? 0} · Prior: {adminData.coordinatorSummary.byStatsBasis.LEAGUE_PRIOR_WITH_NEWS ?? 0}
+              </div>
+              <div className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                Pool spent — Standings: {adminData.coordinatorSummary.quotaStandingsSpent} · Form: {adminData.coordinatorSummary.quotaFormSpent} · Crests: {adminData.coordinatorSummary.quotaCrestSpent}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Post-Mortem Learning Agents & Self-Improvement (Winning-Games-Only Formula) */}
       <section className="pitch-glass-card rounded-3xl p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">

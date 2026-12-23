@@ -113,27 +113,74 @@ const COMPETITION_DETAILS_BY_CODE: Record<
   },
 };
 
+function slugifyCompetitionCode(rawName: string): string {
+  const cleaned = rawName
+    .toUpperCase()
+    .replace(/[^A-Z0-9\s]/g, ' ')
+    .trim();
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return 'GLB';
+  if (words.length === 1) return words[0].slice(0, 4);
+  return words
+    .map((w) => w[0])
+    .join('')
+    .slice(0, 5);
+}
+
+function inferDynamicCompetitionRegion(name: string): { region: string; accentHex: string } {
+  const n = name.toLowerCase();
+  if (/cup|copa|coppa|pokal|coupe|taça|taca|shield|trophy/.test(n)) {
+    return { region: 'Cup Tie', accentHex: '#f59e0b' };
+  }
+  if (/champions|europa|conference|libertadores|sudamericana|concacaf|afc|caf/.test(n)) {
+    return { region: 'Continental', accentHex: '#2563eb' };
+  }
+  if (/bundesliga|2\. bundesliga|germany/.test(n)) return { region: 'Germany', accentHex: '#e11d48' };
+  if (/la liga|segunda|spain/.test(n)) return { region: 'Spain', accentHex: '#f59e0b' };
+  if (/serie |italy|ital/.test(n)) return { region: 'Italy', accentHex: '#0284c7' };
+  if (/ligue |france/.test(n)) return { region: 'France', accentHex: '#6366f1' };
+  if (/england|efl|league one|league two|national league/.test(n)) return { region: 'England', accentHex: '#3b82f6' };
+  if (/brazil|brasileir|argentina|mexico|mls|usa|chile|colombia/.test(n)) return { region: 'Americas', accentHex: '#d97706' };
+  if (/j1|j-league|k league|saudi|a-league|japan|korea|asia/.test(n)) return { region: 'Asia / Oceania', accentHex: '#0e7490' };
+  return { region: 'Global League', accentHex: '#64748b' };
+}
+
 export function parseTrackedCompetitions(leagues?: string[]): CompetitionOrbitMeta[] {
   const source = leagues && leagues.length >= 6 ? leagues : SUPPORTED_FREE_COMPETITIONS;
-  return source.map((entry) => {
+  const usedCodes = new Set<string>();
+  return source.map((entry, idx) => {
     const match = entry.match(/^(.*?)\s*\(([A-Z0-9]+)\)\s*$/);
     const shortName = match ? match[1].trim() : entry.trim();
-    const code = match ? match[2].trim() : entry.slice(0, 3).toUpperCase();
-    const meta = COMPETITION_DETAILS_BY_CODE[code] ?? {
-      region: 'Tracked Tier',
-      accentHex: '#3b82f6',
+    const rawCode = match ? match[2].trim() : slugifyCompetitionCode(shortName);
+    let code = rawCode;
+    if (usedCodes.has(code)) {
+      code = `${rawCode}${idx}`;
+    }
+    usedCodes.add(code);
+
+    const known = COMPETITION_DETAILS_BY_CODE[rawCode];
+    const dynMeta = inferDynamicCompetitionRegion(shortName);
+    const meta = known ?? {
+      region: dynMeta.region,
+      accentHex: dynMeta.accentHex,
       aliases: [shortName.toLowerCase()],
       popularClub: shortName,
-      playerVisualUrl: playerEnglandUrl,
+      playerVisualUrl: playerBrazilGlobalUrl,
     };
     return {
       code,
       label: entry,
       shortName,
       region: meta.region,
-      aliases: Array.from(new Set([shortName.toLowerCase(), code.toLowerCase(), ...meta.aliases])),
+      aliases: Array.from(
+        new Set([
+          shortName.toLowerCase(),
+          ...(match ? [rawCode.toLowerCase()] : []),
+          ...meta.aliases,
+        ])
+      ),
       accentHex: meta.accentHex,
-      crestUrl: `/api/public/competition-crest/${encodeURIComponent(code)}`,
+      crestUrl: known ? `/api/public/competition-crest/${encodeURIComponent(rawCode)}` : '',
       popularClub: meta.popularClub,
       playerVisualUrl: meta.playerVisualUrl,
     };
@@ -149,5 +196,8 @@ export function matchesCompetitionFilter(
   if (norm === meta.shortName.toLowerCase()) return true;
   if (meta.code === 'SA' && norm.includes('brazil')) return false;
   if (meta.code === 'PL' && norm.includes('championship')) return false;
-  return meta.aliases.some((alias) => norm.includes(alias));
+  if (meta.code === 'BL1' && (norm.includes('2. bundesliga') || norm.includes('bundesliga 2') || norm.includes('austria'))) {
+    return false;
+  }
+  return meta.aliases.some((alias) => alias.length >= 3 && norm.includes(alias));
 }
