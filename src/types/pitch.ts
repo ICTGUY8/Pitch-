@@ -107,6 +107,8 @@ export interface FootballFixture {
   homeTeamId?: number | null;
   awayTeamId?: number | null;
   apiFootballFixtureId?: number | null;
+  flashscoreMatchId?: string | null;
+  fotmobMatchId?: string | null;
   leagueId?: number | null;
   leagueSeason?: number | null;
   kickoffIso: string;
@@ -141,6 +143,33 @@ export interface FootballFixture {
   updatedAt: string;
 }
 
+export type FotMobBreakerStatus = 'ACTIVE' | 'COOLDOWN' | 'CHALLENGE_SKIPPED' | 'PAUSED';
+export type EvidenceLevel = 'FULL' | 'STANDARD' | 'LIMITED';
+export type IntelligenceSourceTag =
+  | 'FotMob SSR'
+  | 'Flashscore.mobi'
+  | 'Tavily Indexed'
+  | 'API-Football'
+  | 'football-data.org'
+  | 'The Odds API';
+
+export interface FotMobHealthSummary {
+  enabled: boolean;
+  status: FotMobBreakerStatus;
+  consecutiveFailures: number;
+  lastFailureCode: string | null;
+  cooldownUntilIso: string | null;
+  cooldownRemainingMinutes: number;
+  lastSuccessIso: string | null;
+  leaguePagesLoaded: number;
+  matchPagesLoaded: number;
+  challengesSkipped: number;
+  tavilyFallbacks: number;
+  flashscoreFallbacks: number;
+  apiFootballFallbacks: number;
+  dateUtc3: string;
+}
+
 export type KickoffWindow = 'EARLY' | 'MIDDAY' | 'PRIME' | 'LATE' | 'HORIZON';
 export type StatsBasis =
   | 'LEAGUE_STANDINGS'
@@ -150,11 +179,28 @@ export type StatsBasis =
   | 'LEAGUE_PRIOR_WITH_NEWS'
   | 'NONE';
 
+export interface CoordinatorFunnelDropoffs {
+  skippedNonScheduled: number;
+  skippedTier5: number;
+  skippedMissingStats: number;
+  belowThreshold: number;
+  outsideOddsBand: number;
+  rejectedEdge: number;
+  rejectedCritics: number;
+}
+
 export interface CoordinatorSlateSummary {
   runId: string;
   runIso: string;
   todayUtc3: string;
   totalFetched: number;
+  flashscoreCount?: number;
+  fotmobMatchedCount?: number;
+  standingsTablesLoaded?: number;
+  h2hEnrichedCount?: number;
+  lineupsEnrichedCount?: number;
+  over25ThresholdActive?: number;
+  bttsThresholdActive?: number;
   scheduledCount: number;
   scoredCount: number;
   shortlistedCount: number;
@@ -166,6 +212,7 @@ export interface CoordinatorSlateSummary {
   byTier: Record<string, number>;
   byWindow: Record<string, number>;
   byStatsBasis: Record<string, number>;
+  funnelDropoffs?: CoordinatorFunnelDropoffs;
   quotaStandingsSpent: number;
   quotaFormSpent: number;
   quotaCrestSpent: number;
@@ -537,4 +584,13 @@ export interface AdminDashboardPayload {
   postMortem?: PostMortemState;
   storedProviderKeysCount?: number;
   coordinatorSummary?: CoordinatorSlateSummary | null;
+  fotmobHealth?: FotMobHealthSummary | null;
+  realAssetsSummary?: {
+    clubsTotal: number;
+    clubsWithCrest: number;
+    playersTotal: number;
+    playersWithPhoto: number;
+    cachedCrestsCount: number;
+    cachedPlayerPhotosCount: number;
+  } | null;
 }

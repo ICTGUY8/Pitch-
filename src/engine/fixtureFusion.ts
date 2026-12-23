@@ -167,6 +167,33 @@ export function fuseFixturesWithStatsAndOdds(
         }
       }
 
+      const statsRank = (basis?: FootballFixture['statsBasis']): number => {
+        switch (basis) {
+          case 'LEAGUE_STANDINGS':
+            return 5;
+          case 'TEAM_STATS_API':
+            return 4;
+          case 'CROSS_COMP_CACHE':
+            return 3;
+          case 'RECENT_FORM':
+            return 2;
+          case 'LEAGUE_PRIOR_WITH_NEWS':
+            return 1;
+          default:
+            return 0;
+        }
+      };
+
+      const curRank = statsRank(cur.statsBasis ?? (cur.sampleSizeMatches >= 2 ? 'LEAGUE_STANDINGS' : 'NONE'));
+      const incRank = statsRank(item.statsBasis ?? (item.sampleSizeMatches >= 2 ? 'LEAGUE_STANDINGS' : 'NONE'));
+      const preferIncomingStats =
+        incRank > curRank ||
+        (incRank === curRank && item.sampleSizeMatches > cur.sampleSizeMatches);
+      const mergedBasis =
+        preferIncomingStats
+          ? (item.statsBasis ?? cur.statsBasis)
+          : (cur.statsBasis ?? item.statsBasis);
+
       merged[idx] = {
         ...cur,
         retrievedAtIso: item.retrievedAtIso || cur.retrievedAtIso,
@@ -174,31 +201,52 @@ export function fuseFixturesWithStatsAndOdds(
         matchStatus: nextStatus,
         homeGoals: item.homeGoals ?? cur.homeGoals,
         awayGoals: item.awayGoals ?? cur.awayGoals,
-        homeAvgGoalsScored:
-          item.homeAvgGoalsScored > 0 ? item.homeAvgGoalsScored : cur.homeAvgGoalsScored,
-        homeAvgGoalsConceded:
-          item.homeAvgGoalsConceded > 0 ? item.homeAvgGoalsConceded : cur.homeAvgGoalsConceded,
-        awayAvgGoalsScored:
-          item.awayAvgGoalsScored > 0 ? item.awayAvgGoalsScored : cur.awayAvgGoalsScored,
-        awayAvgGoalsConceded:
-          item.awayAvgGoalsConceded > 0 ? item.awayAvgGoalsConceded : cur.awayAvgGoalsConceded,
-        leagueAvgGoals: item.sampleSizeMatches > 0 ? item.leagueAvgGoals : cur.leagueAvgGoals,
+        homeAvgGoalsScored: preferIncomingStats && item.homeAvgGoalsScored > 0
+          ? item.homeAvgGoalsScored
+          : cur.homeAvgGoalsScored > 0
+            ? cur.homeAvgGoalsScored
+            : item.homeAvgGoalsScored,
+        homeAvgGoalsConceded: preferIncomingStats && item.homeAvgGoalsConceded > 0
+          ? item.homeAvgGoalsConceded
+          : cur.homeAvgGoalsConceded > 0
+            ? cur.homeAvgGoalsConceded
+            : item.homeAvgGoalsConceded,
+        awayAvgGoalsScored: preferIncomingStats && item.awayAvgGoalsScored > 0
+          ? item.awayAvgGoalsScored
+          : cur.awayAvgGoalsScored > 0
+            ? cur.awayAvgGoalsScored
+            : item.awayAvgGoalsScored,
+        awayAvgGoalsConceded: preferIncomingStats && item.awayAvgGoalsConceded > 0
+          ? item.awayAvgGoalsConceded
+          : cur.awayAvgGoalsConceded > 0
+            ? cur.awayAvgGoalsConceded
+            : item.awayAvgGoalsConceded,
+        leagueAvgGoals: preferIncomingStats && item.leagueAvgGoals > 0
+          ? item.leagueAvgGoals
+          : cur.leagueAvgGoals,
         homeForm: item.homeForm || cur.homeForm,
         awayForm: item.awayForm || cur.awayForm,
         homeXg: item.homeXg ?? cur.homeXg,
         awayXg: item.awayXg ?? cur.awayXg,
+        h2hSummary: item.h2hSummary || cur.h2hSummary,
         over25Odds: item.over25Odds ?? cur.over25Odds,
         bttsYesOdds: item.bttsYesOdds ?? cur.bttsYesOdds,
         oddsSource: item.oddsSource ?? cur.oddsSource,
         oddsAgeMinutes:
           item.over25Odds != null || item.bttsYesOdds != null ? 0 : cur.oddsAgeMinutes,
         sampleSizeMatches: Math.max(cur.sampleSizeMatches, item.sampleSizeMatches),
+        statsBasis: mergedBasis,
+        competitionTier: item.competitionTier ?? cur.competitionTier,
+        kickoffWindow: item.kickoffWindow ?? cur.kickoffWindow,
+        coordinatorBatchId: item.coordinatorBatchId ?? cur.coordinatorBatchId,
         homeCrestUrl: item.homeCrestUrl ?? cur.homeCrestUrl ?? null,
         awayCrestUrl: item.awayCrestUrl ?? cur.awayCrestUrl ?? null,
         competitionCode: item.competitionCode ?? cur.competitionCode ?? null,
         homeTeamId: item.homeTeamId ?? cur.homeTeamId ?? null,
         awayTeamId: item.awayTeamId ?? cur.awayTeamId ?? null,
         apiFootballFixtureId: item.apiFootballFixtureId ?? cur.apiFootballFixtureId ?? null,
+        flashscoreMatchId: item.flashscoreMatchId ?? cur.flashscoreMatchId ?? null,
+        fotmobMatchId: item.fotmobMatchId ?? cur.fotmobMatchId ?? null,
         leagueId: item.leagueId ?? cur.leagueId ?? null,
         leagueSeason: item.leagueSeason ?? cur.leagueSeason ?? null,
         updatedAt: new Date().toISOString(),

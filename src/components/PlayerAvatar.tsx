@@ -41,7 +41,7 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
   }, [photoUrl]);
 
   const cleanPhoto =
-    typeof photoUrl === 'string' && /^https?:\/\//i.test(photoUrl.trim()) ? photoUrl.trim() : null;
+    typeof photoUrl === 'string' && /^https:\/\//i.test(photoUrl.trim()) ? photoUrl.trim() : null;
   const showRealPhoto = Boolean(cleanPhoto && !imgFailed);
   const dims = SIZE_CLASSES[size];
   const initials = computeInitials(playerName);
@@ -51,8 +51,8 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
       <div
         className={`${dims.box} overflow-hidden flex items-center justify-center relative select-none`}
         style={{
-          background: showRealPhoto ? 'var(--surface-inset)' : 'var(--accent-soft)',
-          border: '1px solid var(--border-subtle, rgba(148, 163, 184, 0.22))',
+          background: showRealPhoto ? 'var(--surface-inset)' : 'var(--surface-inset, rgba(148, 163, 184, 0.14))',
+          border: '1px solid var(--border-subtle, rgba(148, 163, 184, 0.24))',
         }}
       >
         {showRealPhoto ? (
@@ -66,24 +66,12 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
             className="w-full h-full object-cover object-top"
           />
         ) : (
-          <div className="w-full h-full flex flex-col items-center justify-center relative">
-            <svg
-              viewBox="0 0 64 64"
-              aria-hidden="true"
-              className="absolute inset-0 w-full h-full opacity-25 text-[var(--accent)]"
-            >
-              <circle cx="32" cy="22" r="10" fill="currentColor" />
-              <path
-                d="M14 56c0-10.5 8-17 18-17s18 6.5 18 17"
-                fill="currentColor"
-              />
-            </svg>
-            <span
-              className={`relative z-10 font-display font-extrabold tracking-tight text-[var(--accent)] ${dims.text}`}
-            >
-              {initials}
-            </span>
-          </div>
+          // Honest flat typographic monogram when no verified official player portrait exists yet
+          <span
+            className={`font-display font-bold tracking-tight text-[var(--text-secondary)] ${dims.text}`}
+          >
+            {initials}
+          </span>
         )}
       </div>
 

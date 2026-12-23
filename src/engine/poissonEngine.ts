@@ -210,11 +210,11 @@ export function buildCandidatePredictions(
     fixture.awayAvgGoalsScored > 0 &&
     fixture.homeAvgGoalsConceded > 0 &&
     fixture.awayAvgGoalsConceded > 0;
-  const hasLabeledBasis =
-    fixture.sampleSizeMatches >= 2 ||
-    (hasPositiveRates &&
-      (fixture.statsBasis === 'RECENT_FORM' || fixture.statsBasis === 'LEAGUE_PRIOR_WITH_NEWS'));
-  if (!hasLabeledBasis) return [];
+  const hasRealBasis =
+    fixture.statsBasis !== 'LEAGUE_PRIOR_WITH_NEWS' &&
+    (fixture.sampleSizeMatches >= 2 ||
+      (hasPositiveRates && fixture.statsBasis === 'RECENT_FORM'));
+  if (!hasRealBasis) return [];
 
   const calc = analyzeFixture(fixture);
   const candidates: MatchPrediction[] = [];
@@ -247,7 +247,7 @@ export function buildCandidatePredictions(
 
     const edge = prob * effectiveOdds - 1.0;
     const stale = fixture.oddsAgeMinutes > maxOddsAgeMinutes;
-    const missingData = !hasLabeledBasis;
+    const missingData = !hasRealBasis;
     const rejectedReason = stale
       ? `Rejected by QA: Stale odds (${fixture.oddsAgeMinutes}m > ${maxOddsAgeMinutes}m)`
       : missingData

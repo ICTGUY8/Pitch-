@@ -1,4 +1,5 @@
 import type {
+  CoordinatorFunnelDropoffs,
   CoordinatorSlateSummary,
   FootballFixture,
   KickoffWindow,
@@ -70,11 +71,20 @@ export function classifyCompetitionTier(
   }
 
   // Tier 1: Global Flagship Domestic & Top UEFA / FIFA Finals
-  if (
-    /(uefa champions league|^champions league$|uefa europa league|^europa league$|world cup|european championship|\beuro\b|copa america|nations league|premier league|la liga|laliga|bundesliga|serie a|ligue 1)/.test(
+  const isNonFlagshipPremierLeague =
+    /premier league/.test(n) &&
+    /(?:^|[\s:])(egypt|russia|ukraine|kazakhstan|azerbaijan|bosnia|armenia|kenya|uganda|ethiopia|nigeria|ghana|rwanda|tanzania|india|singapore|bahrain|jordan|kuwait|oman|lebanon|israel|malta|faroe|wales|northern ireland|scotland|south africa|burkina faso|bangladesh|zambia|zimbabwe|malawi|botswana|namibia|mozambique|algeria|tunisia|morocco|antigua|jamaica|ghana|libya|sudan|iraq|syria|yemen|pakistan|nepal|maldives|cambodia|myanmar|thailand|taiwan|canada|barbad|belize|bermuda|dominic|fiji|haiti|trinidad)\b/.test(
       n
-    ) &&
-    !/(2\. bundesliga|bundesliga 2|serie a brazil|brasileir|serie a women|premier league 2|premier league cup|premier league\s+(?:egypt|russia|ukraine|kazakhstan|azerbaijan|bosnia|armenia|kenya|uganda|ethiopia|nigeria|ghana|rwanda|tanzania|india|singapore|bahrain|jordan|kuwait|oman|lebanon|israel|malta|faroe|wales|northern ireland|scotland))/.test(
+    );
+  const isLowerOrRegionalVariant =
+    /(2\. bundesliga|bundesliga 2|serie a brazil|brasileir|serie a women|premier league 2|premier league cup|austria.*bundesliga|bundesliga.*austria|serie a\s+ecuador|ligue 1\s+(?:algeria|tunisia|senegal|ivory|cameroon|congo|guinea|mali|morocco))/.test(
+      n
+    );
+
+  if (
+    !isNonFlagshipPremierLeague &&
+    !isLowerOrRegionalVariant &&
+    /(uefa champions league|\bchampions league\b|uefa europa league|\beuropa league\b|world cup|european championship|\beuro\b|copa america|nations league|\bpremier league\b|\bla liga\b|\blaliga\b|\bbundesliga\b|\bserie a\b|\bligue 1\b)/.test(
       n
     )
   ) {
@@ -450,6 +460,10 @@ export function selectBalancedPlayerFixtures(
       const imminentA = koA > 0 && koA - nowMs <= 2 * 3_600_000 ? 1 : 0;
       const imminentB = koB > 0 && koB - nowMs <= 2 * 3_600_000 ? 1 : 0;
       if (imminentB !== imminentA) return imminentB - imminentA;
+      // Prefer fixtures with direct lineup/player sources (API-Football ID first, then Flashscore match page)
+      const srcA = a.apiFootballFixtureId ? 2 : a.flashscoreMatchId ? 1 : 0;
+      const srcB = b.apiFootballFixtureId ? 2 : b.flashscoreMatchId ? 1 : 0;
+      if (srcB !== srcA) return srcB - srcA;
       const prioA = classifyCompetitionTier(a.competition).priorityScore;
       const prioB = classifyCompetitionTier(b.competition).priorityScore;
       if (prioB !== prioA) return prioB - prioA;
@@ -624,6 +638,13 @@ export function buildCoordinatorSlateSummary(input: {
   runIso: string;
   todayUtc3: string;
   totalFetched: number;
+  flashscoreCount?: number;
+  fotmobMatchedCount?: number;
+  standingsTablesLoaded?: number;
+  h2hEnrichedCount?: number;
+  lineupsEnrichedCount?: number;
+  over25ThresholdActive?: number;
+  bttsThresholdActive?: number;
   scheduledCount: number;
   scoredCount: number;
   shortlistedCount: number;
@@ -633,6 +654,7 @@ export function buildCoordinatorSlateSummary(input: {
   verifiedShots: number;
   fixtures: FootballFixture[];
   activeCompetitionsCount: number;
+  funnelDropoffs?: CoordinatorFunnelDropoffs;
   quotaLedger: ApiFootballQuotaLedger;
   apiFootballRemaining: number;
 }): CoordinatorSlateSummary {
@@ -668,6 +690,13 @@ export function buildCoordinatorSlateSummary(input: {
     runIso: input.runIso,
     todayUtc3: input.todayUtc3,
     totalFetched: input.totalFetched,
+    flashscoreCount: input.flashscoreCount ?? 0,
+    fotmobMatchedCount: input.fotmobMatchedCount ?? 0,
+    standingsTablesLoaded: input.standingsTablesLoaded ?? 0,
+    h2hEnrichedCount: input.h2hEnrichedCount ?? 0,
+    lineupsEnrichedCount: input.lineupsEnrichedCount ?? 0,
+    over25ThresholdActive: input.over25ThresholdActive,
+    bttsThresholdActive: input.bttsThresholdActive,
     scheduledCount: input.scheduledCount,
     scoredCount: input.scoredCount,
     shortlistedCount: input.shortlistedCount,
@@ -679,6 +708,7 @@ export function buildCoordinatorSlateSummary(input: {
     byTier,
     byWindow,
     byStatsBasis,
+    funnelDropoffs: input.funnelDropoffs,
     quotaStandingsSpent: input.quotaLedger.standingsSpent,
     quotaFormSpent: input.quotaLedger.formSpent,
     quotaCrestSpent: input.quotaLedger.crestSpent,

@@ -15,6 +15,7 @@ import type {
   AttackerMarketType,
   AttackerSettlementType,
   CardSettlementType,
+  CoordinatorFunnelDropoffs,
   CoordinatorSlateSummary,
   EncryptedVaultEnvelope,
   FootballFixture,
@@ -51,10 +52,50 @@ import {
   deriveRecentFormFromApiMatches,
   deriveTeamFormStatsFromFixtures,
   expandLeagueToOddsSportKey,
-  getDefaultLeaguePrior,
   selectBalancedPlayerFixtures,
   selectBalancedShortlist,
 } from './src/engine/coordinatorEngine.ts';
+import {
+  type FlashscoreH2hParsed,
+  type FlashscoreIncident,
+  type FlashscoreLineupsParsed,
+  type FlashscoreMatchStatsParsed,
+  type FlashscoreParsedFixture,
+  type FlashscoreStandingsTable,
+  parseFlashscoreH2hHtml,
+  parseFlashscoreLineupsHtml,
+  parseFlashscoreMobiHtml,
+  parseFlashscoreStandingsHtml,
+  parseFlashscoreStatsHtml,
+  parseFlashscoreSummaryIncidentsHtml,
+  parseFlashscoreTavilyText,
+} from './src/engine/flashscoreParser.ts';
+import {
+  FotMobCircuitBreaker,
+  type FotMobLeagueSsrParsed,
+  type FotMobMatchSsrParsed,
+  type FotMobLeagueSeed,
+  detectFotMobChallenge,
+  parseFotMobLeagueSsr,
+  parseFotMobMatchSsr,
+  resolveFotMobLeagueEntry,
+} from './src/engine/fotmobParser.ts';
+import {
+  type MatchIntelligenceBundle,
+  formatBundleContextForAgent,
+  mergeMatchIntelligenceBundle,
+} from './src/engine/intelligenceHub.ts';
+import {
+  buildApiFootballPlayerPhotoUrl,
+  buildApiFootballTeamCrestUrl,
+  buildFotMobLeagueLogoUrl,
+  buildFotMobPlayerPhotoUrl,
+  buildFotMobTeamCrestUrl,
+  buildPlayerPhotoCacheKey,
+  safeVerifiedAssetUrl,
+  selectVerifiedApiTeamMatch,
+  type RealAssetCoverageSummary,
+} from './src/engine/realAssets.ts';
 import {
   SUPPORTED_FREE_COMPETITIONS,
   buildDefaultAgents,
@@ -179,12 +220,14 @@ interface ServerState {
   agentTasks: AgentTaskRecord[];
   tavilyCache: Record<string, TavilyCacheEntry>;
   teamCrestCache?: Record<string, string>;
+  playerPhotoCache?: Record<string, string>;
   oddsCacheDateUtc3: string | null;
   oddsFetchedSportKeysUtc3?: string[];
   yesterdayBackfilledDateUtc3?: string | null;
   weeklyBackfilledThroughUtc3?: string | null;
   postMortem?: PostMortemState;
   coordinatorSummary?: CoordinatorSlateSummary | null;
+  fotmobEnabled?: boolean;
 }
 
 interface PermanentLedgerSnapshot {
@@ -205,6 +248,7 @@ interface PermanentLedgerSnapshot {
   agents?: AiAgentConfig[];
   postMortem?: PostMortemState;
   teamCrestCache: Record<string, string>;
+  playerPhotoCache?: Record<string, string>;
   fixtures?: FootballFixture[];
   predictions: MatchPrediction[];
   cardPredictions?: PlayerCardPrediction[];
@@ -994,6 +1038,10 @@ function loadState(secrets: ServerSecrets): ServerState {
         ...(ledger?.teamCrestCache && typeof ledger.teamCrestCache === 'object' ? ledger.teamCrestCache : {}),
         ...(raw?.teamCrestCache && typeof raw.teamCrestCache === 'object' ? raw.teamCrestCache : {}),
       };
+      const mergedPlayerPhotos: Record<string, string> = {
+        ...(ledger?.playerPhotoCache && typeof ledger.playerPhotoCache === 'object' ? ledger.playerPhotoCache : {}),
+        ...(raw?.playerPhotoCache && typeof raw.playerPhotoCache === 'object' ? raw.playerPhotoCache : {}),
+      };
 
       const rawCardPreds = prioritizePlayerPicksUnlimitedSettled([
         ...(Array.isArray(raw?.cardPredictions) ? raw.cardPredictions : []),
@@ -1064,6 +1112,7 @@ function loadState(secrets: ServerSecrets): ServerState {
         agentTasks: Array.isArray(raw?.agentTasks) ? raw.agentTasks.slice(0, 200) : [],
         tavilyCache: raw?.tavilyCache || {},
         teamCrestCache: mergedCrests,
+        playerPhotoCache: mergedPlayerPhotos,
         oddsCacheDateUtc3: raw?.oddsCacheDateUtc3 ?? null,
         oddsFetchedSportKeysUtc3: Array.isArray(raw?.oddsFetchedSportKeysUtc3)
           ? raw.oddsFetchedSportKeysUtc3
@@ -1073,6 +1122,8 @@ function loadState(secrets: ServerSecrets): ServerState {
         weeklyBackfilledThroughUtc3:
           raw?.weeklyBackfilledThroughUtc3 ?? ledger?.weeklyBackfilledThroughUtc3 ?? null,
         postMortem: mergedPostMortem,
+        coordinatorSummary: raw?.coordinatorSummary ?? null,
+        fotmobEnabled: raw?.fotmobEnabled !== false,
       };
       for (const p of state.providers) {
         registerManualModelsForProvider(state, p);
@@ -1117,7 +1168,8 @@ function loadState(secrets: ServerSecrets): ServerState {
 }
 
 function buildSanitizedLedgerSnapshot(state: ServerState): PermanentLedgerSnapshot {
-  const crestEntries = Object.entries(state.teamCrestCache || {}).slice(-800);
+  const crestEntries = Object.entries(state.teamCrestCache || {}).slice(-1200);
+  const photoEntries = Object.entries(state.playerPhotoCache || {}).slice(-1200);
   const prioritizedPredictions = prioritizePredictionsUnlimitedSettled(state.predictions);
   const prioritizedCards = prioritizePlayerPicksUnlimitedSettled(state.cardPredictions ?? []);
   const prioritizedAttackers = prioritizePlayerPicksUnlimitedSettled(state.attackerPredictions ?? []);
@@ -1129,6 +1181,7 @@ function buildSanitizedLedgerSnapshot(state: ServerState): PermanentLedgerSnapsh
   ]);
   const retainedFixtures = prioritizeFixturesForPersistence(state.fixtures, referencedIds);
   const trimmedCrests = Object.fromEntries(crestEntries);
+  const trimmedPhotos = Object.fromEntries(photoEntries);
   const defaultIds = new Set(buildDefaultProviders(getEnvKeyFlags()).map((d) => d.id));
   const customProviders = state.providers
     .filter((p) => !defaultIds.has(p.id))
@@ -1165,6 +1218,7 @@ function buildSanitizedLedgerSnapshot(state: ServerState): PermanentLedgerSnapsh
     agents: state.agents,
     postMortem: compactedPm,
     teamCrestCache: trimmedCrests,
+    playerPhotoCache: trimmedPhotos,
     fixtures: retainedFixtures.filter((f) => referencedIds.has(f.id) || f.matchStatus === 'FINISHED'),
     predictions: prioritizedPredictions.filter(
       (p) => p.verificationStatus === 'VERIFIED' && isGenuinePreKickoffPrediction(p)
@@ -1209,6 +1263,7 @@ function saveState(state: ServerState) {
     attackerPredictions: prioritizedAttackers,
     combinations: trimmedCombinations,
     teamCrestCache: ledgerSnapshot.teamCrestCache,
+    playerPhotoCache: ledgerSnapshot.playerPhotoCache,
     postMortem: ledgerSnapshot.postMortem ?? buildDefaultPostMortemState(),
   };
   fs.writeFileSync(STATE_FILE, JSON.stringify(trimmed, null, 2), 'utf8');
@@ -2246,7 +2301,11 @@ async function fetchTavilyFixtureResearch(
   if (!consumeQuota(state, 'tavily', 1)) return null;
 
   try {
-    const query = `${fixture.homeTeam} vs ${fixture.awayTeam} ${fixture.competition} head to head goals recent form injuries`;
+    const fotmobBlocked = !fotmobCircuitBreaker.canAttempt();
+    const query = fotmobBlocked
+      ? `${fixture.homeTeam} vs ${fixture.awayTeam} ${fixture.competition} site:fotmob.com OR preview injuries lineups head to head`
+      : `${fixture.homeTeam} vs ${fixture.awayTeam} ${fixture.competition} head to head goals recent form injuries`;
+    if (fotmobBlocked) fotmobCircuitBreaker.recordFallback('tavily');
     const resp = await fetch('https://api.tavily.com/search', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3167,6 +3226,149 @@ async function fetchVerifiedFixturePlayerContext(
       .filter(Boolean)
       .join(' ');
     evidenceParts.push(`${p.name} (${p.team}, ${p.position}, ${p.lineupStatus}${statsTag ? `, ${statsTag}` : ''})`);
+  }
+
+  // Tier 2a: Zero-quota FotMob public SSR match stats, lineups, unavailable players, referee & league leaders
+  const todayUtc3ForPlayer = getTodayDateUtc3();
+  const fmMatchId = fixture.fotmobMatchId || (await resolveFotMobMatchIdForFixture(fixture, todayUtc3ForPlayer));
+  if (fmMatchId) {
+    fixture.fotmobMatchId = fmMatchId;
+    const fmMatch = await fetchFotMobMatchCached(fmMatchId, todayUtc3ForPlayer);
+    if (fmMatch) {
+      if (!refereeName && fmMatch.referee?.name) {
+        refereeName =
+          fmMatch.referee.yellowCardsPerMatch !== null
+            ? `${fmMatch.referee.name} (${fmMatch.referee.yellowCardsPerMatch.toFixed(2)} YC/g)`
+            : fmMatch.referee.name;
+      }
+      // Cache real zero-quota FotMob club crests immediately from match team IDs
+      const fmHCrest = buildFotMobTeamCrestUrl(fmMatch.homeTeamId);
+      const fmACrest = buildFotMobTeamCrestUrl(fmMatch.awayTeamId);
+      if (fmHCrest) cacheTeamCrest(state, fixture.homeTeam, fmHCrest);
+      if (fmACrest) cacheTeamCrest(state, fixture.awayTeam, fmACrest);
+
+      if (fmMatch.homeStarters.length > 0 || fmMatch.awayStarters.length > 0) {
+        const addFmStarters = (list: typeof fmMatch.homeStarters, teamName: string) => {
+          for (const sp of list) {
+            const pPhoto = buildFotMobPlayerPhotoUrl(sp.id);
+            if (pPhoto) cachePlayerPhoto(state, sp.name, teamName, pPhoto);
+            upsertCandidatePlayer({
+              name: sp.name,
+              team: teamName,
+              position: 'Starter',
+              photoUrl: pPhoto || getCachedPlayerPhoto(state, sp.name, teamName),
+              lineupStatus: 'CONFIRMED',
+              dataBasis: 'FotMob Official XI',
+            });
+          }
+        };
+        addFmStarters(fmMatch.homeStarters, fixture.homeTeam);
+        addFmStarters(fmMatch.awayStarters, fixture.awayTeam);
+        if (fmMatch.homeStarters.length >= 10 && fmMatch.awayStarters.length >= 10) {
+          overallStatus = 'CONFIRMED';
+          primaryBasis = 'FotMob Official XI';
+        }
+      }
+      for (const pr of fmMatch.playerRows) {
+        if (pr.isGoalkeeper) continue;
+        const pPhoto = buildFotMobPlayerPhotoUrl(pr.playerId);
+        if (pPhoto) cachePlayerPhoto(state, pr.name, pr.teamName, pPhoto);
+        upsertCandidatePlayer({
+          name: pr.name,
+          team: pr.teamName,
+          position: 'Outfield',
+          photoUrl: pPhoto || getCachedPlayerPhoto(state, pr.name, pr.teamName),
+          lineupStatus: fmMatch.homeStarters.length >= 8 ? 'CONFIRMED' : overallStatus,
+          dataBasis: 'FotMob Match Stats',
+          goals: pr.goals || undefined,
+          assists: pr.assists || undefined,
+          shotsOnTargetAvg: pr.shotsOnTarget > 0 ? pr.shotsOnTarget : undefined,
+          yellowCardsSeason: pr.yellowCards || undefined,
+        });
+      }
+      if (fmMatch.homeUnavailable.length > 0 || fmMatch.awayUnavailable.length > 0) {
+        evidenceParts.push(
+          `Unavailable (FotMob): ${[
+            ...fmMatch.homeUnavailable.slice(0, 4).map((n) => `${n} (${fixture.homeTeam})`),
+            ...fmMatch.awayUnavailable.slice(0, 4).map((n) => `${n} (${fixture.awayTeam})`),
+          ].join(', ')}`
+        );
+      }
+      if (fmMatch.teamStats?.homeXg != null && fmMatch.teamStats?.awayXg != null) {
+        evidenceParts.push(
+          `FotMob match metrics: xG ${fmMatch.teamStats.homeXg.toFixed(2)}-${fmMatch.teamStats.awayXg.toFixed(2)}` +
+            (fmMatch.teamStats.homeShotsOnTarget != null && fmMatch.teamStats.awayShotsOnTarget != null
+              ? `, SoT ${fmMatch.teamStats.homeShotsOnTarget}-${fmMatch.teamStats.awayShotsOnTarget}`
+              : '')
+        );
+      }
+    }
+  }
+  const fmLeagueSeed = resolveFotMobLeagueEntry(fixture.competition);
+  const fmLeagueCached = fmLeagueSeed ? fotmobLeagueCache.get(fmLeagueSeed.id) : undefined;
+  if (fmLeagueCached && fmLeagueCached.dateUtc3 === todayUtc3ForPlayer) {
+    for (const ldr of fmLeagueCached.data.playerLeaders) {
+      const matchedTeam = teamsEquivalent(ldr.teamName, fixture.homeTeam)
+        ? fixture.homeTeam
+        : teamsEquivalent(ldr.teamName, fixture.awayTeam)
+          ? fixture.awayTeam
+          : null;
+      if (!matchedTeam) continue;
+      const pPhoto = buildFotMobPlayerPhotoUrl(ldr.playerId);
+      if (pPhoto) cachePlayerPhoto(state, ldr.playerName, matchedTeam, pPhoto);
+      upsertCandidatePlayer({
+        name: ldr.playerName,
+        team: matchedTeam,
+        position: /yellow|red|foul/i.test(ldr.category) ? 'Midfielder' : 'Forward',
+        photoUrl: pPhoto || getCachedPlayerPhoto(state, ldr.playerName, matchedTeam),
+        lineupStatus: overallStatus,
+        dataBasis: 'FotMob League Leaders',
+        goals: ldr.category === 'Top scorer' ? ldr.value : undefined,
+        assists: ldr.category === 'Assists' ? ldr.value : undefined,
+        shotsOnTargetAvg: ldr.category === 'Shots on target per 90' ? ldr.value : undefined,
+        yellowCardsSeason: ldr.category === 'Yellow cards' ? ldr.value : undefined,
+        foulsAvg: ldr.category === 'Fouls committed per 90' ? ldr.value : undefined,
+      });
+    }
+  }
+
+  // Tier 2b: Zero-quota Flashscore.mobi starting XI & xG/SoT enrichment when FotMob/API-Football lack official XIs
+  if (players.length < 8 && fixture.flashscoreMatchId) {
+    fotmobCircuitBreaker.recordFallback('flashscore');
+    const todayUtc3 = getTodayDateUtc3();
+    const fsLineups = await fetchFlashscoreLineupsCached(fixture.flashscoreMatchId, todayUtc3);
+    if (fsLineups) {
+      const addFsPlayers = (list: Array<{ name: string; shirtNumber: number | null }>, teamName: string) => {
+        for (const fp of list) {
+          if (players.some((existing) => matchPlayerIdentity(existing.name, fp.name))) continue;
+          players.push({
+            name: fp.name,
+            team: teamName,
+            position: 'Starter',
+            lineupStatus: 'CONFIRMED',
+            dataBasis: 'Flashscore.mobi Lineup',
+          });
+        }
+      };
+      addFsPlayers(fsLineups.homePlayers, fixture.homeTeam);
+      addFsPlayers(fsLineups.awayPlayers, fixture.awayTeam);
+      if (players.length >= 14) {
+        overallStatus = 'CONFIRMED';
+        primaryBasis = 'Flashscore.mobi Official XI';
+      } else if (!primaryBasis || primaryBasis === 'Matchday Team News') {
+        primaryBasis = 'Flashscore.mobi Lineup';
+      }
+      evidenceParts.push(`Flashscore.mobi XI confirmed (${fsLineups.homePlayers.length}H / ${fsLineups.awayPlayers.length}A players).`);
+    }
+    const fsStats = await fetchFlashscoreStatsCached(fixture.flashscoreMatchId, todayUtc3);
+    if (fsStats) {
+      const bits = [
+        fsStats.homeXg != null && fsStats.awayXg != null ? `xG ${fsStats.homeXg.toFixed(2)}-${fsStats.awayXg.toFixed(2)}` : '',
+        fsStats.homeShotsOnTarget != null && fsStats.awayShotsOnTarget != null ? `SoT ${fsStats.homeShotsOnTarget}-${fsStats.awayShotsOnTarget}` : '',
+        fsStats.homeYellowCards != null && fsStats.awayYellowCards != null ? `YC ${fsStats.homeYellowCards}-${fsStats.awayYellowCards}` : '',
+      ].filter(Boolean);
+      if (bits.length > 0) evidenceParts.push(`Match stats: ${bits.join(', ')}`);
+    }
   }
 
   // Tier 3: Reuse existing fixture Tavily cache + live team-news research
@@ -4665,40 +4867,71 @@ async function settlePlayerCardPredictions(
       }
       if (fx.matchStatus !== 'FINISHED') return card;
 
-      if (!afProvider || !afKey) return card;
-      const meta = await resolveApiFootballFixtureMeta(fx, state, secrets);
-      const extId = meta.afFixtureId ? String(meta.afFixtureId) : '';
-      if (!extId) return card;
-
-      const { events, participants } = await fetchFixtureEventsAndParticipants(
-        extId,
-        state,
-        afProvider,
-        afKey,
-        caches
-      );
-      if (!events) return card;
-
-      const cardType: CardSettlementType = classifyCardEventOutcome(
-        events,
-        card.playerName,
-        card.playerTeam
-      );
-      if (cardType !== 'NONE') {
-        settled++;
-        return { ...card, settlementStatus: 'WON', settledCardType: cardType, updatedAt: nowIso };
+      // Zero-quota FotMob SSR finished events check first (saves API-Football 100/day budget)
+      if (fx.fotmobMatchId) {
+        const fmCardRes = await settleCardFromFotMob(fx.fotmobMatchId, card.playerName, getTodayDateUtc3());
+        if (fmCardRes) {
+          settled++;
+          return {
+            ...card,
+            settlementStatus: fmCardRes.status,
+            settledCardType: fmCardRes.cardType,
+            updatedAt: nowIso,
+          };
+        }
       }
 
-      if (!participants || participants.length === 0) return card;
+      // Precision fallback: API-Football when key & quota remain; then zero-quota Flashscore.mobi Summary incidents
+      if (afProvider && afKey) {
+        fotmobCircuitBreaker.recordFallback('api_football');
+        const meta = await resolveApiFootballFixtureMeta(fx, state, secrets);
+        const extId = meta.afFixtureId ? String(meta.afFixtureId) : '';
+        if (extId) {
+          const { events, participants } = await fetchFixtureEventsAndParticipants(
+            extId,
+            state,
+            afProvider,
+            afKey,
+            caches
+          );
+          if (events) {
+            const cardType: CardSettlementType = classifyCardEventOutcome(
+              events,
+              card.playerName,
+              card.playerTeam
+            );
+            if (cardType !== 'NONE') {
+              settled++;
+              return { ...card, settlementStatus: 'WON', settledCardType: cardType, updatedAt: nowIso };
+            }
+            if (participants && participants.length > 0) {
+              const didPlay = didPlayerAppearInMatch(participants, card.playerName, card.playerTeam);
+              settled++;
+              return {
+                ...card,
+                settlementStatus: didPlay ? 'LOST' : 'VOID',
+                settledCardType: 'NONE',
+                updatedAt: nowIso,
+              };
+            }
+          }
+        }
+      }
 
-      const didPlay = didPlayerAppearInMatch(participants, card.playerName, card.playerTeam);
-      settled++;
-      return {
-        ...card,
-        settlementStatus: didPlay ? 'LOST' : 'VOID',
-        settledCardType: 'NONE',
-        updatedAt: nowIso,
-      };
+      if (fx.flashscoreMatchId) {
+        fotmobCircuitBreaker.recordFallback('flashscore');
+        const fsRes = await settleCardFromFlashscore(fx.flashscoreMatchId, card.playerName, getTodayDateUtc3());
+        if (fsRes) {
+          settled++;
+          return {
+            ...card,
+            settlementStatus: fsRes.status,
+            settledCardType: fsRes.cardType,
+            updatedAt: nowIso,
+          };
+        }
+      }
+      return card;
     })
   );
 
@@ -4738,67 +4971,104 @@ async function settlePlayerAttackerPredictions(
       }
       if (fx.matchStatus !== 'FINISHED') return att;
 
-      if (!afProvider || !afKey) return att;
-      const meta = await resolveApiFootballFixtureMeta(fx, state, secrets);
-      const extId = meta.afFixtureId ? String(meta.afFixtureId) : '';
-      if (!extId) return att;
-
-      // Branch cleanly for 2+ Shots on Target using official fixture player box scores
-      if (att.marketType === 'SHOTS_ON_TARGET_2_PLUS') {
-        const boxScores = await fetchFixturePlayerBoxScores(
-          extId,
-          state,
-          afProvider,
-          afKey,
-          caches
+      // Zero-quota FotMob SSR finished events + exact shotmap SoT settlement first
+      if (fx.fotmobMatchId) {
+        const fmAttRes = await settleAttackerFromFotMob(
+          fx.fotmobMatchId,
+          att.playerName,
+          att.marketType,
+          getTodayDateUtc3()
         );
-        if (!boxScores) return att;
-        const sotRes = classifyShotsOnTargetOutcome(boxScores, att.playerName, att.playerTeam);
-        if (sotRes.status === 'UNVERIFIED') return att;
-        settled++;
-        return {
-          ...att,
-          settlementStatus: sotRes.status,
-          settledOutcomeType: sotRes.status === 'WON' ? 'TWO_PLUS_SOT' : 'NONE',
-          actualShotsOnTarget: sotRes.shotsOnTarget,
-          updatedAt: nowIso,
-        };
+        if (fmAttRes) {
+          settled++;
+          return {
+            ...att,
+            settlementStatus: fmAttRes.status,
+            settledOutcomeType: fmAttRes.outcomeType,
+            actualShotsOnTarget: fmAttRes.actualShotsOnTarget ?? att.actualShotsOnTarget,
+            updatedAt: nowIso,
+          };
+        }
       }
 
-      const { events, participants } = await fetchFixtureEventsAndParticipants(
-        extId,
-        state,
-        afProvider,
-        afKey,
-        caches
-      );
-      if (!events) return att;
+      if (afProvider && afKey) {
+        fotmobCircuitBreaker.recordFallback('api_football');
+        const meta = await resolveApiFootballFixtureMeta(fx, state, secrets);
+        const extId = meta.afFixtureId ? String(meta.afFixtureId) : '';
+        if (extId) {
+          // Branch cleanly for 2+ Shots on Target using official fixture player box scores
+          if (att.marketType === 'SHOTS_ON_TARGET_2_PLUS') {
+            const boxScores = await fetchFixturePlayerBoxScores(
+              extId,
+              state,
+              afProvider,
+              afKey,
+              caches
+            );
+            if (!boxScores) return att;
+            const sotRes = classifyShotsOnTargetOutcome(boxScores, att.playerName, att.playerTeam);
+            if (sotRes.status === 'UNVERIFIED') return att;
+            settled++;
+            return {
+              ...att,
+              settlementStatus: sotRes.status,
+              settledOutcomeType: sotRes.status === 'WON' ? 'TWO_PLUS_SOT' : 'NONE',
+              actualShotsOnTarget: sotRes.shotsOnTarget,
+              updatedAt: nowIso,
+            };
+          }
 
-      const outcome: AttackerSettlementType = classifyAttackerEventOutcome(
-        events,
-        att.playerName,
-        att.playerTeam
-      );
-      if (outcome !== 'NONE') {
-        settled++;
-        return {
-          ...att,
-          settlementStatus: 'WON',
-          settledOutcomeType: outcome,
-          updatedAt: nowIso,
-        };
+          const { events, participants } = await fetchFixtureEventsAndParticipants(
+            extId,
+            state,
+            afProvider,
+            afKey,
+            caches
+          );
+          if (events) {
+            const outcome: AttackerSettlementType = classifyAttackerEventOutcome(
+              events,
+              att.playerName,
+              att.playerTeam
+            );
+            if (outcome !== 'NONE') {
+              settled++;
+              return {
+                ...att,
+                settlementStatus: 'WON',
+                settledOutcomeType: outcome,
+                updatedAt: nowIso,
+              };
+            }
+            if (participants && participants.length > 0) {
+              const didPlay = didPlayerAppearInMatch(participants, att.playerName, att.playerTeam);
+              settled++;
+              return {
+                ...att,
+                settlementStatus: didPlay ? 'LOST' : 'VOID',
+                settledOutcomeType: 'NONE',
+                updatedAt: nowIso,
+              };
+            }
+          }
+        }
       }
 
-      if (!participants || participants.length === 0) return att;
-
-      const didPlay = didPlayerAppearInMatch(participants, att.playerName, att.playerTeam);
-      settled++;
-      return {
-        ...att,
-        settlementStatus: didPlay ? 'LOST' : 'VOID',
-        settledOutcomeType: 'NONE',
-        updatedAt: nowIso,
-      };
+      // Zero-quota Flashscore.mobi Summary fallback for Score or Assist settlement
+      if (att.marketType === 'SCORE_OR_ASSIST' && fx.flashscoreMatchId) {
+        fotmobCircuitBreaker.recordFallback('flashscore');
+        const fsRes = await settleAttackerFromFlashscore(fx.flashscoreMatchId, att.playerName, getTodayDateUtc3());
+        if (fsRes) {
+          settled++;
+          return {
+            ...att,
+            settlementStatus: fsRes.status,
+            settledOutcomeType: fsRes.outcomeType,
+            updatedAt: nowIso,
+          };
+        }
+      }
+      return att;
     })
   );
 
@@ -4827,6 +5097,707 @@ const leagueStandingsMemoryCache = new Map<
   string,
   { dateUtc3: string; bundle: LeagueStandingsBundle }
 >();
+
+const FLASHSCORE_MOBI_UA =
+  'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
+const fsStandingsMemoryCache = new Map<
+  string,
+  { dateUtc3: string; table: FlashscoreStandingsTable }
+>();
+const fsH2hMemoryCache = new Map<string, { dateUtc3: string; data: FlashscoreH2hParsed }>();
+const fsLineupsMemoryCache = new Map<string, { dateUtc3: string; data: FlashscoreLineupsParsed }>();
+const fsStatsMemoryCache = new Map<string, { dateUtc3: string; data: FlashscoreMatchStatsParsed }>();
+const fsIncidentsMemoryCache = new Map<string, { dateUtc3: string; data: FlashscoreIncident[] }>();
+
+// =========================================================================
+// Unified FotMob Public SSR Client + Circuit Breaker + Intelligence Hub
+// Polite public-page access ONLY — ZERO CAPTCHA/Turnstile bypass!
+// =========================================================================
+const FOTMOB_PUBLIC_UA = 'Mozilla/5.0 (compatible; PitchIQBot/1.0)';
+const fotmobCircuitBreaker = new FotMobCircuitBreaker(30 * 60_000);
+const fotmobLeagueCache = new Map<number, { dateUtc3: string; data: FotMobLeagueSsrParsed }>();
+const fotmobMatchCache = new Map<string, { dateUtc3: string; data: FotMobMatchSsrParsed }>();
+const matchIntelligenceBundleCache = new Map<string, { dateUtc3: string; bundle: MatchIntelligenceBundle }>();
+let fotmobRequestQueue: Promise<unknown> = Promise.resolve();
+let lastFotMobRequestAtMs = 0;
+
+function enqueueFotMobHtmlFetch(url: string, kind: 'league' | 'match'): Promise<string | null> {
+  const job = async (): Promise<string | null> => {
+    fotmobCircuitBreaker.syncDate(getTodayDateUtc3());
+    if (!fotmobCircuitBreaker.canAttempt()) return null;
+
+    // Polite serial spacing (>= 600ms between requests)
+    const elapsed = Date.now() - lastFotMobRequestAtMs;
+    if (elapsed < 600) {
+      await new Promise((r) => setTimeout(r, 600 - elapsed));
+    }
+    lastFotMobRequestAtMs = Date.now();
+
+    try {
+      const resp = await fetch(url, {
+        headers: {
+          'User-Agent': FOTMOB_PUBLIC_UA,
+          Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(12_000),
+      });
+      const ct = resp.headers.get('content-type') || '';
+      const body = await resp.text();
+      const check = detectFotMobChallenge(resp.status, body, ct);
+      if (check.blocked) {
+        if (check.isChallenge) {
+          // Trip circuit breaker immediately — zero retries, zero bypass!
+          fotmobCircuitBreaker.recordChallenge(check.reason || 'CHALLENGE_DETECTED');
+        } else {
+          fotmobCircuitBreaker.recordSoftError(check.reason || 'SOFT_BLOCK');
+        }
+        return null;
+      }
+      fotmobCircuitBreaker.recordSuccess(kind);
+      return body;
+    } catch (err: any) {
+      fotmobCircuitBreaker.recordSoftError(err?.name === 'TimeoutError' ? 'TIMEOUT' : 'NETWORK_ERR');
+      return null;
+    }
+  };
+  const next = fotmobRequestQueue.then(job, job);
+  fotmobRequestQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+async function fetchFotMobLeagueCached(
+  entry: FotMobLeagueSeed,
+  todayUtc3: string
+): Promise<FotMobLeagueSsrParsed | null> {
+  const cached = fotmobLeagueCache.get(entry.id);
+  if (cached && cached.dateUtc3 === todayUtc3) return cached.data;
+  const html = await enqueueFotMobHtmlFetch(
+    `https://www.fotmob.com/en/leagues/${entry.id}/overview/${entry.slug}`,
+    'league'
+  );
+  if (!html) return null;
+  const parsed = parseFotMobLeagueSsr(html);
+  if (!parsed) {
+    fotmobCircuitBreaker.recordSoftError('LEAGUE_PARSE_EMPTY');
+    return null;
+  }
+  fotmobLeagueCache.set(entry.id, { dateUtc3: todayUtc3, data: parsed });
+  return parsed;
+}
+
+async function fetchFotMobMatchCached(
+  matchId: string,
+  todayUtc3: string
+): Promise<FotMobMatchSsrParsed | null> {
+  const cleanId = String(matchId || '').replace(/[^0-9]/g, '');
+  if (!cleanId) return null;
+  const cached = fotmobMatchCache.get(cleanId);
+  if (cached && cached.dateUtc3 === todayUtc3) return cached.data;
+  const html = await enqueueFotMobHtmlFetch(`https://www.fotmob.com/en/match/${cleanId}`, 'match');
+  if (!html) return null;
+  const parsed = parseFotMobMatchSsr(html);
+  if (!parsed) {
+    fotmobCircuitBreaker.recordSoftError('MATCH_PARSE_EMPTY');
+    return null;
+  }
+  fotmobMatchCache.set(cleanId, { dateUtc3: todayUtc3, data: parsed });
+  return parsed;
+}
+
+async function resolveFotMobMatchIdForFixture(
+  fixture: FootballFixture,
+  todayUtc3: string
+): Promise<string | null> {
+  if (fixture.fotmobMatchId) return fixture.fotmobMatchId;
+  const entry = resolveFotMobLeagueEntry(fixture.competition);
+  if (!entry) return null;
+  const cachedLeague = fotmobLeagueCache.get(entry.id);
+  if (!cachedLeague || cachedLeague.dateUtc3 !== todayUtc3) return null;
+  const fxMs = fixture.kickoffEpochMs || parseIsoEpochOrZero(fixture.kickoffIso);
+  for (const m of cachedLeague.data.matches) {
+    if (!teamsEquivalent(m.homeTeam, fixture.homeTeam) || !teamsEquivalent(m.awayTeam, fixture.awayTeam)) {
+      continue;
+    }
+    const mMs = m.utcTime ? parseIsoEpochOrZero(m.utcTime) : 0;
+    if (fxMs > 0 && mMs > 0 && Math.abs(mMs - fxMs) > 36 * 3_600_000) continue;
+    return m.matchId;
+  }
+  return null;
+}
+
+async function buildUnifiedMatchIntelligence(
+  fixture: FootballFixture,
+  state: ServerState,
+  todayUtc3: string,
+  tavilySnippet?: string | null
+): Promise<MatchIntelligenceBundle> {
+  const cached = matchIntelligenceBundleCache.get(fixture.id);
+  if (cached && cached.dateUtc3 === todayUtc3 && !tavilySnippet) return cached.bundle;
+
+  let fmMatch: FotMobMatchSsrParsed | null = null;
+  const fmId = fixture.fotmobMatchId || (await resolveFotMobMatchIdForFixture(fixture, todayUtc3));
+  if (fmId && fotmobCircuitBreaker.canAttempt()) {
+    fixture.fotmobMatchId = fmId;
+    fmMatch = await fetchFotMobMatchCached(fmId, todayUtc3);
+  }
+
+  let fsStats: FlashscoreMatchStatsParsed | null = null;
+  let fsLineups: { homePlayers: string[]; awayPlayers: string[] } | null = null;
+  if (!fmMatch && fixture.flashscoreMatchId) {
+    fotmobCircuitBreaker.recordFallback('flashscore');
+    fsStats = await fetchFlashscoreStatsCached(fixture.flashscoreMatchId, todayUtc3);
+    const rawLu = await fetchFlashscoreLineupsCached(fixture.flashscoreMatchId, todayUtc3);
+    if (rawLu) {
+      fsLineups = {
+        homePlayers: rawLu.homePlayers.map((p) => p.name),
+        awayPlayers: rawLu.awayPlayers.map((p) => p.name),
+      };
+    }
+  }
+
+  const bundle = mergeMatchIntelligenceBundle({
+    fixtureId: fixture.id,
+    homeTeam: fixture.homeTeam,
+    awayTeam: fixture.awayTeam,
+    competition: fixture.competition,
+    fotmobMatch: fmMatch,
+    flashscoreStats: fsStats,
+    flashscoreLineups: fsLineups,
+    flashscoreH2hSummary: fixture.h2hSummary || null,
+    tavilySnippet: tavilySnippet || state.tavilyCache[fixture.id]?.contextSnippet || null,
+    hasStandings: fixture.statsBasis === 'LEAGUE_STANDINGS',
+    hasApiFootballData: Boolean(fixture.apiFootballFixtureId),
+  });
+  matchIntelligenceBundleCache.set(fixture.id, { dateUtc3: todayUtc3, bundle });
+  return bundle;
+}
+
+async function settleCardFromFotMob(
+  fotmobMatchId: string,
+  playerName: string,
+  todayUtc3: string
+): Promise<{ status: 'WON' | 'LOST' | 'VOID'; cardType: CardSettlementType } | null> {
+  const match = await fetchFotMobMatchCached(fotmobMatchId, todayUtc3);
+  if (!match || !match.finished) return null;
+  for (const ev of match.events) {
+    if (ev.type === 'YELLOW' || ev.type === 'SECOND_YELLOW' || ev.type === 'RED') {
+      if (matchPlayerIdentity(ev.playerName, playerName)) {
+        return { status: 'WON', cardType: ev.type };
+      }
+    }
+  }
+  const playedRow = match.playerRows.find((r) => matchPlayerIdentity(r.name, playerName));
+  if (playedRow) {
+    const mins = playedRow.minutes ?? 0;
+    return { status: mins > 0 ? 'LOST' : 'VOID', cardType: 'NONE' };
+  }
+  return null;
+}
+
+async function settleAttackerFromFotMob(
+  fotmobMatchId: string,
+  playerName: string,
+  marketType: AttackerMarketType,
+  todayUtc3: string
+): Promise<{ status: 'WON' | 'LOST' | 'VOID'; outcomeType: AttackerSettlementType; actualShotsOnTarget?: number | null } | null> {
+  const match = await fetchFotMobMatchCached(fotmobMatchId, todayUtc3);
+  if (!match || !match.finished) return null;
+
+  if (marketType === 'SHOTS_ON_TARGET_2_PLUS') {
+    if (!match.hasShotmap && match.playerRows.length === 0) return null;
+    const row = match.playerRows.find((r) => matchPlayerIdentity(r.name, playerName));
+    if (!row) return null;
+    if ((row.minutes ?? 0) <= 0) {
+      return { status: 'VOID', outcomeType: 'NONE', actualShotsOnTarget: 0 };
+    }
+    const sot = row.shotsOnTarget;
+    return {
+      status: sot >= 2 ? 'WON' : 'LOST',
+      outcomeType: sot >= 2 ? 'TWO_PLUS_SOT' : 'NONE',
+      actualShotsOnTarget: sot,
+    };
+  }
+
+  let scored = false;
+  let assisted = false;
+  for (const ev of match.events) {
+    if (ev.type !== 'GOAL' || ev.ownGoal) continue;
+    if (matchPlayerIdentity(ev.playerName, playerName)) scored = true;
+    if (ev.assistName && matchPlayerIdentity(ev.assistName, playerName)) assisted = true;
+  }
+  if (scored && assisted) return { status: 'WON', outcomeType: 'GOAL_AND_ASSIST' };
+  if (scored) return { status: 'WON', outcomeType: 'GOAL' };
+  if (assisted) return { status: 'WON', outcomeType: 'ASSIST' };
+
+  const playedRow = match.playerRows.find((r) => matchPlayerIdentity(r.name, playerName));
+  if (playedRow) {
+    return { status: (playedRow.minutes ?? 0) > 0 ? 'LOST' : 'VOID', outcomeType: 'NONE' };
+  }
+  return null;
+}
+
+async function fetchFlashscoreH2hCached(
+  matchId: string,
+  homeTeam: string,
+  awayTeam: string,
+  todayUtc3: string
+): Promise<FlashscoreH2hParsed | null> {
+  if (!matchId) return null;
+  const cached = fsH2hMemoryCache.get(matchId);
+  if (cached && cached.dateUtc3 === todayUtc3) return cached.data;
+  const html = await fetchFlashscoreHtmlPage(`https://www.flashscore.mobi/match/${encodeURIComponent(matchId)}/?s=2&t=h2h`, 8_000);
+  if (!html) return null;
+  const parsed = parseFlashscoreH2hHtml(html, homeTeam, awayTeam);
+  if (!parsed) return null;
+  fsH2hMemoryCache.set(matchId, { dateUtc3: todayUtc3, data: parsed });
+  return parsed;
+}
+
+async function fetchFlashscoreLineupsCached(
+  matchId: string,
+  todayUtc3: string
+): Promise<FlashscoreLineupsParsed | null> {
+  if (!matchId) return null;
+  const cached = fsLineupsMemoryCache.get(matchId);
+  if (cached && cached.dateUtc3 === todayUtc3) return cached.data;
+  const html = await fetchFlashscoreHtmlPage(`https://www.flashscore.mobi/match/${encodeURIComponent(matchId)}/?s=2&t=lineups`, 8_000);
+  if (!html) return null;
+  const parsed = parseFlashscoreLineupsHtml(html);
+  if (!parsed) return null;
+  fsLineupsMemoryCache.set(matchId, { dateUtc3: todayUtc3, data: parsed });
+  return parsed;
+}
+
+async function fetchFlashscoreStatsCached(
+  matchId: string,
+  todayUtc3: string
+): Promise<FlashscoreMatchStatsParsed | null> {
+  if (!matchId) return null;
+  const cached = fsStatsMemoryCache.get(matchId);
+  if (cached && cached.dateUtc3 === todayUtc3) return cached.data;
+  const html = await fetchFlashscoreHtmlPage(`https://www.flashscore.mobi/match/${encodeURIComponent(matchId)}/?s=2&t=stats`, 8_000);
+  if (!html) return null;
+  const parsed = parseFlashscoreStatsHtml(html);
+  if (!parsed) return null;
+  fsStatsMemoryCache.set(matchId, { dateUtc3: todayUtc3, data: parsed });
+  return parsed;
+}
+
+async function fetchFlashscoreIncidentsCached(
+  matchId: string,
+  todayUtc3: string
+): Promise<FlashscoreIncident[] | null> {
+  if (!matchId) return null;
+  const cached = fsIncidentsMemoryCache.get(matchId);
+  if (cached && cached.dateUtc3 === todayUtc3) return cached.data;
+  const html = await fetchFlashscoreHtmlPage(`https://www.flashscore.mobi/match/${encodeURIComponent(matchId)}/`, 8_000);
+  if (!html || !/Finished|FT/i.test(html)) return null;
+  const parsed = parseFlashscoreSummaryIncidentsHtml(html);
+  fsIncidentsMemoryCache.set(matchId, { dateUtc3: todayUtc3, data: parsed });
+  return parsed;
+}
+
+async function settleCardFromFlashscore(
+  matchId: string,
+  playerName: string,
+  todayUtc3: string
+): Promise<{ status: 'WON' | 'LOST' | 'VOID'; cardType: CardSettlementType } | null> {
+  const incidents = await fetchFlashscoreIncidentsCached(matchId, todayUtc3);
+  if (!incidents) return null;
+  const hit = incidents.find(
+    (inc) =>
+      (inc.kind === 'YELLOW_CARD' || inc.kind === 'SECOND_YELLOW' || inc.kind === 'RED_CARD') &&
+      matchPlayerIdentity(inc.playerName, playerName)
+  );
+  if (hit) {
+    return {
+      status: 'WON',
+      cardType: hit.kind === 'RED_CARD' ? 'RED' : hit.kind === 'SECOND_YELLOW' ? 'SECOND_YELLOW' : 'YELLOW',
+    };
+  }
+  const lineups = await fetchFlashscoreLineupsCached(matchId, todayUtc3);
+  if (!lineups) return null;
+  const played = [...lineups.homePlayers, ...lineups.awayPlayers].some((p) =>
+    matchPlayerIdentity(p.name, playerName)
+  );
+  return { status: played ? 'LOST' : 'VOID', cardType: 'NONE' };
+}
+
+async function settleAttackerFromFlashscore(
+  matchId: string,
+  playerName: string,
+  todayUtc3: string
+): Promise<{ status: 'WON' | 'LOST' | 'VOID'; outcomeType: AttackerSettlementType } | null> {
+  const incidents = await fetchFlashscoreIncidentsCached(matchId, todayUtc3);
+  if (!incidents) return null;
+  let scored = false;
+  let assisted = false;
+  for (const inc of incidents) {
+    if (inc.kind !== 'GOAL' || inc.isOwnGoal) continue;
+    if (matchPlayerIdentity(inc.playerName, playerName)) scored = true;
+    if (inc.assistName && matchPlayerIdentity(inc.assistName, playerName)) assisted = true;
+  }
+  if (scored || assisted) {
+    return {
+      status: 'WON',
+      outcomeType: scored && assisted ? 'GOAL_AND_ASSIST' : scored ? 'GOAL' : 'ASSIST',
+    };
+  }
+  const lineups = await fetchFlashscoreLineupsCached(matchId, todayUtc3);
+  if (!lineups) return null;
+  const played = [...lineups.homePlayers, ...lineups.awayPlayers].some((p) =>
+    matchPlayerIdentity(p.name, playerName)
+  );
+  return { status: played ? 'LOST' : 'VOID', outcomeType: 'NONE' };
+}
+
+function getFlashscoreCetOffset(epochMs: number): { offsetHours: number; offsetStr: string } {
+  const d = new Date(epochMs);
+  const year = d.getUTCFullYear();
+  const lastSunday = (monthIdx: number) => {
+    const lastDay = new Date(Date.UTC(year, monthIdx + 1, 0));
+    return lastDay.getUTCDate() - lastDay.getUTCDay();
+  };
+  const dstStart = Date.UTC(year, 2, lastSunday(2), 1, 0, 0);
+  const dstEnd = Date.UTC(year, 9, lastSunday(9), 1, 0, 0);
+  const isDst = epochMs >= dstStart && epochMs < dstEnd;
+  return isDst
+    ? { offsetHours: 2, offsetStr: '+02:00' }
+    : { offsetHours: 1, offsetStr: '+01:00' };
+}
+
+function formatDateWithOffset(epochMs: number, offsetHours: number): string {
+  return new Date(epochMs + offsetHours * 3_600_000).toISOString().slice(0, 10);
+}
+
+async function fetchFlashscoreHtmlPage(url: string, timeoutMs = 12_000): Promise<string | null> {
+  try {
+    const resp = await fetch(url, {
+      headers: {
+        'User-Agent': FLASHSCORE_MOBI_UA,
+        Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!resp.ok) return null;
+    return await resp.text();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchFlashscoreStandingsCached(
+  standingsPath: string,
+  todayUtc3: string
+): Promise<FlashscoreStandingsTable | null> {
+  if (!standingsPath || !standingsPath.startsWith('/standings/')) return null;
+  const cached = fsStandingsMemoryCache.get(standingsPath);
+  if (cached && cached.dateUtc3 === todayUtc3) return cached.table;
+
+  const html = await fetchFlashscoreHtmlPage(`https://www.flashscore.mobi${standingsPath}`, 9_000);
+  if (!html) return null;
+  const parsed = parseFlashscoreStandingsHtml(html);
+  if (!parsed) return null;
+
+  fsStandingsMemoryCache.set(standingsPath, { dateUtc3: todayUtc3, table: parsed });
+
+  // Also register inside leagueStandingsMemoryCache so cups & other comps reuse real GF/GA splits
+  const teamsByName = new Map<string, TeamSplitStats>();
+  for (const [norm, st] of parsed.teamsByNormName.entries()) {
+    teamsByName.set(norm, {
+      homeScoredAvg: st.avgScored,
+      homeConcededAvg: st.avgConceded,
+      awayScoredAvg: st.avgScored,
+      awayConcededAvg: st.avgConceded,
+      totalPlayed: st.played,
+    });
+  }
+  leagueStandingsMemoryCache.set(`fs:${standingsPath}`, {
+    dateUtc3: todayUtc3,
+    bundle: {
+      leagueAvgGoals: parsed.leagueAvgGoals,
+      teamsById: new Map<number, TeamSplitStats>(),
+      teamsByName,
+    },
+  });
+  return parsed;
+}
+
+async function fetchFlashscoreViaTavilyFallback(
+  dateStr: string,
+  offsetStr: string,
+  state: ServerState,
+  secrets: ServerSecrets
+): Promise<FlashscoreParsedFixture[]> {
+  const tavilyProvider = state.providers.find((p) => p.providerType === 'TAVILY' && p.enabled);
+  const apiKey = tavilyProvider ? getProviderSecretKey(tavilyProvider, secrets) : null;
+  if (!tavilyProvider || !apiKey) return [];
+
+  // Attempt 1: Tavily Extract on https://www.flashscore.mobi/
+  if (consumeQuota(state, 'tavily', 1)) {
+    try {
+      const resp = await fetch('https://api.tavily.com/extract', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          api_key: apiKey,
+          urls: ['https://www.flashscore.mobi/'],
+        }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(14_000),
+      });
+      if (resp.ok) {
+        const json = await resp.json();
+        const rawContent = String(
+          json?.results?.[0]?.raw_content || json?.results?.[0]?.content || ''
+        );
+        const parsed = parseFlashscoreTavilyText(rawContent, dateStr, offsetStr);
+        if (parsed.length > 0) {
+          tavilyProvider.status = 'CONNECTED';
+          return parsed;
+        }
+      }
+    } catch {
+      // Fall through to Tavily search
+    }
+  }
+
+  // Attempt 2: Tavily Search scoped to flashscore.mobi
+  if (consumeQuota(state, 'tavily', 1)) {
+    try {
+      const resp = await fetch('https://api.tavily.com/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          api_key: apiKey,
+          query: `site:flashscore.mobi football fixtures ${dateStr}`,
+          search_depth: 'basic',
+          max_results: 5,
+          include_raw_content: true,
+        }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(14_000),
+      });
+      if (resp.ok) {
+        const json = await resp.json();
+        const results: any[] = Array.isArray(json?.results) ? json.results : [];
+        const combined = results
+          .map((r) => String(r?.raw_content || r?.content || ''))
+          .filter(Boolean)
+          .join('\n');
+        const parsed = parseFlashscoreTavilyText(combined, dateStr, offsetStr);
+        if (parsed.length > 0) {
+          tavilyProvider.status = 'CONNECTED';
+          return parsed;
+        }
+      }
+    } catch {
+      // return empty below
+    }
+  }
+  return [];
+}
+
+async function fetchFromFlashscoreMobi(
+  state: ServerState,
+  secrets: ServerSecrets,
+  options: {
+    includeToday?: boolean;
+    includeTomorrow?: boolean;
+    includeYesterday?: boolean;
+    maxStandingsTables?: number;
+  } = {}
+): Promise<FootballFixture[]> {
+  const {
+    includeToday = true,
+    includeTomorrow = true,
+    includeYesterday = true,
+    maxStandingsTables = 24,
+  } = options;
+
+  const nowMs = Date.now();
+  const todayUtc3 = getTodayDateUtc3(nowMs);
+  const { offsetHours, offsetStr } = getFlashscoreCetOffset(nowMs);
+
+  const targets: Array<{ query: string; dateStr: string }> = [];
+  if (includeYesterday) {
+    targets.push({ query: '?d=-1', dateStr: formatDateWithOffset(nowMs - 86_400_000, offsetHours) });
+  }
+  if (includeToday) {
+    targets.push({ query: '', dateStr: formatDateWithOffset(nowMs, offsetHours) });
+  }
+  if (includeTomorrow) {
+    targets.push({ query: '?d=1', dateStr: formatDateWithOffset(nowMs + 86_400_000, offsetHours) });
+  }
+
+  const parsedMap = new Map<string, FlashscoreParsedFixture>();
+  const pageHtmlList = await Promise.all(
+    targets.map(async (t) => ({
+      ...t,
+      html: await fetchFlashscoreHtmlPage(`https://www.flashscore.mobi/${t.query}`, 12_000),
+    }))
+  );
+
+  for (const page of pageHtmlList) {
+    if (!page.html) continue;
+    for (const fx of parseFlashscoreMobiHtml(page.html, page.dateStr, offsetStr)) {
+      if (!parsedMap.has(fx.matchId)) parsedMap.set(fx.matchId, fx);
+    }
+  }
+
+  // Fallback to Tavily Extract/Search ONLY when direct HTML fetch failed or yielded 0 matches
+  if (parsedMap.size === 0 && includeToday) {
+    const todayCet = formatDateWithOffset(nowMs, offsetHours);
+    const tavilyParsed = await fetchFlashscoreViaTavilyFallback(todayCet, offsetStr, state, secrets);
+    for (const fx of tavilyParsed) {
+      if (!parsedMap.has(fx.matchId)) parsedMap.set(fx.matchId, fx);
+    }
+  }
+
+  const parsedList = Array.from(parsedMap.values());
+  if (parsedList.length === 0) return [];
+
+  // Prioritize fetching real standings tables for TODAY's scheduled T1–T4 fixtures FIRST, then tomorrow
+  let standingsTablesLoaded = 0;
+  if (maxStandingsTables > 0) {
+    const pathPriority = new Map<string, number>();
+    for (const p of parsedList) {
+      if (p.matchStatus !== 'SCHEDULED' || !p.standingsPath) continue;
+      const tier = classifyCompetitionTier(p.competition);
+      if (tier.tier > 4) continue;
+      const isToday = classifyKickoffWindow(p.kickoffIso, todayUtc3) !== 'HORIZON';
+      const score = tier.priorityScore + (isToday ? 1000 : 0);
+      const prev = pathPriority.get(p.standingsPath) ?? 0;
+      if (score > prev) pathPriority.set(p.standingsPath, score);
+    }
+    const orderedPaths = Array.from(pathPriority.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, maxStandingsTables)
+      .map(([sp]) => sp);
+
+    for (let i = 0; i < orderedPaths.length; i += 4) {
+      const batch = orderedPaths.slice(i, i + 4);
+      const res = await Promise.all(batch.map((sp) => fetchFlashscoreStandingsCached(sp, todayUtc3)));
+      standingsTablesLoaded += res.filter(Boolean).length;
+    }
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const localFinishedPool = state.fixtures;
+  const output: FootballFixture[] = [];
+
+  for (const p of parsedList) {
+    const tierInfo = classifyCompetitionTier(p.competition);
+    const normHome = normalizeTeamName(p.homeTeam);
+    const normAway = normalizeTeamName(p.awayTeam);
+    const stTable = p.standingsPath ? fsStandingsMemoryCache.get(p.standingsPath)?.table : undefined;
+    const directHome = stTable?.teamsByNormName.get(normHome);
+    const directAway = stTable?.teamsByNormName.get(normAway);
+
+    let homeScored = 0;
+    let homeConceded = 0;
+    let awayScored = 0;
+    let awayConceded = 0;
+    let leagueAvgGoals = stTable?.leagueAvgGoals ?? 2.65;
+    let sampleSize = 0;
+    let homeForm: string | undefined;
+    let awayForm: string | undefined;
+    let statsBasis: StatsBasis = 'NONE';
+
+    if (directHome && directAway && directHome.played >= 2 && directAway.played >= 2) {
+      homeScored = directHome.avgScored;
+      homeConceded = directHome.avgConceded;
+      awayScored = directAway.avgScored;
+      awayConceded = directAway.avgConceded;
+      leagueAvgGoals = stTable!.leagueAvgGoals;
+      sampleSize = Math.min(directHome.played, directAway.played);
+      statsBasis = 'LEAGUE_STANDINGS';
+    } else if (p.matchStatus === 'SCHEDULED' && tierInfo.tier <= 4) {
+      const crossHome = lookupTeamStatsAcrossCache(p.homeTeam);
+      const crossAway = lookupTeamStatsAcrossCache(p.awayTeam);
+      if (crossHome && crossAway) {
+        homeScored = crossHome.stats.homeScoredAvg;
+        homeConceded = crossHome.stats.homeConcededAvg;
+        awayScored = crossAway.stats.awayScoredAvg;
+        awayConceded = crossAway.stats.awayConcededAvg;
+        leagueAvgGoals = crossHome.leagueAvgGoals ?? crossAway.leagueAvgGoals ?? 2.65;
+        sampleSize = Math.min(crossHome.stats.totalPlayed, crossAway.stats.totalPlayed);
+        homeForm = crossHome.stats.form;
+        awayForm = crossAway.stats.form;
+        statsBasis = 'CROSS_COMP_CACHE';
+      } else {
+        const localH = deriveTeamFormStatsFromFixtures(p.homeTeam, localFinishedPool);
+        const localA = deriveTeamFormStatsFromFixtures(p.awayTeam, localFinishedPool);
+        if (localH && localA) {
+          homeScored = localH.homeScoredAvg;
+          homeConceded = localH.homeConcededAvg;
+          awayScored = localA.awayScoredAvg;
+          awayConceded = localA.awayConcededAvg;
+          sampleSize = Math.min(localH.totalPlayed, localA.totalPlayed);
+          homeForm = localH.form;
+          awayForm = localA.form;
+          statsBasis = 'RECENT_FORM';
+        } else {
+          // Strict real-data policy: never fabricate team goal averages
+          statsBasis = 'NONE';
+        }
+      }
+    }
+
+    output.push({
+      id: `fs_${p.matchId}`,
+      source: 'Flashscore.mobi',
+      externalMatchId: `fs_${p.matchId}`,
+      flashscoreMatchId: p.matchId,
+      competition: p.competition,
+      homeTeam: p.homeTeam,
+      awayTeam: p.awayTeam,
+      homeTeamId: null,
+      awayTeamId: null,
+      apiFootballFixtureId: null,
+      leagueId: null,
+      leagueSeason: null,
+      kickoffIso: p.kickoffIso,
+      kickoffEpochMs: parseIsoEpochOrZero(p.kickoffIso),
+      retrievedAtIso: nowIso,
+      freshnessMinutes: 0,
+      matchStatus: p.matchStatus,
+      homeGoals: p.homeGoals,
+      awayGoals: p.awayGoals,
+      homeAvgGoalsScored: homeScored,
+      homeAvgGoalsConceded: homeConceded,
+      awayAvgGoalsScored: awayScored,
+      awayAvgGoalsConceded: awayConceded,
+      leagueAvgGoals,
+      homeXg: null,
+      awayXg: null,
+      homeForm,
+      awayForm,
+      over25Odds: null,
+      bttsYesOdds: null,
+      oddsSource: null,
+      oddsAgeMinutes: 0,
+      sampleSizeMatches: sampleSize,
+      competitionTier: tierInfo.tier,
+      kickoffWindow: classifyKickoffWindow(p.kickoffIso, todayUtc3),
+      statsBasis,
+      homeCrestUrl: getCachedTeamCrest(state, p.homeTeam),
+      awayCrestUrl: getCachedTeamCrest(state, p.awayTeam),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+  }
+
+  void standingsTablesLoaded;
+  return output;
+}
 
 function leaguePriorityScore(name: string, leagueType?: string | null): number {
   return classifyCompetitionTier(name, leagueType).priorityScore;
@@ -5539,22 +6510,11 @@ async function fetchFromApiFootball(
         }
       }
 
-      // Transparent league-tempo baseline ONLY if all real stats sources were unavailable
-      if (statsBasis === 'NONE' && includeStandings) {
-        const prior = getDefaultLeaguePrior(tierInfo.tier);
-        homeScored = hStats ? hStats.homeScoredAvg : prior.homeAvgGoalsScored;
-        homeConceded = hStats ? hStats.homeConcededAvg : prior.homeAvgGoalsConceded;
-        awayScored = aStats ? aStats.awayScoredAvg : prior.awayAvgGoalsScored;
-        awayConceded = aStats ? aStats.awayConcededAvg : prior.awayAvgGoalsConceded;
-        leagueAvgGoals = prior.leagueAvgGoals;
-        homeForm = hStats?.form;
-        awayForm = aStats?.form;
-        statsBasis = 'LEAGUE_PRIOR_WITH_NEWS';
-      }
+      // Strict real-data policy: do NOT stamp generic fabricated baselines
     }
 
-    const afHomeLogo = safeCrestHttpsUrl(teams?.home?.logo);
-    const afAwayLogo = safeCrestHttpsUrl(teams?.away?.logo);
+    const afHomeLogo = safeCrestHttpsUrl(teams?.home?.logo) || buildApiFootballTeamCrestUrl(homeId);
+    const afAwayLogo = safeCrestHttpsUrl(teams?.away?.logo) || buildApiFootballTeamCrestUrl(awayId);
     if (afHomeLogo) cacheTeamCrest(state, homeName, afHomeLogo, true);
     if (afAwayLogo) cacheTeamCrest(state, awayName, afAwayLogo, true);
 
@@ -5811,6 +6771,86 @@ function getCachedTeamCrest(state: ServerState, teamName: string): string | null
   return state.teamCrestCache[key] || null;
 }
 
+function cachePlayerPhoto(
+  state: ServerState,
+  playerName: string,
+  teamName: string | null | undefined,
+  photoUrl: string | null,
+  preferOverwrite = false
+) {
+  const safe = safeVerifiedAssetUrl(photoUrl);
+  if (!safe) return;
+  const key = buildPlayerPhotoCacheKey(playerName, teamName);
+  if (!key) return;
+  if (!state.playerPhotoCache) state.playerPhotoCache = {};
+  if (preferOverwrite || !state.playerPhotoCache[key]) {
+    state.playerPhotoCache[key] = safe;
+  }
+}
+
+function getCachedPlayerPhoto(
+  state: ServerState,
+  playerName: string,
+  teamName?: string | null
+): string | null {
+  if (!state.playerPhotoCache) return null;
+  const key = buildPlayerPhotoCacheKey(playerName, teamName);
+  if (key && state.playerPhotoCache[key]) return state.playerPhotoCache[key];
+  const bareKey = buildPlayerPhotoCacheKey(playerName);
+  return (bareKey && state.playerPhotoCache[bareKey]) || null;
+}
+
+function computeRealAssetsSummary(state: ServerState): RealAssetCoverageSummary {
+  const clubs = new Map<string, boolean>();
+  const registerClub = (name: string, crestUrl?: string | null) => {
+    const k = normalizeTeamName(name);
+    if (!k) return;
+    const hasCrest = Boolean(crestUrl || getCachedTeamCrest(state, name));
+    clubs.set(k, Boolean(clubs.get(k)) || hasCrest);
+  };
+
+  for (const p of state.predictions) {
+    if (p.verificationStatus !== 'VERIFIED') continue;
+    registerClub(p.homeTeam, p.homeCrestUrl);
+    registerClub(p.awayTeam, p.awayCrestUrl);
+  }
+  for (const c of state.cardPredictions ?? []) {
+    if (c.verificationStatus !== 'VERIFIED' || c.lineupStatus === 'SUPERSEDED') continue;
+    registerClub(c.homeTeam, c.homeCrestUrl);
+    registerClub(c.awayTeam, c.awayCrestUrl);
+  }
+  for (const a of state.attackerPredictions ?? []) {
+    if (a.verificationStatus !== 'VERIFIED' || a.lineupStatus === 'SUPERSEDED') continue;
+    registerClub(a.homeTeam, a.homeCrestUrl);
+    registerClub(a.awayTeam, a.awayCrestUrl);
+  }
+
+  const players = new Map<string, boolean>();
+  const registerPlayer = (name: string, team: string, photoUrl?: string | null) => {
+    const k = buildPlayerPhotoCacheKey(name, team);
+    if (!k) return;
+    const hasPhoto = Boolean(photoUrl || getCachedPlayerPhoto(state, name, team));
+    players.set(k, Boolean(players.get(k)) || hasPhoto);
+  };
+  for (const c of state.cardPredictions ?? []) {
+    if (c.verificationStatus !== 'VERIFIED' || c.lineupStatus === 'SUPERSEDED') continue;
+    registerPlayer(c.playerName, c.playerTeam, c.playerPhotoUrl);
+  }
+  for (const a of state.attackerPredictions ?? []) {
+    if (a.verificationStatus !== 'VERIFIED' || a.lineupStatus === 'SUPERSEDED') continue;
+    registerPlayer(a.playerName, a.playerTeam, a.playerPhotoUrl);
+  }
+
+  return {
+    clubsTotal: clubs.size,
+    clubsWithCrest: Array.from(clubs.values()).filter(Boolean).length,
+    playersTotal: players.size,
+    playersWithPhoto: Array.from(players.values()).filter(Boolean).length,
+    cachedCrestsCount: Object.keys(state.teamCrestCache || {}).length,
+    cachedPlayerPhotosCount: Object.keys(state.playerPhotoCache || {}).length,
+  };
+}
+
 async function fetchTeamCrestFromApiFootball(
   teamName: string,
   afProvider: ProviderConfig,
@@ -5836,14 +6876,10 @@ async function fetchTeamCrestFromApiFootball(
     if (!resp.ok) return null;
     const json = await resp.json();
     const list: any[] = Array.isArray(json?.response) ? json.response : [];
-    const normTarget = normalizeTeamName(teamName);
-    const exact =
-      list.find((item) => normalizeTeamName(String(item?.team?.name || '')) === normTarget) ||
-      list[0];
-    const logo = safeCrestHttpsUrl(exact?.team?.logo);
-    if (logo) {
-      cacheTeamCrest(state, teamName, logo, true);
-      return logo;
+    const verified = selectVerifiedApiTeamMatch(teamName, list);
+    if (verified?.logo) {
+      cacheTeamCrest(state, teamName, verified.logo, true);
+      return verified.logo;
     }
     return null;
   } catch {
@@ -5854,7 +6890,7 @@ async function fetchTeamCrestFromApiFootball(
 async function hydrateCrestsWithApiFootball(
   state: ServerState,
   secrets: ServerSecrets,
-  maxLookups = 10,
+  maxLookups = 12,
   quotaLedger?: ApiFootballQuotaLedger
 ): Promise<number> {
   if (crestHydrationRunning) return 0;
@@ -5863,28 +6899,89 @@ async function hydrateCrestsWithApiFootball(
     const afProvider = state.providers.find((p) => p.providerType === 'API_FOOTBALL' && p.enabled);
     const afKey = afProvider ? getProviderSecretKey(afProvider, secrets) : null;
 
-    const missingTeams: string[] = [];
-    const seenNorm = new Set<string>();
-
-    // Scan active & verified predictions first so public UI gets crests immediately
-    for (const p of state.predictions) {
-      if (p.verificationStatus !== 'VERIFIED') continue;
-      for (const team of [p.homeTeam, p.awayTeam]) {
-        const norm = normalizeTeamName(team);
-        if (!norm || seenNorm.has(norm)) continue;
-        seenNorm.add(norm);
-        if (!getCachedTeamCrest(state, team)) {
-          missingTeams.push(team);
-        }
+    // Tier 1 (Zero Quota): harvest real team crests & player portraits from already-loaded FotMob caches
+    for (const cachedLeague of fotmobLeagueCache.values()) {
+      for (const m of cachedLeague.data.matches) {
+        const hc = buildFotMobTeamCrestUrl(m.homeTeamId);
+        const ac = buildFotMobTeamCrestUrl(m.awayTeamId);
+        if (hc) cacheTeamCrest(state, m.homeTeam, hc);
+        if (ac) cacheTeamCrest(state, m.awayTeam, ac);
+      }
+      for (const s of cachedLeague.data.standings) {
+        const sc = buildFotMobTeamCrestUrl(s.teamId);
+        if (sc) cacheTeamCrest(state, s.teamName, sc);
+      }
+      for (const ldr of cachedLeague.data.playerLeaders) {
+        const pp = buildFotMobPlayerPhotoUrl(ldr.playerId);
+        if (pp) cachePlayerPhoto(state, ldr.playerName, ldr.teamName, pp);
+      }
+    }
+    for (const cachedMatch of fotmobMatchCache.values()) {
+      const hc = buildFotMobTeamCrestUrl(cachedMatch.data.homeTeamId);
+      const ac = buildFotMobTeamCrestUrl(cachedMatch.data.awayTeamId);
+      if (hc) cacheTeamCrest(state, cachedMatch.data.homeTeam, hc);
+      if (ac) cacheTeamCrest(state, cachedMatch.data.awayTeam, ac);
+      for (const sp of cachedMatch.data.homeStarters) {
+        const pp = buildFotMobPlayerPhotoUrl(sp.id);
+        if (pp) cachePlayerPhoto(state, sp.name, cachedMatch.data.homeTeam, pp);
+      }
+      for (const sp of cachedMatch.data.awayStarters) {
+        const pp = buildFotMobPlayerPhotoUrl(sp.id);
+        if (pp) cachePlayerPhoto(state, sp.name, cachedMatch.data.awayTeam, pp);
+      }
+      for (const pr of cachedMatch.data.playerRows) {
+        const pp = buildFotMobPlayerPhotoUrl(pr.playerId);
+        if (pp) cachePlayerPhoto(state, pr.name, pr.teamName, pp);
       }
     }
 
+    // Tier 2 (Zero Quota): direct API-Football CDN from stored numeric team/player IDs
+    for (const fx of state.fixtures) {
+      if (fx.homeTeamId && fx.source === 'API-Football') {
+        const hc = buildApiFootballTeamCrestUrl(fx.homeTeamId);
+        if (hc) cacheTeamCrest(state, fx.homeTeam, hc);
+      }
+      if (fx.awayTeamId && fx.source === 'API-Football') {
+        const ac = buildApiFootballTeamCrestUrl(fx.awayTeamId);
+        if (ac) cacheTeamCrest(state, fx.awayTeam, ac);
+      }
+      if (fx.homeCrestUrl) cacheTeamCrest(state, fx.homeTeam, fx.homeCrestUrl);
+      if (fx.awayCrestUrl) cacheTeamCrest(state, fx.awayTeam, fx.awayCrestUrl);
+    }
+
+    // Collect missing clubs across ALL 5 markets (Goals, Cards, Score/Assist, 2+ SoT)
+    const missingTeams: string[] = [];
+    const seenNorm = new Set<string>();
+    const considerTeam = (team: string) => {
+      const norm = normalizeTeamName(team);
+      if (!norm || seenNorm.has(norm)) return;
+      seenNorm.add(norm);
+      if (!getCachedTeamCrest(state, team)) missingTeams.push(team);
+    };
+
+    for (const p of state.predictions) {
+      if (p.verificationStatus !== 'VERIFIED') continue;
+      considerTeam(p.homeTeam);
+      considerTeam(p.awayTeam);
+    }
+    for (const c of state.cardPredictions ?? []) {
+      if (c.verificationStatus !== 'VERIFIED' || c.lineupStatus === 'SUPERSEDED') continue;
+      considerTeam(c.homeTeam);
+      considerTeam(c.awayTeam);
+    }
+    for (const a of state.attackerPredictions ?? []) {
+      if (a.verificationStatus !== 'VERIFIED' || a.lineupStatus === 'SUPERSEDED') continue;
+      considerTeam(a.homeTeam);
+      considerTeam(a.awayTeam);
+    }
+
+    // Tier 3 (Smart-Budgeted): strict API-Football /teams?search= keeping player reserve untouched
     let fetched = 0;
     const afRemainingForCrests = getRemainingQuota(state, 'api_football');
     if (afProvider && afKey && afRemainingForCrests > 20) {
       const crestLookups = quotaLedger
         ? Math.min(maxLookups, Math.max(0, quotaLedger.crestBudget - quotaLedger.crestSpent))
-        : Math.min(maxLookups, Math.max(0, afRemainingForCrests - 34));
+        : Math.min(maxLookups, Math.max(0, afRemainingForCrests - 20));
       for (const team of missingTeams.slice(0, crestLookups)) {
         if (quotaLedger && !canSpendCrest(quotaLedger, getRemainingQuota(state, 'api_football'))) break;
         const logo = await fetchTeamCrestFromApiFootball(team, afProvider, afKey, state);
@@ -5893,6 +6990,7 @@ async function hydrateCrestsWithApiFootball(
       }
     }
 
+    // Propagate real verified crests & player portraits across ALL 5 markets + fixtures
     let updated = 0;
     for (const fx of state.fixtures) {
       const h = fx.homeCrestUrl || getCachedTeamCrest(state, fx.homeTeam);
@@ -5909,6 +7007,34 @@ async function hydrateCrestsWithApiFootball(
       if (h !== p.homeCrestUrl || a !== p.awayCrestUrl) {
         p.homeCrestUrl = h;
         p.awayCrestUrl = a;
+        updated++;
+      }
+    }
+    for (const c of state.cardPredictions ?? []) {
+      const h = c.homeCrestUrl || getCachedTeamCrest(state, c.homeTeam);
+      const a = c.awayCrestUrl || getCachedTeamCrest(state, c.awayTeam);
+      const ph =
+        c.playerPhotoUrl ||
+        getCachedPlayerPhoto(state, c.playerName, c.playerTeam) ||
+        buildApiFootballPlayerPhotoUrl(c.apiPlayerId);
+      if (h !== c.homeCrestUrl || a !== c.awayCrestUrl || ph !== c.playerPhotoUrl) {
+        c.homeCrestUrl = h;
+        c.awayCrestUrl = a;
+        c.playerPhotoUrl = ph;
+        updated++;
+      }
+    }
+    for (const aPick of state.attackerPredictions ?? []) {
+      const h = aPick.homeCrestUrl || getCachedTeamCrest(state, aPick.homeTeam);
+      const a = aPick.awayCrestUrl || getCachedTeamCrest(state, aPick.awayTeam);
+      const ph =
+        aPick.playerPhotoUrl ||
+        getCachedPlayerPhoto(state, aPick.playerName, aPick.playerTeam) ||
+        buildApiFootballPlayerPhotoUrl(aPick.apiPlayerId);
+      if (h !== aPick.homeCrestUrl || a !== aPick.awayCrestUrl || ph !== aPick.playerPhotoUrl) {
+        aPick.homeCrestUrl = h;
+        aPick.awayCrestUrl = a;
+        aPick.playerPhotoUrl = ph;
         updated++;
       }
     }
@@ -6120,7 +7246,9 @@ function computeWinningOnlyThreshold(
     };
   }
 
-  // Recency-weighted mean strictly over WINNING games using each pick's model probability
+  // Recency-weighted mean strictly over WINNING games using each pick's model probability.
+  // Guardrail clamp [0.48, 0.58] stops a few early high-prob wins from choking the whole daily slate,
+  // while still respecting any manual owner override set above 0.58.
   let weightedSum = 0;
   let weightTotal = 0;
   wins.forEach((win, idx) => {
@@ -6129,7 +7257,8 @@ function computeWinningOnlyThreshold(
     weightTotal += weight;
   });
   const rawAvg = weightedSum / Math.max(0.0001, weightTotal);
-  const clamped = Math.min(0.8, Math.max(0.45, Math.round(rawAvg * 100) / 100));
+  const autoUpper = fallbackThreshold > 0.58 ? fallbackThreshold : 0.58;
+  const clamped = Math.min(autoUpper, Math.max(0.48, Math.round(rawAvg * 100) / 100));
   const changed = Math.abs(clamped - fallbackThreshold) >= 0.01;
   return {
     nextThreshold: clamped,
@@ -7054,17 +8183,25 @@ async function runDailyFunnel(
   secrets: ServerSecrets
 ): Promise<{
   fetchedFixtures: number;
+  flashscoreFixtures: number;
   shortlistedCount: number;
   verifiedCount: number;
   rejectedCount: number;
+  cardVerifiedCount: number;
+  attackerVerifiedCount: number;
+  shotsVerifiedCount: number;
   combinationsBuilt: number;
 }> {
   if (pipelineRunning) {
     return {
       fetchedFixtures: 0,
+      flashscoreFixtures: 0,
       shortlistedCount: 0,
       verifiedCount: 0,
       rejectedCount: 0,
+      cardVerifiedCount: 0,
+      attackerVerifiedCount: 0,
+      shotsVerifiedCount: 0,
       combinationsBuilt: 0,
     };
   }
@@ -7105,6 +8242,81 @@ async function runDailyFunnel(
       if (afFixtures.length > 0) afProvider.status = 'CONNECTED';
     }
 
+    // 1b. Zero-quota Flashscore.mobi global harvester (direct mobile HTML + Tavily fallback + real standings tables)
+    const fsFixtures = await fetchFromFlashscoreMobi(state, secrets, {
+      includeYesterday: true,
+      includeToday: true,
+      includeTomorrow: true,
+      maxStandingsTables: 24,
+    }).catch(() => [] as FootballFixture[]);
+    if (fsFixtures.length > 0) {
+      incomingFixtures = fuseFixturesWithStatsAndOdds(incomingFixtures, fsFixtures);
+    }
+
+    // 1b-ii. Zero-quota FotMob public SSR league warmup & fixture linking (polite, circuit-breaker guarded)
+    fotmobCircuitBreaker.syncDate(todayUtc3);
+    fotmobCircuitBreaker.setPaused(state.fotmobEnabled === false);
+    if (fotmobCircuitBreaker.canAttempt()) {
+      const seenLeagueIds = new Set<number>();
+      const candidateEntries: FotMobLeagueSeed[] = [];
+      for (const fx of [...state.fixtures, ...incomingFixtures]) {
+        const entry = resolveFotMobLeagueEntry(fx.competition);
+        if (!entry || seenLeagueIds.has(entry.id)) continue;
+        seenLeagueIds.add(entry.id);
+        candidateEntries.push(entry);
+      }
+      candidateEntries.sort((a, b) => a.priority - b.priority);
+      for (const entry of candidateEntries.slice(0, 6)) {
+        if (!fotmobCircuitBreaker.canAttempt()) break;
+        const leagueData = await fetchFotMobLeagueCached(entry, todayUtc3);
+        if (!leagueData) continue;
+        // Cache real zero-quota FotMob club crests & player leader portraits immediately
+        for (const m of leagueData.matches) {
+          const hc = buildFotMobTeamCrestUrl(m.homeTeamId);
+          const ac = buildFotMobTeamCrestUrl(m.awayTeamId);
+          if (hc) cacheTeamCrest(state, m.homeTeam, hc);
+          if (ac) cacheTeamCrest(state, m.awayTeam, ac);
+        }
+        for (const s of leagueData.standings) {
+          const sc = buildFotMobTeamCrestUrl(s.teamId);
+          if (sc) cacheTeamCrest(state, s.teamName, sc);
+        }
+        for (const ldr of leagueData.playerLeaders) {
+          const pp = buildFotMobPlayerPhotoUrl(ldr.playerId);
+          if (pp) cachePlayerPhoto(state, ldr.playerName, ldr.teamName, pp);
+        }
+        for (const fx of incomingFixtures) {
+          const matchEntry = resolveFotMobLeagueEntry(fx.competition);
+          if (!matchEntry || matchEntry.id !== entry.id) continue;
+          const fxMs = fx.kickoffEpochMs || parseIsoEpochOrZero(fx.kickoffIso);
+          const matched = leagueData.matches.find((m) => {
+            if (!teamsEquivalent(m.homeTeam, fx.homeTeam) || !teamsEquivalent(m.awayTeam, fx.awayTeam)) return false;
+            const mMs = m.utcTime ? parseIsoEpochOrZero(m.utcTime) : 0;
+            return fxMs === 0 || mMs === 0 || Math.abs(mMs - fxMs) <= 36 * 3_600_000;
+          });
+          if (matched) {
+            fx.fotmobMatchId = matched.matchId;
+            fx.homeCrestUrl = fx.homeCrestUrl || buildFotMobTeamCrestUrl(matched.homeTeamId);
+            fx.awayCrestUrl = fx.awayCrestUrl || buildFotMobTeamCrestUrl(matched.awayTeamId);
+          }
+          // Upgrade missing standings from FotMob SSR table when available
+          if (leagueData.standings.length >= 4 && (!fx.sampleSizeMatches || fx.sampleSizeMatches < 2)) {
+            const hs = leagueData.standings.find((r) => teamsEquivalent(r.teamName, fx.homeTeam));
+            const as = leagueData.standings.find((r) => teamsEquivalent(r.teamName, fx.awayTeam));
+            if (hs && as && hs.played >= 2 && as.played >= 2) {
+              fx.homeAvgGoalsScored = Number((hs.scored / hs.played).toFixed(2));
+              fx.homeAvgGoalsConceded = Number((hs.conceded / hs.played).toFixed(2));
+              fx.awayAvgGoalsScored = Number((as.scored / as.played).toFixed(2));
+              fx.awayAvgGoalsConceded = Number((as.conceded / as.played).toFixed(2));
+              if (leagueData.leagueAvgGoals) fx.leagueAvgGoals = leagueData.leagueAvgGoals;
+              fx.sampleSizeMatches = Math.min(hs.played, as.played);
+              fx.statsBasis = 'LEAGUE_STANDINGS';
+            }
+          }
+        }
+      }
+    }
+
     lastFetchHadFixtures = incomingFixtures.length > 0;
     state.fixtures = fuseFixturesWithStatsAndOdds([], fuseFixturesWithStatsAndOdds(state.fixtures, incomingFixtures));
 
@@ -7112,31 +8324,52 @@ async function runDailyFunnel(
     const nowMs = Date.now();
     for (const fx of state.fixtures) {
       const tierInfo = classifyCompetitionTier(fx.competition);
-      fx.competitionTier = fx.competitionTier ?? tierInfo.tier;
+      fx.competitionTier = tierInfo.tier;
       fx.kickoffWindow = classifyKickoffWindow(fx.kickoffIso, todayUtc3);
       fx.coordinatorBatchId = runId;
-      if (!fx.statsBasis) {
-        if (fx.sampleSizeMatches >= 2) fx.statsBasis = 'LEAGUE_STANDINGS';
-        else if (fx.matchStatus === 'SCHEDULED' && fx.competitionTier <= 4) {
-          const localH = deriveTeamFormStatsFromFixtures(fx.homeTeam, state.fixtures);
-          const localA = deriveTeamFormStatsFromFixtures(fx.awayTeam, state.fixtures);
-          if (localH && localA) {
-            fx.homeAvgGoalsScored = localH.homeScoredAvg;
-            fx.homeAvgGoalsConceded = localH.homeConcededAvg;
-            fx.awayAvgGoalsScored = localA.awayScoredAvg;
-            fx.awayAvgGoalsConceded = localA.awayConcededAvg;
-            fx.sampleSizeMatches = Math.min(localH.totalPlayed, localA.totalPlayed);
-            fx.homeForm = fx.homeForm || localH.form;
-            fx.awayForm = fx.awayForm || localA.form;
-            fx.statsBasis = 'RECENT_FORM';
+
+      const hasPositiveRates =
+        fx.homeAvgGoalsScored > 0 &&
+        fx.awayAvgGoalsScored > 0 &&
+        fx.homeAvgGoalsConceded > 0 &&
+        fx.awayAvgGoalsConceded > 0;
+      const needsStatsUpgrade =
+        !fx.statsBasis ||
+        fx.statsBasis === 'NONE' ||
+        (fx.sampleSizeMatches < 2 && !hasPositiveRates);
+
+      if (needsStatsUpgrade) {
+        if (fx.sampleSizeMatches >= 2 && hasPositiveRates) {
+          fx.statsBasis = 'LEAGUE_STANDINGS';
+        } else if (fx.matchStatus === 'SCHEDULED' && fx.competitionTier <= 4) {
+          const crossH = lookupTeamStatsAcrossCache(fx.homeTeam);
+          const crossA = lookupTeamStatsAcrossCache(fx.awayTeam);
+          if (crossH && crossA) {
+            fx.homeAvgGoalsScored = crossH.stats.homeScoredAvg;
+            fx.homeAvgGoalsConceded = crossH.stats.homeConcededAvg;
+            fx.awayAvgGoalsScored = crossA.stats.awayScoredAvg;
+            fx.awayAvgGoalsConceded = crossA.stats.awayConcededAvg;
+            fx.leagueAvgGoals = crossH.leagueAvgGoals ?? crossA.leagueAvgGoals ?? fx.leagueAvgGoals ?? 2.65;
+            fx.sampleSizeMatches = Math.min(crossH.stats.totalPlayed, crossA.stats.totalPlayed);
+            fx.homeForm = fx.homeForm || crossH.stats.form;
+            fx.awayForm = fx.awayForm || crossA.stats.form;
+            fx.statsBasis = 'CROSS_COMP_CACHE';
           } else {
-            const prior = getDefaultLeaguePrior(fx.competitionTier);
-            fx.homeAvgGoalsScored = prior.homeAvgGoalsScored;
-            fx.homeAvgGoalsConceded = prior.homeAvgGoalsConceded;
-            fx.awayAvgGoalsScored = prior.awayAvgGoalsScored;
-            fx.awayAvgGoalsConceded = prior.awayAvgGoalsConceded;
-            fx.leagueAvgGoals = prior.leagueAvgGoals;
-            fx.statsBasis = 'LEAGUE_PRIOR_WITH_NEWS';
+            const localH = deriveTeamFormStatsFromFixtures(fx.homeTeam, state.fixtures);
+            const localA = deriveTeamFormStatsFromFixtures(fx.awayTeam, state.fixtures);
+            if (localH && localA) {
+              fx.homeAvgGoalsScored = localH.homeScoredAvg;
+              fx.homeAvgGoalsConceded = localH.homeConcededAvg;
+              fx.awayAvgGoalsScored = localA.awayScoredAvg;
+              fx.awayAvgGoalsConceded = localA.awayConcededAvg;
+              fx.sampleSizeMatches = Math.min(localH.totalPlayed, localA.totalPlayed);
+              fx.homeForm = fx.homeForm || localH.form;
+              fx.awayForm = fx.awayForm || localA.form;
+              fx.statsBasis = 'RECENT_FORM';
+            } else {
+              // Strict real-data policy: never fabricate team goal averages
+              fx.statsBasis = 'NONE';
+            }
           }
         } else {
           fx.statsBasis = 'NONE';
@@ -7144,15 +8377,83 @@ async function runDailyFunnel(
       }
     }
 
+    // 1c. Zero-quota Flashscore.mobi H2H/recent-form enrichment for TODAY's T1–T4 matches still lacking standings
+    let h2hEnrichedCount = 0;
+    const h2hTargets = state.fixtures
+      .filter(
+        (f) =>
+          f.matchStatus === 'SCHEDULED' &&
+          Boolean(f.flashscoreMatchId) &&
+          (f.competitionTier ?? 4) <= 4 &&
+          f.kickoffWindow !== 'HORIZON' &&
+          f.statsBasis !== 'LEAGUE_STANDINGS' &&
+          f.statsBasis !== 'CROSS_COMP_CACHE' &&
+          f.statsBasis !== 'RECENT_FORM'
+      )
+      .slice(0, 16);
+
+    for (let i = 0; i < h2hTargets.length; i += 4) {
+      const batch = h2hTargets.slice(i, i + 4);
+      await Promise.all(
+        batch.map(async (fx) => {
+          const parsed = await fetchFlashscoreH2hCached(
+            fx.flashscoreMatchId!,
+            fx.homeTeam,
+            fx.awayTeam,
+            todayUtc3
+          );
+          if (!parsed) return;
+          if (parsed.h2hSummary) fx.h2hSummary = parsed.h2hSummary;
+          if (parsed.homeForm && parsed.awayForm) {
+            fx.homeAvgGoalsScored = Math.max(0.25, parsed.homeForm.avgScored);
+            fx.homeAvgGoalsConceded = Math.max(0.25, parsed.homeForm.avgConceded);
+            fx.awayAvgGoalsScored = Math.max(0.25, parsed.awayForm.avgScored);
+            fx.awayAvgGoalsConceded = Math.max(0.25, parsed.awayForm.avgConceded);
+            fx.homeForm = parsed.homeForm.form;
+            fx.awayForm = parsed.awayForm.form;
+            fx.sampleSizeMatches = Math.min(parsed.homeForm.played, parsed.awayForm.played);
+            fx.statsBasis = 'RECENT_FORM';
+            h2hEnrichedCount++;
+          } else if (parsed.h2hSummary) {
+            h2hEnrichedCount++;
+          }
+        })
+      );
+    }
+
     // 2. Statistical Dixon-Coles Poisson scoring on ALL upcoming scheduled fixtures with a valid labeled basis
-    const scheduledToday = state.fixtures.filter(
-      (f) =>
-        f.matchStatus === 'SCHEDULED' &&
-        (f.kickoffEpochMs === 0 || f.kickoffEpochMs > nowMs - 15 * 60_000) &&
-        (f.sampleSizeMatches >= 2 ||
-          f.statsBasis === 'RECENT_FORM' ||
-          f.statsBasis === 'LEAGUE_PRIOR_WITH_NEWS')
-    );
+    const funnelDropoffs: CoordinatorFunnelDropoffs = {
+      skippedNonScheduled: 0,
+      skippedTier5: 0,
+      skippedMissingStats: 0,
+      belowThreshold: 0,
+      outsideOddsBand: 0,
+      rejectedEdge: 0,
+      rejectedCritics: 0,
+    };
+
+    const scheduledToday: FootballFixture[] = [];
+    for (const f of state.fixtures) {
+      if (f.matchStatus !== 'SCHEDULED' || (f.kickoffEpochMs > 0 && f.kickoffEpochMs <= nowMs - 15 * 60_000)) {
+        funnelDropoffs.skippedNonScheduled++;
+        continue;
+      }
+      if ((f.competitionTier ?? 4) === 5 && f.sampleSizeMatches < 2) {
+        funnelDropoffs.skippedTier5++;
+        continue;
+      }
+      const validBasis =
+        f.sampleSizeMatches >= 2 ||
+        f.statsBasis === 'CROSS_COMP_CACHE' ||
+        f.statsBasis === 'TEAM_STATS_API' ||
+        f.statsBasis === 'RECENT_FORM' ||
+        f.statsBasis === 'LEAGUE_PRIOR_WITH_NEWS';
+      if (!validBasis) {
+        funnelDropoffs.skippedMissingStats++;
+        continue;
+      }
+      scheduledToday.push(f);
+    }
 
     const rawCandidates: MatchPrediction[] = [];
     for (const fx of scheduledToday) {
@@ -7162,13 +8463,20 @@ async function runDailyFunnel(
         state.settings.bttsThreshold,
         state.settings.activeModelVersion
       );
+      if (cands.length === 0) {
+        funnelDropoffs.belowThreshold++;
+      }
       rawCandidates.push(...cands);
     }
 
     // Confirmed 1 & 2 distribution: guarantee Kickoff Windows + Competition Tiers, then fill by highest confidence
-    const inBandCandidates = rawCandidates.filter(
-      (c) => c.verificationStatus !== 'REJECTED' && isWithinOddsBand(c.decimalOdds)
-    );
+    const inBandCandidates = rawCandidates.filter((c) => {
+      if (c.verificationStatus === 'REJECTED' || !isWithinOddsBand(c.decimalOdds)) {
+        funnelDropoffs.outsideOddsBand++;
+        return false;
+      }
+      return true;
+    });
     const shortlisted = selectBalancedShortlist(inBandCandidates, {
       maxShortlist: 36,
       perWindowGuarantee: 4,
@@ -7213,9 +8521,12 @@ async function runDailyFunnel(
     const newTasks: AgentTaskRecord[] = [];
     let verifiedCount = 0;
     let rejectedCount = 0;
+    const MAX_LIVE_LLM_SHORTLIST = 12;
 
-    for (const cand of shortlisted) {
+    for (let candIdx = 0; candIdx < shortlisted.length; candIdx++) {
+      const cand = shortlisted[candIdx];
       if (verifiedCount >= 24) break;
+      const allowLiveLlm = candIdx < MAX_LIVE_LLM_SHORTLIST;
 
       const fx = state.fixtures.find((f) => f.id === cand.fixtureId);
       if (fx) {
@@ -7241,13 +8552,24 @@ async function runDailyFunnel(
         continue;
       }
 
-      // 4. Researcher + Tavily (shortlist only, cached)
+      // 4. Researcher + Unified Intelligence Hub (FotMob SSR -> Tavily Indexed -> Flashscore.mobi -> API-Football)
       const tavilyInfo = fx ? await fetchTavilyFixtureResearch(fx, state, secrets) : null;
-      const statSrc = `${fx?.source || cand.dataSource} (${fx?.sampleSizeMatches ?? 0} games)`;
-      const h2hSummary = tavilyInfo?.h2hSummary || cand.h2hSummary;
+      const intelBundle = fx
+        ? await buildUnifiedMatchIntelligence(fx, state, todayUtc3, tavilyInfo?.contextSnippet)
+        : null;
+      const statSrc = intelBundle && intelBundle.sourcesUsed.length > 0
+        ? intelBundle.sourcesUsed.join(' + ')
+        : `${fx?.source || cand.dataSource} (${fx?.sampleSizeMatches ?? 0} games)`;
+      const h2hSummary = intelBundle?.h2hSummary || tavilyInfo?.h2hSummary || cand.h2hSummary;
       const supportingClaims: SourcedClaim[] = [...(cand.supportingClaims || [])];
       const contradictingClaims: SourcedClaim[] = [...(cand.contradictingClaims || [])];
 
+      if (intelBundle && intelBundle.sourcesUsed.length > 0) {
+        supportingClaims.push({
+          claim: formatBundleContextForAgent(intelBundle, 'RESEARCHER').slice(0, 180),
+          source: `Intelligence Hub (${intelBundle.evidenceLevel})`,
+        });
+      }
       if (tavilyInfo && tavilyInfo.sources.length > 0) {
         supportingClaims.push({
           claim: tavilyInfo.contextSnippet.slice(0, 180),
@@ -7258,7 +8580,7 @@ async function runDailyFunnel(
       const isValueRange = cand.decimalOdds >= 1.7 && cand.decimalOdds <= 2.2;
       const impliedPct = ((1 / cand.decimalOdds) * 100).toFixed(1);
 
-      // 5. Specialist trust & value evaluation (with active post-mortem lessons injected)
+      // 5. Specialist trust & value evaluation (with active post-mortem lessons + unified hub briefing injected)
       const pmState = state.postMortem ?? buildDefaultPostMortemState();
       const winLessons =
         cand.market === 'OVER_2_5' ? pmState.over25WinSignals : pmState.bttsWinSignals;
@@ -7268,16 +8590,20 @@ async function runDailyFunnel(
         winLessons.length > 0 || lossLessons.length > 0
           ? ` Apply prior audit lessons — repeat wins: ${winLessons.slice(0, 2).join('; ') || 'none'}. Avoid traps: ${lossLessons.slice(0, 2).join('; ') || 'none'}.`
           : '';
+      const hubSpecBrief = intelBundle
+        ? ` Verified hub: ${formatBundleContextForAgent(intelBundle, cand.market === 'OVER_2_5' ? 'OVER_2_5' : 'BTTS')}.`
+        : '';
 
       const specAgent = cand.market === 'OVER_2_5' ? overSpec : bttsSpec;
       const specPrompt =
         `Provide 1 crisp analytical sentence evaluating ${cand.homeTeam} vs ${cand.awayTeam} ` +
         `${cand.market === 'OVER_2_5' ? 'Over 2.5 Goals' : 'BTTS Yes'} at odds ${cand.decimalOdds.toFixed(2)} (implied ${impliedPct}%). ` +
         `Use ONLY these facts: Dixon-Coles prob ${(cand.selectedProbability * 100).toFixed(1)}%, xG=${cand.expectedTotalGoals.toFixed(2)}, ` +
-        `edge=${(cand.edgeValue * 100).toFixed(1)}%, context: ${h2hSummary}.${lessonHint} Never say guaranteed or sure.`;
-      const specRes = specAgent.enabled
-        ? await runAgentWithFallback(specAgent, specPrompt, state, secrets)
-        : { text: '', modelUsed: 'Goal Tempo Index', usedFallback: false };
+        `edge=${(cand.edgeValue * 100).toFixed(1)}%, context: ${h2hSummary}.${hubSpecBrief}${lessonHint} Never say guaranteed or sure.`;
+      const specRes =
+        allowLiveLlm && specAgent.enabled
+          ? await runAgentWithFallback(specAgent, specPrompt, state, secrets)
+          : { text: '', modelUsed: 'Goal Tempo Index', usedFallback: false };
 
       if (specRes.text) {
         supportingClaims.push({
@@ -7309,16 +8635,19 @@ async function runDailyFunnel(
         ][i];
 
         const hasRealBookmakerLine = Boolean(cand.hasLiveBookmakerOdds);
+        const hubCriticBrief = intelBundle
+          ? ` Hub: ${formatBundleContextForAgent(intelBundle, 'CRITIC')}.`
+          : '';
         const criticPrompt =
           `Stress-test ${cand.homeTeam} vs ${cand.awayTeam} (${cand.market}) strictly on ${challengeAngle}. ` +
           `Stats: Model ${(cand.selectedProbability * 100).toFixed(1)}% vs ${hasRealBookmakerLine ? 'bookmaker' : 'fair model'} implied ${impliedPct}% (odds ${cand.decimalOdds.toFixed(2)}), ` +
-          `xG=${cand.expectedTotalGoals.toFixed(2)}${hasRealBookmakerLine ? `, market edge=${(cand.edgeValue * 100).toFixed(1)}%` : ''}.` +
+          `xG=${cand.expectedTotalGoals.toFixed(2)}${hasRealBookmakerLine ? `, market edge=${(cand.edgeValue * 100).toFixed(1)}%` : ''}.${hubCriticBrief}` +
           `${lossLessons.length > 0 ? ` Check against prior loss warning: ${lossLessons[0]}.` : ''} ` +
           `${isValueRange ? 'This is a 1.70+ value candidate: try to eliminate traps, OR output PASS if the statistical value is genuinely valid.' : ''} ` +
           `Start reply with PASS or CONCERN followed by 1 factual sentence. Never say guaranteed or sure.`;
 
         const cRes =
-          criticAgent.enabled && i < 4
+          allowLiveLlm && criticAgent.enabled && i < 3
             ? await runAgentWithFallback(criticAgent, criticPrompt, state, secrets)
             : { text: '', modelUsed: 'Statistical Stress-Test', usedFallback: true };
 
@@ -7366,8 +8695,13 @@ async function runDailyFunnel(
         passesPoissonValue &&
         meetsMinCritics;
 
-      if (isVerified) verifiedCount++;
-      else rejectedCount++;
+      if (isVerified) {
+        verifiedCount++;
+      } else {
+        rejectedCount++;
+        if (!passesEdgeCheck) funnelDropoffs.rejectedEdge++;
+        else if (!meetsMinCritics) funnelDropoffs.rejectedCritics++;
+      }
 
       const verdictText = sanitizePublicCopy(
         isVerified
@@ -7474,6 +8808,7 @@ async function runDailyFunnel(
     }
 
     const providerErrors = [fdProvider?.lastError, afProvider?.lastError, playerPipelineRes.errorNote]
+      .map((s) => (typeof s === 'string' ? s.trim() : ''))
       .filter(Boolean)
       .join(' | ');
 
@@ -7490,11 +8825,24 @@ async function runDailyFunnel(
     const verifiedGaCount = playerPipelineRes.attackerRecords.filter(
       (a) => a.marketType === 'SCORE_OR_ASSIST' && a.verificationStatus === 'VERIFIED'
     ).length;
+    const standingsTablesToday = Array.from(fsStandingsMemoryCache.values()).filter(
+      (v) => v.dateUtc3 === todayUtc3
+    ).length;
+    const lineupsEnrichedToday = Array.from(fsLineupsMemoryCache.values()).filter(
+      (v) => v.dateUtc3 === todayUtc3
+    ).length;
     state.coordinatorSummary = buildCoordinatorSlateSummary({
       runId,
       runIso: nowIso,
       todayUtc3,
       totalFetched: incomingFixtures.length,
+      flashscoreCount: fsFixtures.length,
+      fotmobMatchedCount: state.fixtures.filter((f) => Boolean(f.fotmobMatchId)).length,
+      standingsTablesLoaded: standingsTablesToday,
+      h2hEnrichedCount,
+      lineupsEnrichedCount: lineupsEnrichedToday,
+      over25ThresholdActive: state.settings.over25Threshold,
+      bttsThresholdActive: state.settings.bttsThreshold,
       scheduledCount: state.fixtures.filter((f) => f.matchStatus === 'SCHEDULED').length,
       scoredCount: scheduledToday.length,
       shortlistedCount: shortlisted.length,
@@ -7504,6 +8852,7 @@ async function runDailyFunnel(
       verifiedShots: verifiedSotCount,
       fixtures: state.fixtures,
       activeCompetitionsCount: activeComps.length,
+      funnelDropoffs,
       quotaLedger,
       apiFootballRemaining: getRemainingQuota(state, 'api_football'),
     });
@@ -7531,9 +8880,13 @@ async function runDailyFunnel(
 
     return {
       fetchedFixtures: incomingFixtures.length,
+      flashscoreFixtures: fsFixtures.length,
       shortlistedCount: shortlisted.length,
       verifiedCount,
       rejectedCount,
+      cardVerifiedCount: playerPipelineRes.cardVerifiedCount,
+      attackerVerifiedCount: verifiedGaCount,
+      shotsVerifiedCount: verifiedSotCount,
       combinationsBuilt: specialCombinations.length,
     };
   } finally {
@@ -7586,6 +8939,17 @@ async function runSettlementPass(state: ServerState, secrets: ServerSecrets) {
             includeStandings: false,
           })
         );
+      }
+    }
+    if (pendingDates.size > 0) {
+      const fsSettleFixtures = await fetchFromFlashscoreMobi(state, secrets, {
+        includeYesterday: true,
+        includeToday: true,
+        includeTomorrow: false,
+        maxStandingsTables: 0,
+      }).catch(() => [] as FootballFixture[]);
+      if (fsSettleFixtures.length > 0) {
+        incomingFixtures = fuseFixturesWithStatsAndOdds(incomingFixtures, fsSettleFixtures);
       }
     }
     if (incomingFixtures.length > 0) {
@@ -7808,6 +9172,8 @@ function triggerSettlementIfDue(state: ServerState, secrets: ServerSecrets) {
 async function startServer() {
   const secrets = loadSecrets();
   const state = loadState(secrets);
+  fotmobCircuitBreaker.syncDate(getTodayDateUtc3());
+  fotmobCircuitBreaker.setPaused(state.fotmobEnabled === false);
   if (!cloudHydrationAttemptedOnBoot) {
     await hydrateStateFromPublicFirestore(state).catch(() => null);
   }
@@ -7903,16 +9269,17 @@ async function startServer() {
 
   // ---------------- PUBLIC ENDPOINTS (Zero Auth, Zero Secrets) ----------------
   const COMPETITION_EMBLEM_URLS: Record<string, string[]> = {
-    PL: ['https://media.api-sports.io/football/leagues/39.png', 'https://crests.football-data.org/PL.png'],
-    PD: ['https://media.api-sports.io/football/leagues/140.png', 'https://crests.football-data.org/PD.png'],
-    BL1: ['https://media.api-sports.io/football/leagues/78.png', 'https://crests.football-data.org/BL1.png'],
-    SA: ['https://media.api-sports.io/football/leagues/135.png', 'https://crests.football-data.org/SA.png'],
-    FL1: ['https://media.api-sports.io/football/leagues/61.png', 'https://crests.football-data.org/FL1.png'],
-    CL: ['https://media.api-sports.io/football/leagues/2.png', 'https://crests.football-data.org/CL.png'],
-    DED: ['https://media.api-sports.io/football/leagues/88.png', 'https://crests.football-data.org/ED.png'],
-    PPL: ['https://media.api-sports.io/football/leagues/94.png', 'https://crests.football-data.org/PPL.png'],
-    ELC: ['https://media.api-sports.io/football/leagues/40.png', 'https://crests.football-data.org/ELC.png'],
-    BSA: ['https://media.api-sports.io/football/leagues/71.png', 'https://crests.football-data.org/bsa.png'],
+    PL: ['https://media.api-sports.io/football/leagues/39.png', buildFotMobLeagueLogoUrl(47)!, 'https://crests.football-data.org/PL.png'],
+    PD: ['https://media.api-sports.io/football/leagues/140.png', buildFotMobLeagueLogoUrl(87)!, 'https://crests.football-data.org/PD.png'],
+    BL1: ['https://media.api-sports.io/football/leagues/78.png', buildFotMobLeagueLogoUrl(54)!, 'https://crests.football-data.org/BL1.png'],
+    SA: ['https://media.api-sports.io/football/leagues/135.png', buildFotMobLeagueLogoUrl(55)!, 'https://crests.football-data.org/SA.png'],
+    FL1: ['https://media.api-sports.io/football/leagues/61.png', buildFotMobLeagueLogoUrl(53)!, 'https://crests.football-data.org/FL1.png'],
+    CL: ['https://media.api-sports.io/football/leagues/2.png', buildFotMobLeagueLogoUrl(42)!, 'https://crests.football-data.org/CL.png'],
+    EL: ['https://media.api-sports.io/football/leagues/3.png', buildFotMobLeagueLogoUrl(73)!],
+    DED: ['https://media.api-sports.io/football/leagues/88.png', buildFotMobLeagueLogoUrl(57)!, 'https://crests.football-data.org/ED.png'],
+    PPL: ['https://media.api-sports.io/football/leagues/94.png', buildFotMobLeagueLogoUrl(61)!, 'https://crests.football-data.org/PPL.png'],
+    ELC: ['https://media.api-sports.io/football/leagues/40.png', buildFotMobLeagueLogoUrl(48)!, 'https://crests.football-data.org/ELC.png'],
+    BSA: ['https://media.api-sports.io/football/leagues/71.png', buildFotMobLeagueLogoUrl(268)!, 'https://crests.football-data.org/bsa.png'],
     EC: ['https://media.api-sports.io/football/leagues/4.png', 'https://crests.football-data.org/ec.png'],
     WC: ['https://media.api-sports.io/football/leagues/1.png', 'https://crests.football-data.org/qatar.png'],
   };
@@ -7961,14 +9328,8 @@ async function startServer() {
       }
     }
 
-    const fallbackSvg = Buffer.from(
-      `<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128"><rect width="128" height="128" rx="28" fill="#0f172a"/><circle cx="64" cy="64" r="50" fill="none" stroke="#3b82f6" stroke-width="6"/><text x="64" y="72" font-family="sans-serif" font-weight="800" font-size="34" fill="#f8fafc" text-anchor="middle">${code}</text></svg>`,
-      'utf8'
-    );
-    res.setHeader('Content-Type', 'image/svg+xml');
-    res.setHeader('Cache-Control', 'public, max-age=3600');
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    return res.send(fallbackSvg);
+    // Strict real-asset policy: never generate fake SVG competition emblems
+    return res.status(404).end();
   });
 
   app.get('/api/public/dashboard', (req, res) => {
@@ -8082,7 +9443,11 @@ async function startServer() {
         playerName: c.playerName,
         playerTeam: c.playerTeam,
         position: c.position,
-        playerPhotoUrl: c.playerPhotoUrl ?? extractApiPlayerPhotoUrl({ id: c.apiPlayerId }) ?? null,
+        playerPhotoUrl:
+          c.playerPhotoUrl ??
+          getCachedPlayerPhoto(state, c.playerName, c.playerTeam) ??
+          extractApiPlayerPhotoUrl({ id: c.apiPlayerId }) ??
+          null,
         apiPlayerId: c.apiPlayerId ?? null,
         foulsAvg: typeof c.foulsAvg === 'number' ? c.foulsAvg : null,
         yellowCardsSeason: typeof c.yellowCardsSeason === 'number' ? c.yellowCardsSeason : null,
@@ -8144,7 +9509,11 @@ async function startServer() {
           a.marketType === 'SHOTS_ON_TARGET_2_PLUS'
             ? ('SHOTS_ON_TARGET_2_PLUS' as const)
             : ('SCORE_OR_ASSIST' as const),
-        playerPhotoUrl: a.playerPhotoUrl ?? extractApiPlayerPhotoUrl({ id: a.apiPlayerId }) ?? null,
+        playerPhotoUrl:
+          a.playerPhotoUrl ??
+          getCachedPlayerPhoto(state, a.playerName, a.playerTeam) ??
+          extractApiPlayerPhotoUrl({ id: a.apiPlayerId }) ??
+          null,
         apiPlayerId: a.apiPlayerId ?? null,
         shotsOnTargetAvg: typeof a.shotsOnTargetAvg === 'number' ? a.shotsOnTargetAvg : null,
         shotsTotalAvg: typeof a.shotsTotalAvg === 'number' ? a.shotsTotalAvg : null,
@@ -8651,10 +10020,39 @@ async function startServer() {
       postMortem: state.postMortem ?? buildDefaultPostMortemState(),
       storedProviderKeysCount: Object.keys(secrets.providerKeys || {}).length,
       coordinatorSummary: state.coordinatorSummary ?? null,
+      fotmobHealth: fotmobCircuitBreaker.toSummary(),
+      realAssetsSummary: computeRealAssetsSummary(state),
     };
   };
 
   app.get('/api/admin/state', requireAdmin, (_req, res) => {
+    res.json(buildAdminPayload());
+  });
+
+  app.post('/api/admin/assets/hydrate', requireAdmin, async (_req, res) => {
+    const before = computeRealAssetsSummary(state);
+    const crestsFetched = await hydrateCrestsWithApiFootball(state, secrets, 16);
+    const after = computeRealAssetsSummary(state);
+    res.json({
+      ...buildAdminPayload(),
+      assetHydrationResult: {
+        crestsFetched,
+        photosFetched: Math.max(0, after.playersWithPhoto - before.playersWithPhoto),
+        propagatedRecords: Math.max(0, after.clubsWithCrest - before.clubsWithCrest),
+      },
+    });
+  });
+
+  app.post('/api/admin/fotmob/reset-cooldown', requireAdmin, (_req, res) => {
+    fotmobCircuitBreaker.reset();
+    res.json(buildAdminPayload());
+  });
+
+  app.post('/api/admin/fotmob/toggle-enabled', requireAdmin, (req, res) => {
+    const enabled = Boolean(req.body?.enabled);
+    state.fotmobEnabled = enabled;
+    fotmobCircuitBreaker.setPaused(!enabled);
+    saveState(state);
     res.json(buildAdminPayload());
   });
 

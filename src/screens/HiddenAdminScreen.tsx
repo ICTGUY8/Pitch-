@@ -45,14 +45,17 @@ import {
   fetchAdminState,
   fetchPostMortemMemoryApi,
   fetchPublicDashboard,
+  hydrateAdminAssetsApi,
   hydrateServerFromCloudApi,
   importLedgerSnapshotApi,
   loginAdmin,
   logoutAdmin,
   mergePostMortemMemoryApi,
+  resetFotMobCooldownApi,
   restoreEncryptedVaultApi,
   saveProviderConfigApi,
   testProviderConnectionApi,
+  toggleFotMobEnabledApi,
   toggleModelInPoolApi,
   triggerAdminRunNowApi,
   triggerAdminSettleNowApi,
@@ -584,9 +587,12 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                 syncFromPayload(res);
                 const cloudSynced = await pushCurrentPublicToCloud();
                 const s = res.runSummary;
+                const cloudNote = cloudSynced
+                  ? ` Cloud sync: ${cloudSynced.predictionsSynced} new/updated picks${cloudSynced.skippedUnchanged ? ` (${cloudSynced.skippedUnchanged} already synced)` : ''}.`
+                  : '';
                 setBanner(
                   s
-                    ? `Pipeline completed: ${s.fetchedFixtures} fetched, ${s.shortlistedCount} shortlisted, ${s.verifiedCount} verified, ${s.combinationsBuilt} slips built.${cloudSynced ? ` Synced ${cloudSynced.predictionsSynced} picks to Firestore.` : ''}`
+                    ? `Pipeline completed: ${s.fetchedFixtures} fetched${s.flashscoreFixtures ? ` (${s.flashscoreFixtures} Flashscore.mobi)` : ''}, ${s.shortlistedCount} shortlisted, ${s.verifiedCount} goals, ${s.cardVerifiedCount ?? 0} cards, ${s.attackerVerifiedCount ?? 0} G/A, ${s.shotsVerifiedCount ?? 0} 2+ SoT, ${s.combinationsBuilt} slips built.${cloudNote}`
                     : 'Pipeline run finished.'
                 );
               } catch (err: unknown) {
@@ -1379,6 +1385,185 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               </div>
             </div>
           </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
+            <div className="rounded-2xl p-3 space-y-1" style={{ background: 'var(--surface-subtle)' }}>
+              <div className="font-bold text-[var(--text-primary)]">Flashscore.mobi Zero-Quota Telemetry</div>
+              <div className="font-mono-num text-[var(--text-secondary)]">
+                Matches: {adminData.coordinatorSummary.flashscoreCount ?? 0} · Standings: {adminData.coordinatorSummary.standingsTablesLoaded ?? 0} · H2H Form: {adminData.coordinatorSummary.h2hEnrichedCount ?? 0} · Lineups: {adminData.coordinatorSummary.lineupsEnrichedCount ?? 0}
+              </div>
+              {adminData.coordinatorSummary.over25ThresholdActive != null && (
+                <div className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                  Active thresholds — O2.5: {Math.round(adminData.coordinatorSummary.over25ThresholdActive * 100)}% · BTTS: {Math.round((adminData.coordinatorSummary.bttsThresholdActive ?? 0.52) * 100)}% (auto-tune max 58%)
+                </div>
+              )}
+            </div>
+            {adminData.coordinatorSummary.funnelDropoffs && (
+              <div className="rounded-2xl p-3 space-y-1" style={{ background: 'var(--surface-subtle)' }}>
+                <div className="font-bold text-[var(--text-primary)]">Funnel Drop-Off Diagnostics</div>
+                <div className="font-mono-num text-[var(--text-secondary)]">
+                  Status: {adminData.coordinatorSummary.funnelDropoffs.skippedNonScheduled} · T5: {adminData.coordinatorSummary.funnelDropoffs.skippedTier5} · No Stats: {adminData.coordinatorSummary.funnelDropoffs.skippedMissingStats} · &lt;Th: {adminData.coordinatorSummary.funnelDropoffs.belowThreshold}
+                </div>
+                <div className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                  Odds Band: {adminData.coordinatorSummary.funnelDropoffs.outsideOddsBand} · Edge Rej: {adminData.coordinatorSummary.funnelDropoffs.rejectedEdge} · Critic Rej: {adminData.coordinatorSummary.funnelDropoffs.rejectedCritics}
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Multi-Source Intelligence Hub & FotMob Circuit Breaker (Owner-Only) */}
+      {adminData?.fotmobHealth && (
+        <section className="pitch-glass-card rounded-3xl p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2 text-sm font-display font-bold text-[var(--text-primary)]">
+                <Shield className="w-4 h-4 text-[var(--accent)]" />
+                Multi-Source Intelligence Hub (FotMob &amp; Fallbacks)
+              </div>
+              <p className="text-[11px] text-[var(--text-muted)] mt-0.5 max-w-2xl">
+                Polite public FotMob SSR pages serve all 15 agents. If any human-verification gate or rate limit appears, it skips immediately without bypassing and falls back to Tavily indexed search, Flashscore.mobi, and API-Football.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className="px-2.5 py-1 rounded-full text-[10px] font-bold tracking-wide"
+                style={{
+                  background:
+                    adminData.fotmobHealth.status === 'ACTIVE'
+                      ? 'rgba(16,185,129,0.16)'
+                      : adminData.fotmobHealth.status === 'PAUSED'
+                        ? 'var(--surface-subtle)'
+                        : 'rgba(245,158,11,0.18)',
+                  color:
+                    adminData.fotmobHealth.status === 'ACTIVE'
+                      ? '#34d399'
+                      : adminData.fotmobHealth.status === 'PAUSED'
+                        ? 'var(--text-muted)'
+                        : '#fbbf24',
+                }}
+              >
+                {adminData.fotmobHealth.status === 'ACTIVE'
+                  ? 'FotMob Active'
+                  : adminData.fotmobHealth.status === 'PAUSED'
+                    ? 'FotMob Paused'
+                    : adminData.fotmobHealth.status === 'CHALLENGE_SKIPPED'
+                      ? `Challenge Skipped (${adminData.fotmobHealth.cooldownRemainingMinutes}m cooldown)`
+                      : `Cooldown (${adminData.fotmobHealth.cooldownRemainingMinutes}m)`}
+              </span>
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={async () => {
+                  setBusyAction('fotmob_toggle');
+                  try {
+                    const next = !adminData.fotmobHealth?.enabled;
+                    const res = await toggleFotMobEnabledApi(next);
+                    syncFromPayload(res);
+                    setBanner(next ? 'FotMob public SSR access resumed.' : 'FotMob paused; using Tavily, Flashscore.mobi, and API-Football.');
+                  } catch (err: unknown) {
+                    showError(err, 'Failed to toggle FotMob');
+                  } finally {
+                    setBusyAction(null);
+                  }
+                }}
+                className="px-3 py-1.5 rounded-xl text-[11px] font-semibold text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+                style={{ background: 'var(--surface-subtle)' }}
+              >
+                {adminData.fotmobHealth.enabled ? 'Pause FotMob' : 'Resume FotMob'}
+              </button>
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={async () => {
+                  setBusyAction('fotmob_reset');
+                  try {
+                    const res = await resetFotMobCooldownApi();
+                    syncFromPayload(res);
+                    setBanner('FotMob cooldown reset. Next run will perform a single cautious probe.');
+                  } catch (err: unknown) {
+                    showError(err, 'Failed to reset cooldown');
+                  } finally {
+                    setBusyAction(null);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-[11px] font-bold text-[var(--accent)] cursor-pointer disabled:opacity-50"
+                style={{ background: 'var(--accent-soft)' }}
+              >
+                <RotateCcw className="w-3 h-3" />
+                Reset Cooldown
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            {[
+              { label: 'League SSR', val: adminData.fotmobHealth.leaguePagesLoaded },
+              { label: 'Match SSR', val: adminData.fotmobHealth.matchPagesLoaded },
+              { label: 'Matched Fx', val: adminData.coordinatorSummary?.fotmobMatchedCount ?? 0 },
+              { label: 'Gates Skipped', val: adminData.fotmobHealth.challengesSkipped },
+              { label: 'Tavily Fallback', val: adminData.fotmobHealth.tavilyFallbacks },
+              { label: 'FS / AF Fallback', val: adminData.fotmobHealth.flashscoreFallbacks + adminData.fotmobHealth.apiFootballFallbacks },
+            ].map((item) => (
+              <div
+                key={item.label}
+                className="rounded-2xl p-3 text-center"
+                style={{ background: 'var(--surface-subtle)' }}
+              >
+                <div className="font-mono-num text-base font-extrabold text-[var(--text-primary)]">
+                  {item.val}
+                </div>
+                <div className="text-[10px] font-semibold text-[var(--text-muted)]">
+                  {item.label}
+                </div>
+              </div>
+            ))}
+          </div>
+          {adminData.fotmobHealth.lastFailureCode && (
+            <div className="text-[11px] font-mono-num text-[var(--text-muted)]">
+              Last gate/error signal: {adminData.fotmobHealth.lastFailureCode}
+            </div>
+          )}
+          {adminData.realAssetsSummary && (
+            <div
+              className="flex flex-wrap items-center justify-between gap-3 rounded-2xl p-3 text-[11px]"
+              style={{ background: 'var(--surface-subtle)' }}
+            >
+              <div className="space-y-0.5">
+                <div className="font-bold text-[var(--text-primary)]">
+                  Real Club Crests &amp; Player Portraits (Zero Generated Art)
+                </div>
+                <div className="font-mono-num text-[var(--text-secondary)]">
+                  Clubs: {adminData.realAssetsSummary.clubsWithCrest}/{adminData.realAssetsSummary.clubsTotal} · Players: {adminData.realAssetsSummary.playersWithPhoto}/{adminData.realAssetsSummary.playersTotal} · Permanent cache: {adminData.realAssetsSummary.cachedCrestsCount} crests / {adminData.realAssetsSummary.cachedPlayerPhotosCount} photos
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={async () => {
+                  setBusyAction('assets_hydrate');
+                  try {
+                    const res = await hydrateAdminAssetsApi();
+                    syncFromPayload(res);
+                    const r = res.assetHydrationResult;
+                    setBanner(
+                      `Real assets synced: +${r?.crestsFetched ?? 0} API-Football crests, +${r?.photosFetched ?? 0} player photos, ${r?.propagatedRecords ?? 0} clubs updated across all 5 markets.`
+                    );
+                  } catch (err: unknown) {
+                    showError(err, 'Failed to hydrate real assets');
+                  } finally {
+                    setBusyAction(null);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-bold text-[var(--accent)] cursor-pointer disabled:opacity-50"
+                style={{ background: 'var(--accent-soft)' }}
+              >
+                <RefreshCw className="w-3 h-3" />
+                {busyAction === 'assets_hydrate' ? 'Hydrating...' : 'Hydrate Missing Crests & Photos'}
+              </button>
+            </div>
+          )}
         </section>
       )}
 

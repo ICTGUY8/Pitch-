@@ -308,9 +308,13 @@ export async function triggerAdminRunNowApi(): Promise<
   AdminDashboardPayload & {
     runSummary?: {
       fetchedFixtures: number;
+      flashscoreFixtures?: number;
       shortlistedCount: number;
       verifiedCount: number;
       rejectedCount: number;
+      cardVerifiedCount?: number;
+      attackerVerifiedCount?: number;
+      shotsVerifiedCount?: number;
       combinationsBuilt: number;
     };
   }
@@ -325,9 +329,13 @@ export async function triggerAdminRunNowApi(): Promise<
   return (await resp.json()) as AdminDashboardPayload & {
     runSummary?: {
       fetchedFixtures: number;
+      flashscoreFixtures?: number;
       shortlistedCount: number;
       verifiedCount: number;
       rejectedCount: number;
+      cardVerifiedCount?: number;
+      attackerVerifiedCount?: number;
+      shotsVerifiedCount?: number;
       combinationsBuilt: number;
     };
   };
@@ -541,6 +549,51 @@ export async function importLedgerSnapshotApi(snapshot: unknown): Promise<
   if (resp.status === 401) storeSessionBearer(null);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) throw new Error(data?.error || 'Failed to import permanent ledger');
+  return data;
+}
+
+export async function resetFotMobCooldownApi(): Promise<AdminDashboardPayload> {
+  const resp = await fetch('/api/admin/fotmob/reset-cooldown', {
+    method: 'POST',
+    headers: adminHeaders(false),
+    credentials: 'include',
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Failed to reset FotMob cooldown');
+  return data as AdminDashboardPayload;
+}
+
+export async function toggleFotMobEnabledApi(enabled: boolean): Promise<AdminDashboardPayload> {
+  const resp = await fetch('/api/admin/fotmob/toggle-enabled', {
+    method: 'POST',
+    headers: adminHeaders(true),
+    credentials: 'include',
+    body: JSON.stringify({ enabled }),
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Failed to update FotMob source toggle');
+  return data as AdminDashboardPayload;
+}
+
+export async function hydrateAdminAssetsApi(): Promise<
+  AdminDashboardPayload & {
+    assetHydrationResult?: {
+      crestsFetched: number;
+      photosFetched: number;
+      propagatedRecords: number;
+    };
+  }
+> {
+  const resp = await fetch('/api/admin/assets/hydrate', {
+    method: 'POST',
+    headers: adminHeaders(false),
+    credentials: 'include',
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Failed to hydrate club crests and player photos');
   return data;
 }
 

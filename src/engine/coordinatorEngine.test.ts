@@ -195,18 +195,28 @@ describe('coordinatorEngine', () => {
     assert.equal(expandLeagueToOddsSportKey('UEFA Europa Conference League'), 'soccer_uefa_europa_conference_league');
   });
 
-  it('allows labeled RECENT_FORM and LEAGUE_PRIOR_WITH_NEWS fixtures to generate candidates transparently', () => {
+  it('rejects fabricated LEAGUE_PRIOR_WITH_NEWS fixtures while keeping real RECENT_FORM active', () => {
     const prior = getDefaultLeaguePrior(3);
-    const cupFx = makeFx({
+    const cupFxNoStats = makeFx({
       competition: 'Copa del Rey',
       sampleSizeMatches: 0,
       statsBasis: 'LEAGUE_PRIOR_WITH_NEWS',
       ...prior,
     });
-    const cands = buildCandidatePredictions(cupFx, 0.50, 0.48, 'v-test');
+    assert.deepEqual(buildCandidatePredictions(cupFxNoStats, 0.50, 0.48, 'v-test'), []);
+
+    const cupFxRealForm = makeFx({
+      competition: 'Copa del Rey',
+      sampleSizeMatches: 5,
+      statsBasis: 'RECENT_FORM',
+      homeAvgGoalsScored: 1.8,
+      homeAvgGoalsConceded: 1.1,
+      awayAvgGoalsScored: 1.4,
+      awayAvgGoalsConceded: 1.5,
+    });
+    const cands = buildCandidatePredictions(cupFxRealForm, 0.50, 0.48, 'v-test');
     assert.ok(cands.length >= 1);
-    assert.equal(cands[0].statsBasis, 'LEAGUE_PRIOR_WITH_NEWS');
-    assert.match(cands[0].contradictoryEvidence, /baseline goal tempo/i);
+    assert.equal(cands[0].statsBasis, 'RECENT_FORM');
   });
 
   it('builds dynamic active competition catalog preserving flagships and ordering active cups/minor leagues', () => {

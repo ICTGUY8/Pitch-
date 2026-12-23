@@ -176,13 +176,15 @@ export function prioritizeCombinationsUnlimitedSettled(
 }
 
 /**
- * Ensures fixtures referenced by any saved prediction or settled result are NEVER evicted
- * when newer unreferenced fixtures arrive.
+ * Ensures fixtures referenced by any saved prediction or settled result are NEVER evicted,
+ * and prioritizes Today (UTC+3) and Yesterday finished fixtures ahead of Tomorrow's horizon
+ * so high-volume future schedules never displace today's playable slate or settlement/form pool.
  */
 export function prioritizeFixturesForPersistence(
   fixtures: FootballFixture[],
   referencedFixtureIds: Set<string>,
-  maxUnreferenced = 350
+  maxUnreferenced = 500,
+  referenceNowMs = Date.now()
 ): FootballFixture[] {
   const byId = new Map<string, FootballFixture>();
   const rank = (status: string) =>
@@ -205,11 +207,33 @@ export function prioritizeFixturesForPersistence(
     }
   }
 
-  const all = Array.from(byId.values()).sort((a, b) =>
-    (b.kickoffIso || '').localeCompare(a.kickoffIso || '')
-  );
+  const utc3OffsetMs = 3 * 3_600_000;
+  const toUtc3Date = (ms: number) => new Date(ms + utc3OffsetMs).toISOString().slice(0, 10);
+  const todayUtc3 = toUtc3Date(referenceNowMs);
+  const yesterdayUtc3 = toUtc3Date(referenceNowMs - 86_400_000);
+
+  const retentionBucket = (fx: FootballFixture): number => {
+    const koMs = fx.kickoffEpochMs || Date.parse(fx.kickoffIso || '') || 0;
+    const fxDate = koMs > 0 ? toUtc3Date(koMs) : todayUtc3;
+    if (fxDate === todayUtc3) return 4; // Always keep Today's playable & live slate
+    if (fxDate === yesterdayUtc3 && fx.matchStatus === 'FINISHED') return 3; // Keep Yesterday FT for settlement & form
+    if (fxDate > todayUtc3) return 2; // Tomorrow / upcoming horizon
+    if (fx.matchStatus === 'FINISHED') return 1; // Older finished for form history
+    return 0;
+  };
+
+  const all = Array.from(byId.values());
   const referenced = all.filter((f) => referencedFixtureIds.has(f.id));
-  const unreferenced = all.filter((f) => !referencedFixtureIds.has(f.id)).slice(0, maxUnreferenced);
+  const unreferenced = all
+    .filter((f) => !referencedFixtureIds.has(f.id))
+    .sort((a, b) => {
+      const ba = retentionBucket(a);
+      const bb = retentionBucket(b);
+      if (bb !== ba) return bb - ba;
+      return (b.kickoffIso || '').localeCompare(a.kickoffIso || '');
+    })
+    .slice(0, maxUnreferenced);
+
   return [...referenced, ...unreferenced].sort((a, b) =>
     (b.kickoffIso || '').localeCompare(a.kickoffIso || '')
   );
