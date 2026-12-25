@@ -761,7 +761,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
       <footer className="pt-2">
         <div className="pitch-glass-footer rounded-2xl px-5 py-3.5 text-center sm:text-left flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
           <p className="font-medium text-[var(--text-secondary)]">
-            Matchday previews and results updated daily.
+            Your Daily Analyst and results updated daily.
           </p>
           <p className="font-mono-num">For informational reference only</p>
         </div>

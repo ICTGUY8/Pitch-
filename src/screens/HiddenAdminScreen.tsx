@@ -22,6 +22,7 @@ import {
   Shield,
   Sliders,
   Sparkles,
+  Trash2,
   TrendingUp,
   Upload,
 } from 'lucide-react';
@@ -53,7 +54,9 @@ import {
   mergePostMortemMemoryApi,
   resetFotMobCooldownApi,
   restoreEncryptedVaultApi,
+  saveApiAnythingConfigApi,
   saveProviderConfigApi,
+  testApiAnythingCallApi,
   testProviderConnectionApi,
   toggleFotMobEnabledApi,
   toggleModelInPoolApi,
@@ -85,7 +88,9 @@ import { ErrorDialog, ErrorNotice } from '../components/ErrorDialog';
 const AI_PROVIDER_TYPES: Array<{ value: ProviderType; label: string; defaultEndpoint: string }> = [
   { value: 'OPENAI', label: 'OpenAI-compatible', defaultEndpoint: 'https://api.openai.com/v1' },
   { value: 'OPENROUTER', label: 'OpenRouter', defaultEndpoint: 'https://openrouter.ai/api/v1' },
-  { value: 'ANTHROPIC', label: 'Anthropic Key (OpenAI-Compatible Custom)', defaultEndpoint: '' },
+  { value: 'COHERE', label: 'Cohere', defaultEndpoint: 'https://api.cohere.ai/compatibility/v1' },
+  { value: 'MISTRAL', label: 'Mistral AI', defaultEndpoint: 'https://api.mistral.ai/v1' },
+  { value: 'ANTHROPIC', label: 'Anthropic (Native or OpenAI-Compat Custom)', defaultEndpoint: '' },
   { value: 'GEMINI', label: 'Google Gemini', defaultEndpoint: 'https://generativelanguage.googleapis.com' },
   { value: 'GROQ', label: 'Groq', defaultEndpoint: 'https://api.groq.com/openai/v1' },
   { value: 'CUSTOM_OPENAI', label: 'Custom Endpoint', defaultEndpoint: '' },
@@ -160,6 +165,32 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
   const [shotsTh, setShotsTh] = useState(0.48);
   const [autoTuneEnabled, setAutoTuneEnabled] = useState(true);
 
+  // Optional api-anything adapter local drafts
+  const [aaEnabled, setAaEnabled] = useState(true);
+  const [aaAutoDiscover, setAaAutoDiscover] = useState(true);
+  const [aaAutoLearn, setAaAutoLearn] = useState(false);
+  const [aaMaxCalls, setAaMaxCalls] = useState('12');
+  const [aaRules, setAaRules] = useState<
+    Array<{
+      id: string;
+      site: string;
+      operation: string;
+      allowedParams: string[];
+      cacheMinutes: number;
+      origin?: 'MANUAL' | 'AUTO_AGENT';
+      purpose?: string;
+      paused?: boolean;
+      hitCount?: number;
+      lastUsedAt?: string | null;
+    }>
+  >([]);
+  const [aaDraftSite, setAaDraftSite] = useState('');
+  const [aaDraftOp, setAaDraftOp] = useState('');
+  const [aaDraftParams, setAaDraftParams] = useState('query');
+  const [aaDraftCache, setAaDraftCache] = useState('60');
+  const [aaTestPreview, setAaTestPreview] = useState<string | null>(null);
+  const [aaTestParamVal, setAaTestParamVal] = useState('');
+
   // Owner Google Sign-In & Firestore Cloud Sync
   const [ownerUser, setOwnerUser] = useState<User | null>(null);
   const [cloudSyncSummary, setCloudSyncSummary] = useState<CloudSyncSummary | null>(null);
@@ -176,6 +207,13 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
     setShotsTh(payload.settings.shotsThreshold ?? 0.48);
     setAutoTuneEnabled(payload.settings.autoTuneThresholdsEnabled !== false);
     setHasCustomPasscodeHint(Boolean(payload.hasCustomPasscode));
+    if (payload.apiAnything) {
+      setAaEnabled(Boolean(payload.apiAnything.enabled));
+      setAaAutoDiscover(payload.apiAnything.autoDiscover !== false);
+      setAaAutoLearn(Boolean(payload.apiAnything.autoLearn));
+      setAaMaxCalls(String(payload.apiAnything.maxCallsPerRun ?? 12));
+      setAaRules(payload.apiAnything.rules ?? []);
+    }
   };
 
   const pushCurrentPublicToCloud = async (forceFull = false): Promise<CloudSyncSummary | null> => {
@@ -258,9 +296,17 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
     return subscribeOwnerAuth((u) => setOwnerUser(u));
   }, []);
 
+  const storedProviderKeysCountRef = useRef<number>(0);
+  storedProviderKeysCountRef.current = adminData?.storedProviderKeysCount ?? 0;
+  const restorePostMortemRef = useRef(restorePostMortemMemoryFromCloud);
+  restorePostMortemRef.current = restorePostMortemMemoryFromCloud;
+  const tryRestoreVaultRef = useRef(tryRestoreVaultFromCloud);
+  tryRestoreVaultRef.current = tryRestoreVaultFromCloud;
+  const ownerUid = ownerUser?.uid ?? null;
+
   // Automatically hydrate server from cloud archive, restore Post-Mortem memory, and diff-sync any new settlements
   useEffect(() => {
-    if (!ownerUser || !authenticated) return;
+    if (!ownerUid || !authenticated) return;
     let cancelled = false;
     (async () => {
       if (!cloudHydratedOnceRef.current) {
@@ -275,12 +321,12 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
         }
       }
 
-      await restorePostMortemMemoryFromCloud();
+      await restorePostMortemRef.current();
       if (cancelled) return;
 
-      if ((adminData?.storedProviderKeysCount ?? 0) === 0 && sessionPasscodeRef.current) {
+      if (storedProviderKeysCountRef.current === 0 && sessionPasscodeRef.current) {
         try {
-          const restored = await tryRestoreVaultFromCloud(sessionPasscodeRef.current);
+          const restored = await tryRestoreVaultRef.current(sessionPasscodeRef.current);
           if (!cancelled && restored) {
             setBanner('Auto-restored encrypted API keys, custom providers & learning memory from cloud.');
           }
@@ -309,7 +355,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
     return () => {
       cancelled = true;
     };
-  }, [ownerUser?.uid, authenticated]);
+  }, [ownerUid, authenticated]);
 
   useEffect(() => {
     (async () => {
@@ -1564,10 +1610,317 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               </button>
             </div>
           )}
+          {/* Autonomous api-anything Web-to-API Data Adapter */}
+          <div
+            className="rounded-2xl p-3.5 space-y-3 text-[11px]"
+            style={{ background: 'var(--surface-subtle)' }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="font-bold text-[var(--text-primary)]">
+                  Autonomous Web-to-API Data Adapter (api-anything)
+                </div>
+                <p className="text-[10px] text-[var(--text-muted)] mt-0.5">
+                  Agents can search, auto-register, and call approved or discovered sites for missing crests, lineups, and match stats (never used as an AI chat model).
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 font-semibold text-[var(--text-primary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={aaEnabled}
+                  onChange={(e) => setAaEnabled(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+                <span>{aaEnabled ? 'Enabled' : 'Disabled'}</span>
+              </label>
+            </div>
+
+            <div
+              className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-xl px-3 py-2 text-[10px]"
+              style={{ background: 'var(--card-bg)' }}
+            >
+              <label className="inline-flex items-center gap-2 font-semibold text-[var(--text-primary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={aaAutoDiscover}
+                  onChange={(e) => setAaAutoDiscover(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Auto-Discover &amp; Register Sites</span>
+              </label>
+              <label className="inline-flex items-center gap-2 font-semibold text-[var(--text-primary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={aaAutoLearn}
+                  onChange={(e) => setAaAutoLearn(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Auto-Learn Public HTTPS Sites</span>
+              </label>
+              <label className="inline-flex items-center gap-2 font-semibold text-[var(--text-secondary)]">
+                <span>Max calls/run</span>
+                <input
+                  type="number"
+                  min={2}
+                  max={40}
+                  value={aaMaxCalls}
+                  onChange={(e) => setAaMaxCalls(e.target.value)}
+                  className="w-16 px-2 py-1 rounded-md font-mono-num text-[var(--text-primary)]"
+                  style={{ background: 'var(--surface-subtle)' }}
+                />
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+              <input
+                type="text"
+                placeholder="site slug (e.g. espn)"
+                value={aaDraftSite}
+                onChange={(e) => setAaDraftSite(e.target.value)}
+                className="sm:col-span-3 px-2.5 py-1.5 rounded-lg font-mono-num"
+                style={{ background: 'var(--card-bg)' }}
+              />
+              <input
+                type="text"
+                placeholder="operation (e.g. scores)"
+                value={aaDraftOp}
+                onChange={(e) => setAaDraftOp(e.target.value)}
+                className="sm:col-span-3 px-2.5 py-1.5 rounded-lg font-mono-num"
+                style={{ background: 'var(--card-bg)' }}
+              />
+              <input
+                type="text"
+                placeholder="params (e.g. query,team)"
+                value={aaDraftParams}
+                onChange={(e) => setAaDraftParams(e.target.value)}
+                className="sm:col-span-3 px-2.5 py-1.5 rounded-lg font-mono-num"
+                style={{ background: 'var(--card-bg)' }}
+              />
+              <input
+                type="number"
+                min={5}
+                max={1440}
+                value={aaDraftCache}
+                onChange={(e) => setAaDraftCache(e.target.value)}
+                title="Cache minutes"
+                className="sm:col-span-1 px-2 py-1.5 rounded-lg font-mono-num"
+                style={{ background: 'var(--card-bg)' }}
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const site = aaDraftSite.trim().toLowerCase();
+                  const op = aaDraftOp.trim();
+                  if (!site || !op) return;
+                  const params = aaDraftParams
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                  const cacheMinutes = Math.min(1440, Math.max(5, Number(aaDraftCache) || 60));
+                  const id = `${site}_${op}`;
+                  setAaRules((prev) => [
+                    ...prev.filter((r) => r.id !== id),
+                    {
+                      id,
+                      site,
+                      operation: op,
+                      allowedParams: params,
+                      cacheMinutes,
+                      origin: 'MANUAL',
+                      paused: false,
+                      hitCount: 0,
+                    },
+                  ]);
+                  setAaDraftSite('');
+                  setAaDraftOp('');
+                }}
+                className="sm:col-span-2 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg font-bold text-[var(--accent)] cursor-pointer"
+                style={{ background: 'var(--accent-soft)' }}
+              >
+                <Plus className="w-3 h-3" />
+                Add Rule
+              </button>
+            </div>
+
+            {aaRules.length > 0 && (
+              <div className="space-y-1.5">
+                {aaRules.map((rule) => (
+                  <div
+                    key={rule.id}
+                    className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 ${
+                      rule.paused ? 'opacity-65' : ''
+                    }`}
+                    style={{ background: 'var(--card-bg)' }}
+                  >
+                    <div className="font-mono-num text-[11px] text-[var(--text-primary)]">
+                      <span className="font-bold">{rule.site}/{rule.operation}</span>
+                      <span
+                        className="ml-2 text-[9px] font-bold px-1.5 py-0.5 rounded uppercase"
+                        style={
+                          rule.origin === 'AUTO_AGENT'
+                            ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
+                            : { background: 'var(--surface-subtle)', color: 'var(--text-secondary)' }
+                        }
+                      >
+                        {rule.origin === 'AUTO_AGENT' ? 'AUTO' : 'MANUAL'}
+                      </span>
+                      {rule.paused && (
+                        <span className="ml-1.5 text-[9px] font-bold text-amber-400 uppercase">
+                          Paused
+                        </span>
+                      )}
+                      <span className="text-[var(--text-muted)]">
+                        {' · '}params: {rule.allowedParams.length ? rule.allowedParams.join(', ') : 'none'} · {rule.cacheMinutes}m cache
+                        {rule.hitCount ? ` · ${rule.hitCount} hits` : ''}
+                      </span>
+                      {rule.purpose && (
+                        <div className="text-[9px] text-[var(--text-muted)] mt-0.5">
+                          Purpose: {rule.purpose}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {rule.allowedParams.length > 0 && (
+                        <input
+                          type="text"
+                          placeholder={`${rule.allowedParams[0]} value`}
+                          value={aaTestParamVal}
+                          onChange={(e) => setAaTestParamVal(e.target.value)}
+                          className="w-28 px-2 py-1 rounded-md text-[10px] font-mono-num"
+                          style={{ background: 'var(--surface-subtle)' }}
+                        />
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAaRules((prev) =>
+                            prev.map((r) => (r.id === rule.id ? { ...r, paused: !r.paused } : r))
+                          )
+                        }
+                        className="px-2 py-1 rounded-md text-[10px] font-bold text-[var(--text-secondary)] cursor-pointer"
+                        style={{ background: 'var(--surface-subtle)' }}
+                      >
+                        {rule.paused ? 'Resume' : 'Pause'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={async () => {
+                          setBusyAction(`aa_test_${rule.id}`);
+                          setAaTestPreview(null);
+                          try {
+                            const params: Record<string, string> = {};
+                            if (rule.allowedParams[0] && aaTestParamVal.trim()) {
+                              params[rule.allowedParams[0]] = aaTestParamVal.trim();
+                            }
+                            const res = await testApiAnythingCallApi({
+                              site: rule.site,
+                              operation: rule.operation,
+                              params,
+                            });
+                            syncFromPayload(res);
+                            const tr = res.apiAnythingTestResult;
+                            setAaTestPreview(
+                              tr?.ok
+                                ? `OK (${tr.latencyMs}ms): ${tr.summary || tr.rawPreview || 'Empty JSON response'}`
+                                : `Error: ${tr?.error || 'Adapter call failed.'}`
+                            );
+                          } catch (err: unknown) {
+                            showError(err, `Test failed for ${rule.site}/${rule.operation}`);
+                          } finally {
+                            setBusyAction(null);
+                          }
+                        }}
+                        className="px-2 py-1 rounded-md text-[10px] font-bold text-[var(--accent)] cursor-pointer disabled:opacity-50"
+                        style={{ background: 'var(--accent-soft)' }}
+                      >
+                        {busyAction === `aa_test_${rule.id}` ? 'Testing...' : 'Test Call'}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${rule.site}/${rule.operation}`}
+                        onClick={() => setAaRules((prev) => prev.filter((r) => r.id !== rule.id))}
+                        className="p-1 rounded-md text-[var(--text-muted)] hover:text-rose-400 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[10px] font-mono-num text-[var(--text-muted)]">
+                Status: {adminData?.apiAnything?.lastStatus ?? 'IDLE'}
+                {adminData?.apiAnything?.lastMessage ? ` · ${adminData.apiAnything.lastMessage.slice(0, 90)}` : ''}
+              </div>
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={async () => {
+                  setBusyAction('aa_save');
+                  try {
+                    const maxCallsPerRun = Math.min(40, Math.max(2, Number(aaMaxCalls) || 12));
+                    const res = await saveApiAnythingConfigApi({
+                      enabled: aaEnabled,
+                      autoDiscover: aaAutoDiscover,
+                      autoLearn: aaAutoLearn,
+                      maxCallsPerRun,
+                      rules: aaRules,
+                    });
+                    syncFromPayload(res);
+                    setBanner(
+                      `Saved api-anything adapter (${aaEnabled ? 'enabled' : 'disabled'}, auto-discover ${aaAutoDiscover ? 'on' : 'off'}, ${res.apiAnything?.rules.length ?? 0} rules).`
+                    );
+                  } catch (err: unknown) {
+                    showError(err, 'Failed to save api-anything rules');
+                  } finally {
+                    setBusyAction(null);
+                  }
+                }}
+                className="px-3 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+              >
+                {busyAction === 'aa_save' ? 'Saving...' : 'Save Adapter Config'}
+              </button>
+            </div>
+            {aaTestPreview && (
+              <div
+                className="rounded-xl p-2.5 text-[10px] font-mono-num text-[var(--text-secondary)] break-words"
+                style={{ background: 'var(--card-bg)' }}
+              >
+                {aaTestPreview}
+              </div>
+            )}
+            {(adminData?.apiAnything?.recentActivity?.length ?? 0) > 0 && (
+              <div className="rounded-xl p-2.5 space-y-1" style={{ background: 'var(--card-bg)' }}>
+                <div className="text-[10px] font-bold text-[var(--text-secondary)]">
+                  Recent Agent Adapter Activity
+                </div>
+                <div className="space-y-1 max-h-36 overflow-y-auto">
+                  {adminData!.apiAnything!.recentActivity!.slice(0, 8).map((entry, idx) => (
+                    <div
+                      key={`${entry.ts}_${idx}`}
+                      className="text-[10px] font-mono-num flex flex-wrap items-center justify-between gap-2 text-[var(--text-muted)]"
+                    >
+                      <span>
+                        <strong className={entry.ok ? 'text-emerald-400' : 'text-rose-400'}>
+                          {entry.action}
+                        </strong>{' '}
+                        {entry.target} — {entry.note}
+                      </span>
+                      <span className="text-[9px] shrink-0">{entry.ts.slice(11, 19)}Z</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         </section>
       )}
 
-      {/* Post-Mortem Learning Agents & Self-Improvement (Winning-Games-Only Formula) */}
+      {/* Post-Mortem Learning Agents & Self-Improvement (Balanced Win/Loss Enforcement) */}
       <section className="pitch-glass-card rounded-3xl p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -1576,7 +1929,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               Post-Mortem Learning Agents &amp; Self-Improvement
             </div>
             <p className="text-xs text-[var(--text-muted)] mt-0.5 max-w-2xl">
-              Automatically analyzes settled wins &amp; losses across <strong className="text-[var(--text-primary)]">all connected providers and selected models</strong> (1 to 3+ allowed). Extracted lessons and winning-only calibrations feed straight back into every internal researcher, specialist, critic, card, and Score/Assist agent.
+              Audits settled wins &amp; losses across <strong className="text-[var(--text-primary)]">connected providers (honoring your chosen Post-Mortem model first)</strong>. Losing streaks raise market thresholds automatically, and repeat losing leagues, pricing gaps, or weak bases become enforced <strong className="text-[var(--text-primary)]">PENALIZE / BLOCK</strong> rules inside all 10 critics and judges.
             </p>
           </div>
 
@@ -1656,7 +2009,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                   }}
                   className="accent-[var(--accent)]"
                 />
-                <span>Winning-Only Auto-Tune</span>
+                <span>Balanced Win/Loss Auto-Tune</span>
               </label>
             </div>
           </div>
@@ -1685,6 +2038,70 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               ))}
             </div>
           )}
+
+          {adminData?.postMortem?.structuredMemory && (
+            <div className="pt-2 space-y-2 border-t border-white/5 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-[var(--text-primary)]">
+                  Structured Trap Memory &amp; Active Enforcement Rules
+                </span>
+                <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                  {adminData.postMortem.structuredMemory.activeRules.filter((r) => r.action === 'BLOCK').length} BLOCK ·{' '}
+                  {adminData.postMortem.structuredMemory.activeRules.filter((r) => r.action === 'PENALIZE').length} PENALIZE
+                </span>
+              </div>
+              {adminData.postMortem.structuredMemory.byPricingSource.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {adminData.postMortem.structuredMemory.byPricingSource.map((b) => (
+                    <div
+                      key={b.key}
+                      className="px-2.5 py-1 rounded-lg font-mono-num text-[10px]"
+                      style={{ background: 'var(--card-bg)' }}
+                    >
+                      <span className="font-bold text-[var(--text-primary)]">{b.key}:</span>{' '}
+                      <span className={b.hitRate < 0.48 ? 'text-rose-400' : 'text-[var(--accent)]'}>
+                        {b.wins}W-{b.losses}L ({Math.round(b.hitRate * 100)}%)
+                      </span>
+                    </div>
+                  ))}
+                  {adminData.postMortem.structuredMemory.byCompetition.slice(0, 4).map((b) => (
+                    <div
+                      key={b.key}
+                      className="px-2.5 py-1 rounded-lg font-mono-num text-[10px]"
+                      style={{ background: 'var(--card-bg)' }}
+                    >
+                      <span className="text-[var(--text-secondary)]">{b.key}:</span>{' '}
+                      <span className={b.hitRate < 0.45 ? 'text-rose-400' : 'text-[var(--accent)]'}>
+                        {b.wins}W-{b.losses}L
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {adminData.postMortem.structuredMemory.activeRules.length > 0 && (
+                <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                  {adminData.postMortem.structuredMemory.activeRules.slice(0, 6).map((rule) => (
+                    <div
+                      key={rule.id}
+                      className="rounded-lg px-2.5 py-1.5 text-[10px] font-mono-num flex items-center gap-2"
+                      style={{ background: 'var(--card-bg)' }}
+                    >
+                      <span
+                        className={
+                          rule.action === 'BLOCK'
+                            ? 'text-rose-400 font-bold shrink-0'
+                            : 'text-amber-400 font-bold shrink-0'
+                        }
+                      >
+                        [{rule.action}]
+                      </span>
+                      <span className="text-[var(--text-secondary)] truncate">{rule.reason}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -1695,17 +2112,48 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)]">
                 <TrendingUp className="w-3.5 h-3.5 text-[var(--accent)]" />
-                Winning-Games-Only Calibrations
+                Balanced Win/Loss Calibrations
               </span>
               <span className="text-[10px] font-mono-num text-[var(--text-muted)]">
                 {adminData?.postMortem?.lastAnalyzedIso
                   ? `Last: ${formatLocalDateTime(adminData.postMortem.lastAnalyzedIso)}`
-                  : 'Awaiting settled wins'}
+                  : 'Awaiting settled picks'}
               </span>
             </div>
+            {adminData?.postMortem?.calibrationFit && adminData.postMortem.calibrationFit.sampleSize >= 8 && (
+              <div
+                className="rounded-xl px-3 py-2 text-[11px] font-mono-num grid grid-cols-2 sm:grid-cols-4 gap-2"
+                style={{ background: 'var(--card-bg)' }}
+              >
+                <div>
+                  <span className="text-[10px] text-[var(--text-muted)] block">Logit Scale</span>
+                  <span className="font-bold text-[var(--accent)]">
+                    {adminData.postMortem.calibrationFit.logitScale.toFixed(3)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-[var(--text-muted)] block">Actual Hit Rate</span>
+                  <span className="font-bold text-[var(--text-primary)]">
+                    {(adminData.postMortem.calibrationFit.actualHitRate * 100).toFixed(1)}%
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-[var(--text-muted)] block">Avg Prob (Raw → Cal)</span>
+                  <span className="font-bold text-[var(--text-primary)]">
+                    {(adminData.postMortem.calibrationFit.meanPredictedBefore * 100).toFixed(1)}% → {(adminData.postMortem.calibrationFit.meanPredictedAfter * 100).toFixed(1)}%
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-[var(--text-muted)] block">Brier (Raw → Cal)</span>
+                  <span className="font-bold text-[var(--text-primary)]">
+                    {adminData.postMortem.calibrationFit.brierBefore.toFixed(3)} → {adminData.postMortem.calibrationFit.brierAfter.toFixed(3)}
+                  </span>
+                </div>
+              </div>
+            )}
             {(adminData?.postMortem?.calibrationHistory ?? []).length === 0 ? (
               <p className="text-xs text-[var(--text-muted)]">
-                No automatic threshold calibrations recorded yet (requires at least 3 settled winning picks per market).
+                No automatic threshold shifts recorded yet (thresholds may already sit at the 70% ceiling or await 4+ settled picks per market).
               </p>
             ) : (
               <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
@@ -2211,10 +2659,51 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                           {prov.providerOptions.conversationIdHeaderName || 'UUID Header'}
                         </span>
                       )}
+                      {prov.userLockedModels && (
+                        <span
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold text-amber-400"
+                          title="Auto-bootstrap will not overwrite your selected models for this provider."
+                        >
+                          <Lock className="w-2.5 h-2.5" />
+                          Owner Locked
+                        </span>
+                      )}
                       {prov.providerOptions?.enableThinking === false && (
                         <span className="px-1.5 py-0.5 rounded-md text-[10px] font-mono-num text-[var(--text-muted)]">
                           Thinking Off
                         </span>
+                      )}
+                      {prov.providerType === 'OPENROUTER' && (
+                        <label className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold text-[var(--text-secondary)] cursor-pointer" style={{ background: 'var(--card-bg)' }}>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(prov.providerOptions?.includePaidModels)}
+                            onChange={async (e) => {
+                              const includePaid = e.target.checked;
+                              setBusyAction(`or_paid_${prov.id}`);
+                              try {
+                                const res = await saveProviderConfigApi(prov.id, {
+                                  providerOptions: {
+                                    ...(prov.providerOptions ?? {}),
+                                    includePaidModels: includePaid,
+                                  },
+                                });
+                                syncFromPayload(res);
+                                setBanner(
+                                  includePaid
+                                    ? 'OpenRouter discovery now includes paid models (free listed first). Click Discover Models.'
+                                    : 'OpenRouter discovery switched back to free models only.'
+                                );
+                              } catch (err: unknown) {
+                                showError(err, 'Failed to update OpenRouter filter');
+                              } finally {
+                                setBusyAction(null);
+                              }
+                            }}
+                            className="accent-[var(--accent)]"
+                          />
+                          <span>Include paid</span>
+                        </label>
                       )}
                     </div>
                     {renderProviderStatus(prov)}
@@ -2444,6 +2933,10 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                                   prov.providerOptions?.enableThinking === undefined
                                     ? null
                                     : prov.providerOptions.enableThinking,
+                                protocol: prov.providerOptions?.protocol ?? (prov.providerType === 'ANTHROPIC' ? 'anthropic-native' : 'openai-compat'),
+                                authMode: prov.providerOptions?.authMode ?? (prov.providerType === 'ANTHROPIC' ? 'x-api-key' : 'bearer'),
+                                authHeaderName: prov.providerOptions?.authHeaderName ?? '',
+                                includePaidModels: Boolean(prov.providerOptions?.includePaidModels),
                               },
                             }
                       );
@@ -2575,6 +3068,59 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                       <option value="false">Thinking: Off</option>
                       <option value="true">Thinking: On</option>
                     </select>
+                    <select
+                      value={optionsDrafts[prov.id]?.protocol || 'openai-compat'}
+                      onChange={(e) =>
+                        setOptionsDrafts((d) => ({
+                          ...d,
+                          [prov.id]: {
+                            ...d[prov.id],
+                            protocol: e.target.value as ProviderOptions['protocol'],
+                          },
+                        }))
+                      }
+                      title="Wire protocol"
+                      className="sm:col-span-3 px-2 py-1 rounded-lg"
+                      style={{ background: 'var(--surface-subtle)' }}
+                    >
+                      <option value="openai-compat">Protocol: OpenAI-Compat</option>
+                      <option value="anthropic-native">Protocol: Anthropic Native</option>
+                    </select>
+                    <select
+                      value={optionsDrafts[prov.id]?.authMode || 'bearer'}
+                      onChange={(e) =>
+                        setOptionsDrafts((d) => ({
+                          ...d,
+                          [prov.id]: {
+                            ...d[prov.id],
+                            authMode: e.target.value as ProviderOptions['authMode'],
+                          },
+                        }))
+                      }
+                      title="Authentication header mode"
+                      className="sm:col-span-3 px-2 py-1 rounded-lg"
+                      style={{ background: 'var(--surface-subtle)' }}
+                    >
+                      <option value="bearer">Auth: Bearer Token</option>
+                      <option value="x-api-key">Auth: x-api-key</option>
+                      <option value="custom-header">Auth: Custom Header</option>
+                    </select>
+                    <input
+                      type="text"
+                      placeholder="Custom auth header (optional)"
+                      value={optionsDrafts[prov.id]?.authHeaderName || ''}
+                      onChange={(e) =>
+                        setOptionsDrafts((d) => ({
+                          ...d,
+                          [prov.id]: {
+                            ...d[prov.id],
+                            authHeaderName: e.target.value,
+                          },
+                        }))
+                      }
+                      className="sm:col-span-5 px-2 py-1 rounded-lg font-mono-num"
+                      style={{ background: 'var(--surface-subtle)' }}
+                    />
                     <button
                       type="button"
                       disabled={busyAction !== null}
@@ -2686,7 +3232,26 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               {(adminData?.agents ?? []).map((agent) => (
                 <tr key={agent.id}>
                   <td className="py-2.5 pr-3 font-bold text-[var(--text-primary)] whitespace-nowrap">
-                    {agent.name}
+                    <div className="flex items-center gap-1.5">
+                      <span>{agent.name}</span>
+                      {agent.assignmentLockedByOwner && (
+                        <button
+                          type="button"
+                          title="Locked by owner (click to allow auto-assign again)"
+                          onClick={async () => {
+                            try {
+                              const res = await updateAgentAssignmentApi(agent.id, { unlock: true });
+                              syncFromPayload(res);
+                            } catch (err: unknown) {
+                              showError(err, `Failed to unlock ${agent.name}`);
+                            }
+                          }}
+                          className="inline-flex items-center gap-0.5 text-[10px] font-bold text-amber-400 cursor-pointer"
+                        >
+                          <Lock className="w-2.5 h-2.5" />
+                        </button>
+                      )}
+                    </div>
                   </td>
                   <td className="py-2.5 pr-3 text-[var(--text-muted)] max-w-xs">
                     {agent.roleDescription}

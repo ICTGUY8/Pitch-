@@ -164,6 +164,8 @@ service cloud.firestore {
           'appliedThreshold',
           'thresholdMargin',
           'isAboveThreshold',
+          'statsBasis',
+          'competitionTier',
           'ownerUid',
           'syncedAt',
           'createdAt',
@@ -193,7 +195,15 @@ service cloud.firestore {
         && (!('homeCrestUrl' in data) || data.homeCrestUrl == null || strBound(data.homeCrestUrl, 512))
         && (!('awayCrestUrl' in data) || data.awayCrestUrl == null || strBound(data.awayCrestUrl, 512))
         && (!('supportingClaims' in data) || (data.supportingClaims is list && data.supportingClaims.size() <= 10 && (data.supportingClaims.size() == 0 || data.supportingClaims[0] is map)))
-        && (!('contradictingClaims' in data) || (data.contradictingClaims is list && data.contradictingClaims.size() <= 10 && (data.contradictingClaims.size() == 0 || data.contradictingClaims[0] is map)));
+        && (!('contradictingClaims' in data) || (data.contradictingClaims is list && data.contradictingClaims.size() <= 10 && (data.contradictingClaims.size() == 0 || data.contradictingClaims[0] is map)))
+        && (!('publishedBeforeKickoff' in data) || data.publishedBeforeKickoff is bool)
+        && (!('publishedAtIso' in data) || data.publishedAtIso == null || strBound(data.publishedAtIso, 64))
+        && (!('wasRetroactiveReplay' in data) || data.wasRetroactiveReplay is bool)
+        && (!('appliedThreshold' in data) || (data.appliedThreshold is number && data.appliedThreshold >= 0 && data.appliedThreshold <= 1))
+        && (!('thresholdMargin' in data) || (data.thresholdMargin is number && data.thresholdMargin >= -1 && data.thresholdMargin <= 1))
+        && (!('isAboveThreshold' in data) || data.isAboveThreshold is bool)
+        && (!('statsBasis' in data) || data.statsBasis == null || data.statsBasis in ['LEAGUE_STANDINGS', 'CROSS_COMP_CACHE', 'RECENT_FORM', 'TEAM_STATS_API', 'API_FOOTBALL', 'LEAGUE_PRIOR_WITH_NEWS', 'NONE', 'UNKNOWN'])
+        && (!('competitionTier' in data) || data.competitionTier == null || (data.competitionTier is number && data.competitionTier >= 1 && data.competitionTier <= 5));
     }
 
     function isValidCardPrediction(data) {
@@ -290,6 +300,8 @@ service cloud.firestore {
         && data.verificationStatus == 'VERIFIED'
         && data.settlementStatus in ['PENDING', 'WON', 'LOST', 'VOID', 'POSTPONED', 'UNVERIFIED']
         && (!('settledCardType' in data) || data.settledCardType == null || data.settledCardType in ['YELLOW', 'SECOND_YELLOW', 'RED', 'NONE'])
+        && (!('publishedBeforeKickoff' in data) || data.publishedBeforeKickoff is bool)
+        && (!('publishedAtIso' in data) || data.publishedAtIso == null || strBound(data.publishedAtIso, 64))
         && strBound(data.ownerUid, 128)
         && data.ownerUid == request.auth.uid
         && data.syncedAt is timestamp
@@ -401,6 +413,8 @@ service cloud.firestore {
         && data.verificationStatus == 'VERIFIED'
         && data.settlementStatus in ['PENDING', 'WON', 'LOST', 'VOID', 'POSTPONED', 'UNVERIFIED']
         && (!('settledOutcomeType' in data) || data.settledOutcomeType == null || data.settledOutcomeType in ['GOAL', 'ASSIST', 'GOAL_AND_ASSIST', 'TWO_PLUS_SOT', 'NONE'])
+        && (!('publishedBeforeKickoff' in data) || data.publishedBeforeKickoff is bool)
+        && (!('publishedAtIso' in data) || data.publishedAtIso == null || strBound(data.publishedAtIso, 64))
         && strBound(data.ownerUid, 128)
         && data.ownerUid == request.auth.uid
         && data.syncedAt is timestamp
@@ -453,6 +467,7 @@ service cloud.firestore {
         && data.ownerUid == request.auth.uid
         && data.syncedAt is timestamp
         && strBound(data.updatedAt, 64)
+        && (!('combinationKind' in data) || data.combinationKind in ['STANDARD', 'SPECIAL'])
         && (!('bookmakerSource' in data) || strBound(data.bookmakerSource, 128));
     }
 

@@ -67,7 +67,7 @@ export function decodeFirestoreValue(val: FirestoreRestValue | undefined | null)
 /**
  * Decodes a Firestore v1 REST document into a plain record with resolved `id`.
  */
-export function decodeFirestoreDocument<T extends Record<string, unknown>>(
+export function decodeFirestoreDocument<T = Record<string, unknown>>(
   doc: FirestoreRestDocument | null | undefined
 ): (T & { id: string }) | null {
   if (!doc || !doc.fields || typeof doc.fields !== 'object') return null;

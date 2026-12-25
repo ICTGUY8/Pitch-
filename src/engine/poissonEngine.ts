@@ -1,10 +1,12 @@
 import type { FootballFixture, MatchPrediction, SourcedClaim } from '../types/pitch';
 import { formatUtc3Date } from '../utils/formatting';
 import { formatStatsBasisLabel } from './coordinatorEngine.ts';
+import { shrinkRateTowardPrior } from './hardeningEngines.ts';
 
 const MAX_GOALS = 10;
 const HOME_ADVANTAGE_FACTOR = 1.08;
 const DIXON_COLES_RHO = -0.075;
+const DEFAULT_CALIBRATION_LOGIT_SCALE = 0.78;
 
 export interface PoissonCalculationResult {
   expectedHomeGoals: number;
@@ -68,12 +70,12 @@ export function scorelineMatrix(lambdaHome: number, lambdaAway: number): number[
   return matrix;
 }
 
-function calibrateProbability(raw: number): number {
+function calibrateProbability(raw: number, scale = DEFAULT_CALIBRATION_LOGIT_SCALE): number {
   const clipped = clamp(raw, 0.02, 0.98);
   const logit = Math.log(clipped / (1.0 - clipped));
-  const scaled = logit * 0.92;
+  const scaled = logit * clamp(scale, 0.3, 1.05);
   const prob = 1.0 / (1.0 + Math.exp(-scaled));
-  return clamp(prob, 0.02, 0.96);
+  return clamp(prob, 0.02, 0.92);
 }
 
 function computeDataConfidence(fixture: FootballFixture): number {
@@ -88,25 +90,33 @@ function computeDataConfidence(fixture: FootballFixture): number {
   return clamp(score, 0.1, 0.98);
 }
 
-export function analyzeFixture(fixture: FootballFixture): PoissonCalculationResult {
+export function analyzeFixture(
+  fixture: FootballFixture,
+  calibrationScale = DEFAULT_CALIBRATION_LOGIT_SCALE
+): PoissonCalculationResult {
   const halfLeagueAvg = clamp(fixture.leagueAvgGoals / 2.0, 0.85, 2.2);
-  const homeAttack = clamp(fixture.homeAvgGoalsScored / halfLeagueAvg, 0.45, 2.4);
-  const homeDefense = clamp(fixture.homeAvgGoalsConceded / halfLeagueAvg, 0.45, 2.4);
-  const awayAttack = clamp(fixture.awayAvgGoalsScored / halfLeagueAvg, 0.45, 2.4);
-  const awayDefense = clamp(fixture.awayAvgGoalsConceded / halfLeagueAvg, 0.45, 2.4);
+  const shrunkHomeScored = shrinkRateTowardPrior(fixture.homeAvgGoalsScored, halfLeagueAvg * 1.08, fixture.sampleSizeMatches);
+  const shrunkHomeConceded = shrinkRateTowardPrior(fixture.homeAvgGoalsConceded, halfLeagueAvg * 0.92, fixture.sampleSizeMatches);
+  const shrunkAwayScored = shrinkRateTowardPrior(fixture.awayAvgGoalsScored, halfLeagueAvg * 0.92, fixture.sampleSizeMatches);
+  const shrunkAwayConceded = shrinkRateTowardPrior(fixture.awayAvgGoalsConceded, halfLeagueAvg * 1.08, fixture.sampleSizeMatches);
+
+  const homeAttack = clamp(shrunkHomeScored / halfLeagueAvg, 0.5, 2.1);
+  const homeDefense = clamp(shrunkHomeConceded / halfLeagueAvg, 0.5, 2.1);
+  const awayAttack = clamp(shrunkAwayScored / halfLeagueAvg, 0.5, 2.1);
+  const awayDefense = clamp(shrunkAwayConceded / halfLeagueAvg, 0.5, 2.1);
 
   let lambdaHome = halfLeagueAvg * homeAttack * awayDefense * HOME_ADVANTAGE_FACTOR;
   let lambdaAway = halfLeagueAvg * awayAttack * homeDefense;
 
   if (fixture.homeXg != null && fixture.homeXg > 0.0) {
-    lambdaHome = 0.55 * lambdaHome + 0.45 * fixture.homeXg;
+    lambdaHome = 0.55 * lambdaHome + 0.45 * shrinkRateTowardPrior(fixture.homeXg, halfLeagueAvg, fixture.sampleSizeMatches);
   }
   if (fixture.awayXg != null && fixture.awayXg > 0.0) {
-    lambdaAway = 0.55 * lambdaAway + 0.45 * fixture.awayXg;
+    lambdaAway = 0.55 * lambdaAway + 0.45 * shrinkRateTowardPrior(fixture.awayXg, halfLeagueAvg, fixture.sampleSizeMatches);
   }
 
-  lambdaHome = clamp(lambdaHome, 0.25, 4.5);
-  lambdaAway = clamp(lambdaAway, 0.2, 4.2);
+  lambdaHome = clamp(lambdaHome, 0.25, 3.6);
+  lambdaAway = clamp(lambdaAway, 0.2, 3.3);
 
   const matrix = scorelineMatrix(lambdaHome, lambdaAway);
   let pOver25 = 0.0;
@@ -119,8 +129,8 @@ export function analyzeFixture(fixture: FootballFixture): PoissonCalculationResu
     }
   }
 
-  const calibratedOver25 = calibrateProbability(pOver25);
-  const calibratedBtts = calibrateProbability(pBtts);
+  const calibratedOver25 = calibrateProbability(pOver25, calibrationScale);
+  const calibratedBtts = calibrateProbability(pBtts, calibrationScale);
   const confidenceScore = computeDataConfidence(fixture);
   const expectedTotalGoals = lambdaHome + lambdaAway;
 
@@ -202,7 +212,8 @@ export function buildCandidatePredictions(
   over25Threshold: number,
   bttsThreshold: number,
   modelVersion: string,
-  maxOddsAgeMinutes = 180
+  maxOddsAgeMinutes = 180,
+  calibrationScale = DEFAULT_CALIBRATION_LOGIT_SCALE
 ): MatchPrediction[] {
   if (fixture.matchStatus !== 'SCHEDULED') return [];
   const hasPositiveRates =
@@ -216,7 +227,7 @@ export function buildCandidatePredictions(
       (hasPositiveRates && fixture.statsBasis === 'RECENT_FORM'));
   if (!hasRealBasis) return [];
 
-  const calc = analyzeFixture(fixture);
+  const calc = analyzeFixture(fixture, calibrationScale);
   const candidates: MatchPrediction[] = [];
   const now = new Date().toISOString();
   const fixtureId = fixture.id.trim() || fixture.externalMatchId;
@@ -307,5 +318,12 @@ export function buildCandidatePredictions(
   buildForMarket('OVER_2_5', calc.over25Probability, fixture.over25Odds, over25Threshold);
   buildForMarket('BTTS_YES', calc.bttsProbability, fixture.bttsYesOdds, bttsThreshold);
 
-  return candidates;
+  if (candidates.length <= 1) return candidates;
+  const scoreCand = (c: MatchPrediction): number => {
+    const liveBonus = c.hasLiveBookmakerOdds ? 0.045 : -0.02;
+    const safeEdge = Number.isFinite(c.edgeValue) ? Math.max(-0.1, Math.min(0.25, c.edgeValue)) : 0;
+    return c.selectedProbability * 0.4 + safeEdge * 0.35 + c.confidenceScore * 0.25 + liveBonus;
+  };
+  candidates.sort((a, b) => scoreCand(b) - scoreCand(a) || b.edgeValue - a.edgeValue);
+  return [candidates[0]];
 }

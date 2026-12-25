@@ -23,6 +23,13 @@ import {
 } from './services/firebase';
 import { mergePublicCollectionsPreferSettled } from './engine/persistenceHelpers';
 import { evaluatePerformance } from './engine/performanceEvaluator';
+import {
+  isAllowedKickoffTimeUtc3,
+  isEligiblePendingCardPosition,
+  isGenericCardExplanation,
+  isMajorCardLeague,
+  resolveActiveSlateDateUtc3,
+} from './engine/dailyWindowAndCardRules';
 import { parseFriendlyError } from './utils/errorHelpers';
 import { ErrorNotice } from './components/ErrorDialog';
 import { ThemeAccentMenu } from './components/ThemeAccentMenu';
@@ -205,12 +212,44 @@ function mergeSources(
   const predMap = new Map<string, MatchPrediction>();
   const nowMs = Date.now();
   const minPendingEpoch = nowMs - 4 * 3_600_000;
+  const todayUtc3 = resolveActiveSlateDateUtc3(apiData?.metadata?.slateDateUtc3, nowMs);
+  const apiIsAuthoritative = apiData !== null;
 
-  // 1. Seed settled history + recent pending picks from browser cache
+  const isPendingGoalAllowed = (p: MatchPrediction): boolean => {
+    const ko = Date.parse(p.kickoffIso);
+    return (
+      Boolean(p.hasLiveBookmakerOdds) &&
+      Number.isFinite(ko) &&
+      ko >= minPendingEpoch &&
+      isAllowedKickoffTimeUtc3(p.kickoffIso, todayUtc3)
+    );
+  };
+  const isPendingCardAllowed = (c: PlayerCardPrediction): boolean => {
+    const ko = Date.parse(c.kickoffIso);
+    return (
+      Number.isFinite(ko) &&
+      ko >= minPendingEpoch &&
+      isAllowedKickoffTimeUtc3(c.kickoffIso, todayUtc3) &&
+      isMajorCardLeague(c.competition) &&
+      isEligiblePendingCardPosition(c.position) &&
+      !isGenericCardExplanation(c.bookingAngle)
+    );
+  };
+  const isPendingAttackerAllowed = (a: PlayerAttackerPrediction): boolean => {
+    const ko = Date.parse(a.kickoffIso);
+    return (
+      Number.isFinite(ko) &&
+      ko >= minPendingEpoch &&
+      isAllowedKickoffTimeUtc3(a.kickoffIso, todayUtc3)
+    );
+  };
+
+  // 1. Seed settled history (plus eligible pending picks ONLY when live server is unavailable)
   for (const p of cached.predictions) {
     if (p.verificationStatus !== 'VERIFIED') continue;
-    const ko = Date.parse(p.kickoffIso);
-    if (p.settlementStatus !== 'PENDING' || (Number.isFinite(ko) && ko >= minPendingEpoch)) {
+    if (p.settlementStatus !== 'PENDING') {
+      predMap.set(p.id, p);
+    } else if (!apiIsAuthoritative && isPendingGoalAllowed(p)) {
       predMap.set(p.id, p);
     }
   }
@@ -219,33 +258,40 @@ function mergeSources(
   for (const p of fsData?.predictions ?? []) {
     if (p.verificationStatus !== 'VERIFIED') continue;
     const prev = predMap.get(p.id);
-    if (
-      !prev ||
-      p.settlementStatus !== 'PENDING' ||
-      prev.settlementStatus === 'PENDING' && (p.updatedAt || '') >= (prev.updatedAt || '')
-    ) {
-      predMap.set(p.id, p);
+    if (p.settlementStatus !== 'PENDING') {
+      if (!prev || prev.settlementStatus === 'PENDING' || (p.updatedAt || '') >= (prev.updatedAt || '')) {
+        predMap.set(p.id, p);
+      }
+    } else if (!apiIsAuthoritative && isPendingGoalAllowed(p)) {
+      if (!prev || (prev.settlementStatus === 'PENDING' && (p.updatedAt || '') >= (prev.updatedAt || ''))) {
+        predMap.set(p.id, p);
+      }
     }
   }
 
-  // 3. Overlay fresh Server API records when newer or settled
+  // 3. Overlay fresh Server API records (authoritative for all PENDING picks)
   for (const p of apiData?.predictions ?? []) {
     if (p.verificationStatus !== 'VERIFIED') continue;
     const prev = predMap.get(p.id);
-    if (
-      !prev ||
-      p.settlementStatus !== 'PENDING' ||
-      (prev.settlementStatus === 'PENDING' && (p.updatedAt || '') >= (prev.updatedAt || ''))
-    ) {
-      predMap.set(p.id, p);
+    if (p.settlementStatus !== 'PENDING') {
+      if (!prev || prev.settlementStatus === 'PENDING' || (p.updatedAt || '') >= (prev.updatedAt || '')) {
+        predMap.set(p.id, p);
+      }
+    } else if (isPendingGoalAllowed(p)) {
+      if (!prev || (prev.settlementStatus === 'PENDING' && (p.updatedAt || '') >= (prev.updatedAt || ''))) {
+        predMap.set(p.id, p);
+      }
     }
   }
 
   const mergedPredictions = Array.from(predMap.values()).sort((a, b) =>
     b.kickoffIso.localeCompare(a.kickoffIso)
   );
+  const allowedPendingPredIds = new Set(
+    mergedPredictions.filter((p) => p.settlementStatus === 'PENDING').map((p) => p.id)
+  );
 
-  // Merge combinations: prefer active pending slips from fresher source + keep settled combos
+  // Merge combinations: keep settled combos; pending slips strictly require allowed pending legs
   const apiLastRun = apiData?.metadata?.lastRunIso || '';
   const fsLastRun = fsData?.metadata?.lastRunIso || '';
   const apiCombos = apiData?.combinations ?? [];
@@ -256,18 +302,26 @@ function mergeSources(
     if (c.settlementStatus !== 'PENDING') comboMap.set(c.id, c);
   }
   const fsIsNewer = Boolean(fsLastRun && (!apiLastRun || fsLastRun > apiLastRun));
-  const orderedComboSources: Array<{ list: OddsCombination[]; isFresher: boolean }> = fsIsNewer
-    ? [
-        { list: apiCombos, isFresher: false },
-        { list: fsCombos, isFresher: true },
-      ]
-    : [
-        { list: fsCombos, isFresher: false },
-        { list: apiCombos, isFresher: true },
-      ];
+  const orderedComboSources: Array<{ list: OddsCombination[]; isFresher: boolean; isFromApi: boolean }> =
+    fsIsNewer
+      ? [
+          { list: apiCombos, isFresher: false, isFromApi: true },
+          { list: fsCombos, isFresher: true, isFromApi: false },
+        ]
+      : [
+          { list: fsCombos, isFresher: false, isFromApi: false },
+          { list: apiCombos, isFresher: true, isFromApi: true },
+        ];
 
-  for (const { list, isFresher } of orderedComboSources) {
+  for (const { list, isFresher, isFromApi } of orderedComboSources) {
     for (const c of list) {
+      if (c.settlementStatus === 'PENDING') {
+        if (apiIsAuthoritative && !isFromApi) continue;
+        const legs = Array.isArray(c.selections) ? c.selections : [];
+        if (legs.length === 0 || !legs.every((leg) => allowedPendingPredIds.has(leg.predictionId))) {
+          continue;
+        }
+      }
       const prev = comboMap.get(c.id);
       if (
         !prev ||
@@ -300,10 +354,11 @@ function mergeSources(
       fsData?.metadata?.nextScheduledRunIso ||
       new Date().toISOString(),
     scheduleTimeUtc3: apiData?.metadata?.scheduleTimeUtc3 || fsData?.metadata?.scheduleTimeUtc3 || '00:00',
+    slateDateUtc3: todayUtc3,
     coverageNote:
       apiData?.metadata?.coverageNote ||
       fsData?.metadata?.coverageNote ||
-      'Covers major domestic leagues and continental tournaments with daily previews.',
+      'Covers major domestic leagues and continental tournaments for Your Daily Analyst.',
     supportedLeagues: apiData?.metadata?.supportedLeagues ?? [],
     activeModelVersion:
       apiData?.metadata?.activeModelVersion || fsData?.metadata?.activeModelVersion || 'v3.3-auto',
@@ -314,8 +369,9 @@ function mergeSources(
   const cardMap = new Map<string, PlayerCardPrediction>();
   for (const c of cached.cardPredictions ?? []) {
     if (c.verificationStatus !== 'VERIFIED' || c.lineupStatus === 'SUPERSEDED') continue;
-    const ko = Date.parse(c.kickoffIso);
-    if (c.settlementStatus !== 'PENDING' || (Number.isFinite(ko) && ko >= minPendingEpoch)) {
+    if (c.settlementStatus !== 'PENDING') {
+      cardMap.set(c.id, c);
+    } else if (!apiIsAuthoritative && isPendingCardAllowed(c)) {
       cardMap.set(c.id, c);
     }
   }
@@ -324,13 +380,14 @@ function mergeSources(
       cardMap.delete(c.id);
       continue;
     }
-    if (c.verificationStatus === 'VERIFIED') {
-      const prev = cardMap.get(c.id);
-      if (
-        !prev ||
-        c.settlementStatus !== 'PENDING' ||
-        (prev.settlementStatus === 'PENDING' && (c.updatedAt || '') >= (prev.updatedAt || ''))
-      ) {
+    if (c.verificationStatus !== 'VERIFIED') continue;
+    const prev = cardMap.get(c.id);
+    if (c.settlementStatus !== 'PENDING') {
+      if (!prev || prev.settlementStatus === 'PENDING' || (c.updatedAt || '') >= (prev.updatedAt || '')) {
+        cardMap.set(c.id, c);
+      }
+    } else if (!apiIsAuthoritative && isPendingCardAllowed(c)) {
+      if (!prev || (prev.settlementStatus === 'PENDING' && (c.updatedAt || '') >= (prev.updatedAt || ''))) {
         cardMap.set(c.id, c);
       }
     }
@@ -340,13 +397,14 @@ function mergeSources(
       cardMap.delete(c.id);
       continue;
     }
-    if (c.verificationStatus === 'VERIFIED') {
-      const prev = cardMap.get(c.id);
-      if (
-        !prev ||
-        c.settlementStatus !== 'PENDING' ||
-        (prev.settlementStatus === 'PENDING' && (c.updatedAt || '') >= (prev.updatedAt || ''))
-      ) {
+    if (c.verificationStatus !== 'VERIFIED') continue;
+    const prev = cardMap.get(c.id);
+    if (c.settlementStatus !== 'PENDING') {
+      if (!prev || prev.settlementStatus === 'PENDING' || (c.updatedAt || '') >= (prev.updatedAt || '')) {
+        cardMap.set(c.id, c);
+      }
+    } else if (isPendingCardAllowed(c)) {
+      if (!prev || (prev.settlementStatus === 'PENDING' && (c.updatedAt || '') >= (prev.updatedAt || ''))) {
         cardMap.set(c.id, c);
       }
     }
@@ -358,8 +416,9 @@ function mergeSources(
   const attackerMap = new Map<string, PlayerAttackerPrediction>();
   for (const a of cached.attackerPredictions ?? []) {
     if (a.verificationStatus !== 'VERIFIED' || a.lineupStatus === 'SUPERSEDED') continue;
-    const ko = Date.parse(a.kickoffIso);
-    if (a.settlementStatus !== 'PENDING' || (Number.isFinite(ko) && ko >= minPendingEpoch)) {
+    if (a.settlementStatus !== 'PENDING') {
+      attackerMap.set(a.id, a);
+    } else if (!apiIsAuthoritative && isPendingAttackerAllowed(a)) {
       attackerMap.set(a.id, a);
     }
   }
@@ -368,13 +427,14 @@ function mergeSources(
       attackerMap.delete(a.id);
       continue;
     }
-    if (a.verificationStatus === 'VERIFIED') {
-      const prev = attackerMap.get(a.id);
-      if (
-        !prev ||
-        a.settlementStatus !== 'PENDING' ||
-        (prev.settlementStatus === 'PENDING' && (a.updatedAt || '') >= (prev.updatedAt || ''))
-      ) {
+    if (a.verificationStatus !== 'VERIFIED') continue;
+    const prev = attackerMap.get(a.id);
+    if (a.settlementStatus !== 'PENDING') {
+      if (!prev || prev.settlementStatus === 'PENDING' || (a.updatedAt || '') >= (prev.updatedAt || '')) {
+        attackerMap.set(a.id, a);
+      }
+    } else if (!apiIsAuthoritative && isPendingAttackerAllowed(a)) {
+      if (!prev || (prev.settlementStatus === 'PENDING' && (a.updatedAt || '') >= (prev.updatedAt || ''))) {
         attackerMap.set(a.id, a);
       }
     }
@@ -384,13 +444,14 @@ function mergeSources(
       attackerMap.delete(a.id);
       continue;
     }
-    if (a.verificationStatus === 'VERIFIED') {
-      const prev = attackerMap.get(a.id);
-      if (
-        !prev ||
-        a.settlementStatus !== 'PENDING' ||
-        (prev.settlementStatus === 'PENDING' && (a.updatedAt || '') >= (prev.updatedAt || ''))
-      ) {
+    if (a.verificationStatus !== 'VERIFIED') continue;
+    const prev = attackerMap.get(a.id);
+    if (a.settlementStatus !== 'PENDING') {
+      if (!prev || prev.settlementStatus === 'PENDING' || (a.updatedAt || '') >= (prev.updatedAt || '')) {
+        attackerMap.set(a.id, a);
+      }
+    } else if (isPendingAttackerAllowed(a)) {
+      if (!prev || (prev.settlementStatus === 'PENDING' && (a.updatedAt || '') >= (prev.updatedAt || ''))) {
         attackerMap.set(a.id, a);
       }
     }
@@ -572,7 +633,7 @@ export const App: React.FC = () => {
         setLoadError(
           parseFriendlyError(
             apiErr ?? new Error('Unable to reach the matchday feed right now.'),
-            'Could not load matchday previews'
+            'Could not load Your Daily Analyst'
           )
         );
       }
@@ -732,7 +793,7 @@ export const App: React.FC = () => {
                   PitchIQ
                 </div>
                 <div className="text-[10px] font-mono-num font-semibold text-[var(--text-muted)] mt-0.5">
-                  Matchday Previews
+                  Your Daily Analyst
                 </div>
               </div>
             </button>

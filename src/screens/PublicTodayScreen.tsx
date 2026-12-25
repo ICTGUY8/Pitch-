@@ -2,11 +2,10 @@ import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { Clock, FilterX, Loader2 } from 'lucide-react';
 import type { MatchPrediction, PlayerCardPrediction, PublicDashboardPayload } from '../types/pitch';
 import {
-  formatLocalDate,
-  formatLocalDateReadable,
   formatLocalDateTime,
   formatLocalTime,
-  getLocalDateKey,
+  formatUtc3Date,
+  formatUtc3DateReadable,
   sanitizePublicCopy,
 } from '../utils/formatting';
 import { MatchCard, MatchCardSkeleton } from '../components/MatchCard';
@@ -18,6 +17,10 @@ import {
   TacticalShieldIcon,
 } from '../components/PitchIcons';
 import { isEligibleVerifiedPlayerPick } from '../engine/performanceEvaluator';
+import {
+  isAllowedKickoffTimeUtc3,
+  resolveActiveSlateDateUtc3,
+} from '../engine/dailyWindowAndCardRules';
 const ThreeCompetitionOrbitHero = lazy(() => import('../components/ThreeCompetitionOrbitHero').then((module) => ({ default: module.ThreeCompetitionOrbitHero }))); 
 import {
   matchesCompetitionFilter,
@@ -42,7 +45,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
 }) => {
   const [selectedCompetitionCode, setSelectedCompetitionCode] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const todayLocalStr = getLocalDateKey(nowMs);
+  const activeSlateUtc3 = resolveActiveSlateDateUtc3(data?.metadata?.slateDateUtc3, nowMs);
   useEffect(() => {
     const updateClock = () => setNowMs(Date.now());
     const timer = window.setInterval(updateClock, 60_000);
@@ -53,31 +56,30 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
     };
   }, []);
 
-  // Strict browser-local calendar date filtering so tomorrow's UTC+3 games stay separated
+  // Show active UTC+3 daily slate immediately from 00:00 UTC+3 onward (13:00-23:59 UTC+3 kickoffs), formatted in each visitor's local clock
   const todayPredictions = useMemo(() => {
     if (!data) return [];
     const minKickoffMs = nowMs - 3 * 3_600_000;
     return data.predictions
       .filter((p) => {
         if (p.verificationStatus !== 'VERIFIED' || p.settlementStatus !== 'PENDING') return false;
-        const localDay = formatLocalDate(p.kickoffIso);
-        if (localDay !== todayLocalStr) return false;
+        if (!isAllowedKickoffTimeUtc3(p.kickoffIso, activeSlateUtc3)) return false;
         const koMs = Date.parse(p.kickoffIso);
         return Number.isFinite(koMs) ? koMs >= minKickoffMs : true;
       })
       .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
-  }, [data, todayLocalStr, nowMs]);
+  }, [data, activeSlateUtc3, nowMs]);
 
   const upcomingPredictions = useMemo(() => {
     if (!data) return [];
     return data.predictions
       .filter((p) => {
         if (p.verificationStatus !== 'VERIFIED' || p.settlementStatus !== 'PENDING') return false;
-        const localDay = formatLocalDate(p.kickoffIso);
-        return Boolean(localDay && localDay > todayLocalStr);
+        const predUtc3Date = p.matchDateUtc3 || formatUtc3Date(p.kickoffIso);
+        return Boolean(predUtc3Date && predUtc3Date > activeSlateUtc3);
       })
       .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
-  }, [data, todayLocalStr]);
+  }, [data, activeSlateUtc3]);
 
   const featuredCards = useMemo(() => {
     const minKickoffMs = nowMs - 3 * 3_600_000;
@@ -85,12 +87,13 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
       .filter((c) => {
         if (!isEligibleVerifiedPlayerPick(c)) return false;
         if (c.settlementStatus !== 'PENDING') return false;
+        if (!isAllowedKickoffTimeUtc3(c.kickoffIso, activeSlateUtc3)) return false;
         const koMs = Date.parse(c.kickoffIso);
         return !Number.isFinite(koMs) || koMs >= minKickoffMs;
       })
       .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso))
       .slice(0, 4);
-  }, [data?.cardPredictions, nowMs]);
+  }, [data?.cardPredictions, activeSlateUtc3, nowMs]);
 
   const parsedCompetitions = useMemo(
     () => parseTrackedCompetitions(data?.metadata?.supportedLeagues),
@@ -141,7 +144,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
             <div className="space-y-3">
               <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--accent)]">
                 <TacticalShieldIcon className="w-4 h-4 shrink-0" />
-                <span>{formatLocalDateReadable(todayLocalStr)}</span>
+                <span>{formatUtc3DateReadable(activeSlateUtc3)}</span>
               </div>
 
               <h1 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-[var(--text-primary)] leading-[1.08]">

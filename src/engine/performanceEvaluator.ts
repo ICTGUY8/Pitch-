@@ -6,6 +6,7 @@ import type {
   PlayerAttackerPrediction,
   PlayerCardPrediction,
 } from '../types/pitch';
+import { isEligiblePendingCardPosition, isMajorCardLeague } from './dailyWindowAndCardRules';
 
 export function settlePrediction(
   prediction: MatchPrediction,
@@ -125,7 +126,12 @@ export function evaluatePerformance(
     (p) => p.settlementStatus === 'PENDING' || p.settlementStatus === 'UNVERIFIED'
   ).length;
 
-  const verifiedCards = cardPredictions.filter((c) => isEligibleVerifiedPlayerPick(c));
+  const verifiedCards = cardPredictions.filter(
+    (c) =>
+      isEligibleVerifiedPlayerPick(c) &&
+      (c.settlementStatus !== 'PENDING' ||
+        (isMajorCardLeague(c.competition) && isEligiblePendingCardPosition(c.position)))
+  );
   const settledCards = verifiedCards.filter(
     (c) => c.settlementStatus === 'WON' || c.settlementStatus === 'LOST'
   );

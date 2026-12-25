@@ -17,6 +17,8 @@ export type ProviderType =
   | 'GROQ'
   | 'OPENAI'
   | 'ANTHROPIC'
+  | 'COHERE'
+  | 'MISTRAL'
   | 'CUSTOM_OPENAI'
   | 'NVIDIA'
   | 'FOOTBALL_DATA'
@@ -38,6 +40,10 @@ export interface ProviderOptions {
   maxTokens?: number;
   enableThinking?: boolean | null;
   manualModels?: string[];
+  includePaidModels?: boolean;
+  authMode?: 'bearer' | 'x-api-key' | 'custom-header';
+  authHeaderName?: string;
+  protocol?: 'openai-compat' | 'anthropic-native';
 }
 
 export interface ProviderConfig {
@@ -58,6 +64,7 @@ export interface ProviderConfig {
   failureCount: number;
   lastError?: string | null;
   providerOptions?: ProviderOptions;
+  userLockedModels?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -90,6 +97,7 @@ export interface AiAgentConfig {
   enabled: boolean;
   assignedModelId: string;
   fallbackModelId: string;
+  assignmentLockedByOwner?: boolean;
   lastTaskStatus: string;
   tasksCompleted: number;
   createdAt: string;
@@ -476,6 +484,36 @@ export interface PostMortemProviderContribution {
   lastRunAt: string;
 }
 
+export interface PostMortemBucketStat {
+  key: string;
+  wins: number;
+  losses: number;
+  total: number;
+  hitRate: number;
+}
+
+export interface PostMortemRiskRule {
+  id: string;
+  scope: 'COMPETITION' | 'PRICING_SOURCE' | 'STATS_BASIS' | 'ODDS_BAND';
+  targetKey: string;
+  action: 'PENALIZE' | 'BLOCK';
+  hitRate: number;
+  sampleSize: number;
+  probPenalty: number;
+  reason: string;
+}
+
+export interface PostMortemStructuredMemory {
+  byCompetition: PostMortemBucketStat[];
+  byMarket: PostMortemBucketStat[];
+  byOddsBand: PostMortemBucketStat[];
+  byStatsBasis: PostMortemBucketStat[];
+  byPricingSource: PostMortemBucketStat[];
+  byXgBand: PostMortemBucketStat[];
+  activeRules: PostMortemRiskRule[];
+  updatedAt: string;
+}
+
 export interface PostMortemState {
   lastAnalyzedIso: string | null;
   analyzedPredictionIds: string[];
@@ -492,6 +530,17 @@ export interface PostMortemState {
   lessons: PostMortemLesson[];
   calibrationHistory: ThresholdCalibrationEvent[];
   providerContributions?: PostMortemProviderContribution[];
+  structuredMemory?: PostMortemStructuredMemory;
+  calibrationFit?: {
+    logitScale: number;
+    sampleSize: number;
+    meanPredictedBefore: number;
+    meanPredictedAfter: number;
+    actualHitRate: number;
+    brierBefore: number;
+    brierAfter: number;
+    updatedAt: string;
+  };
   lastSummary: string | null;
 }
 
@@ -557,6 +606,7 @@ export interface PublicDashboardPayload {
     lastRunIso: string | null;
     nextScheduledRunIso: string;
     scheduleTimeUtc3: string;
+    slateDateUtc3?: string;
     coverageNote: string;
     supportedLeagues: string[];
     activeCompetitionsCount?: number;
@@ -593,4 +643,34 @@ export interface AdminDashboardPayload {
     cachedCrestsCount: number;
     cachedPlayerPhotosCount: number;
   } | null;
+  apiAnything?: {
+    enabled: boolean;
+    autoDiscover?: boolean;
+    autoLearn?: boolean;
+    maxCallsPerRun?: number;
+    rules: Array<{
+      id: string;
+      site: string;
+      operation: string;
+      allowedParams: string[];
+      cacheMinutes: number;
+      label?: string;
+      origin?: 'MANUAL' | 'AUTO_AGENT';
+      purpose?: string;
+      paused?: boolean;
+      hitCount?: number;
+      lastUsedAt?: string | null;
+    }>;
+    recentActivity?: Array<{
+      ts: string;
+      action: 'SEARCH' | 'OPS' | 'REGISTER' | 'CALL' | 'LEARN';
+      target: string;
+      ok: boolean;
+      note: string;
+    }>;
+    lastStatus?: 'IDLE' | 'OK' | 'ERROR';
+    lastMessage?: string | null;
+    lastTestedAt?: string | null;
+    lastLatencyMs?: number;
+  };
 }

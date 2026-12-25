@@ -127,7 +127,7 @@ export function classifyKickoffWindow(
   if (matchDate > todayUtc3) return 'HORIZON';
   const shifted = new Date(epochMs + UTC3_OFFSET_MS);
   const hour = shifted.getUTCHours();
-  if (hour < 12) return 'EARLY';
+  if (hour < 13) return 'EARLY';
   if (hour < 16) return 'MIDDAY';
   if (hour < 21) return 'PRIME';
   return 'LATE';
@@ -383,21 +383,26 @@ export function selectBalancedShortlist(
   const ranked = [...candidates].sort((a, b) => compositeScore(b) - compositeScore(a));
   const selected: MatchPrediction[] = [];
   const selectedIds = new Set<string>();
+  const selectedFixtures = new Set<string>();
   const leagueCounts = new Map<string, number>();
 
   const trySelect = (c: MatchPrediction, enforceLeagueCap: boolean): boolean => {
-    if (selected.length >= maxShortlist || selectedIds.has(c.id)) return false;
+    const fxKey = c.fixtureId || `${c.homeTeam}__${c.awayTeam}__${c.matchDateUtc3}`;
+    if (selected.length >= maxShortlist || selectedIds.has(c.id) || selectedFixtures.has(fxKey)) {
+      return false;
+    }
     const normLeague = c.competition.toLowerCase().trim();
     const lc = leagueCounts.get(normLeague) ?? 0;
     if (enforceLeagueCap && lc >= softPerLeagueOnPass1) return false;
     selected.push(c);
     selectedIds.add(c.id);
+    selectedFixtures.add(fxKey);
     leagueCounts.set(normLeague, lc + 1);
     return true;
   };
 
-  // Pass 1: Guarantee top picks inside each active Kickoff Window
-  const windowOrder: KickoffWindow[] = ['EARLY', 'MIDDAY', 'PRIME', 'LATE', 'HORIZON'];
+  // Pass 1: Guarantee top picks inside each active Kickoff Window (13:00-23:59 UTC+3 first)
+  const windowOrder: KickoffWindow[] = ['MIDDAY', 'PRIME', 'LATE', 'EARLY', 'HORIZON'];
   for (const win of windowOrder) {
     let added = 0;
     for (const c of ranked) {
@@ -431,7 +436,7 @@ export function selectBalancedShortlist(
 
 /**
  * Selects fixtures for the Player Markets pipeline (Cards, Score/Assist, 2+ SoT)
- * balancing shortlisted matches first, then window × tier diversity up to maxFixtures.
+ * balancing shortlisted matches first, then active 13:00–23:59 UTC+3 window × tier diversity up to maxFixtures.
  */
 export function selectBalancedPlayerFixtures(
   fixtures: FootballFixture[],
@@ -478,12 +483,12 @@ export function selectBalancedPlayerFixtures(
     result.push(fx);
   }
 
-  // Spread non-shortlisted slots across kickoff windows first
-  const windows: KickoffWindow[] = ['EARLY', 'MIDDAY', 'PRIME', 'LATE', 'HORIZON'];
+  // Spread non-shortlisted slots across active 13:00–23:59 UTC+3 kickoff windows first
+  const windows: KickoffWindow[] = ['MIDDAY', 'PRIME', 'LATE', 'EARLY', 'HORIZON'];
   for (const win of windows) {
     let winAdded = 0;
     for (const fx of others) {
-      if (result.length >= maxFixtures || winAdded >= 3) break;
+      if (result.length >= maxFixtures || winAdded >= 4) break;
       if (seen.has(fx.id)) continue;
       if ((fx.kickoffWindow ?? 'PRIME') !== win) continue;
       seen.add(fx.id);

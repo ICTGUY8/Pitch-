@@ -1,12 +1,16 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
+
+const execFileAsync = promisify(execFile);
 import type {
   AdminDashboardPayload,
   AgentTaskRecord,
@@ -59,17 +63,30 @@ import {
   type FlashscoreH2hParsed,
   type FlashscoreIncident,
   type FlashscoreLineupsParsed,
+  type FlashscoreLive1x2Odds,
   type FlashscoreMatchStatsParsed,
   type FlashscoreParsedFixture,
   type FlashscoreStandingsTable,
   parseFlashscoreH2hHtml,
   parseFlashscoreLineupsHtml,
+  parseFlashscoreMatch1x2Odds,
   parseFlashscoreMobiHtml,
   parseFlashscoreStandingsHtml,
   parseFlashscoreStatsHtml,
   parseFlashscoreSummaryIncidentsHtml,
   parseFlashscoreTavilyText,
 } from './src/engine/flashscoreParser.ts';
+import {
+  type EspnParsedMatchOdds,
+  type Parsed365ScoresFixture,
+  type Parsed365ScoresPlayerCandidate,
+  deriveGoalMarketPricesFrom1x2,
+  mapCompetitionToEspnSlugs,
+  parse365ScoresGamePlayerCandidates,
+  parse365ScoresGamesList,
+  parse365ScoresStandings,
+  parseEspnScoreboardOdds,
+} from './src/engine/publicOddsHarvester.ts';
 import {
   FotMobCircuitBreaker,
   type FotMobLeagueSsrParsed,
@@ -118,6 +135,58 @@ import {
   isWithinOddsBand,
   scorelineMatrix,
 } from './src/engine/poissonEngine.ts';
+import {
+  buildCompatChatPayload,
+  buildProviderAuthHeaders,
+  extractDiscoveredModelList,
+  isOfficialAnthropicHost,
+  isOpenRouterModelFree,
+  normalizeProviderBaseUrl,
+  resolveEffectiveBaseUrl,
+  shouldBootstrapRediscoverProvider,
+  shouldBootstrapUpdateAgent,
+} from './src/engine/providerHelpers.ts';
+import {
+  computeBalancedThreshold,
+  computePostMortemMemoryStats,
+  dedupePendingPredictionsByFixture,
+  evaluatePostMortemRiskGate,
+  selectBestGoalsMarketPerFixture,
+} from './src/engine/postMortemEngine.ts';
+import {
+  type ApiAnythingActivityEntry,
+  type ApiAnythingConfig,
+  autoRegisterApiAnythingRule,
+  buildDefaultApiAnythingConfig,
+  buildSafeApiAnythingArgs,
+  buildSafeLearnArgs,
+  buildSafeOpsArgs,
+  buildSafePullArgs,
+  buildSafeSearchArgs,
+  extractAssetUrlFromJson,
+  parseApiAnythingJsonEnvelope,
+  parseApiAnythingOpsOutput,
+  parseApiAnythingSearchOutput,
+  sanitizeApiAnythingConfig,
+  selectBestApiAnythingOperation,
+  summarizeApiAnythingOutput,
+} from './src/engine/apiAnythingAdapter.ts';
+import {
+  buildGroundedCardExplanation,
+  isAllowedKickoffTimeUtc3,
+  isDisallowedCardPosition,
+  isEligiblePendingCardPosition,
+  isGenericCardExplanation,
+  isMajorCardLeague,
+  mergePlayerPosition,
+} from './src/engine/dailyWindowAndCardRules.ts';
+import {
+  backfillPredictionMetadata,
+  evaluateTenDistinctCritics,
+  fitCalibrationLogitScale,
+  hasUnanalyzedSettledPicks,
+  selectContextualLessons,
+} from './src/engine/hardeningEngines.ts';
 import {
   generateSpecialCombinations,
 } from './src/engine/oddsCombinationEngine.ts';
@@ -228,6 +297,8 @@ interface ServerState {
   postMortem?: PostMortemState;
   coordinatorSummary?: CoordinatorSlateSummary | null;
   fotmobEnabled?: boolean;
+  apiAnything?: ApiAnythingConfig;
+  apiAnythingCache?: Record<string, { ts: number; summary: string; rawPreview: string }>;
 }
 
 interface PermanentLedgerSnapshot {
@@ -349,6 +420,21 @@ function sanitizeProviderOptions(raw: unknown): ProviderOptions | undefined {
     ).slice(0, 20);
     if (cleanedModels.length > 0) opts.manualModels = cleanedModels;
   }
+  if (typeof obj.includePaidModels === 'boolean') {
+    opts.includePaidModels = obj.includePaidModels;
+  }
+  if (obj.authMode === 'bearer' || obj.authMode === 'x-api-key' || obj.authMode === 'custom-header') {
+    opts.authMode = obj.authMode;
+  }
+  if (typeof obj.authHeaderName === 'string') {
+    const hdr = obj.authHeaderName.trim().replace(/[\r\n:]/g, '');
+    if (/^[a-zA-Z0-9-]{2,64}$/.test(hdr) && !FORBIDDEN_CUSTOM_HEADERS.has(hdr.toLowerCase())) {
+      opts.authHeaderName = hdr;
+    }
+  }
+  if (obj.protocol === 'openai-compat' || obj.protocol === 'anthropic-native') {
+    opts.protocol = obj.protocol;
+  }
   return Object.keys(opts).length > 0 ? opts : undefined;
 }
 
@@ -387,29 +473,19 @@ function buildOpenAiCompatRequest(
   apiKey: string | null,
   modelIdentifier: string,
   prompt: string,
-  defaultMaxTokens: number
+  defaultMaxTokens: number,
+  variant: 'default' | 'max_completion_tokens' | 'no_temperature' = 'default'
 ): { headers: Record<string, string>; body: Record<string, unknown>; isStreaming: boolean } {
   const opts = provider.providerOptions ?? {};
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-    ...sanitizeCustomHeaders(opts.customHeaders),
-  };
+  const headers = buildProviderAuthHeaders(provider.providerType, apiKey, opts, {
+    withJson: true,
+  });
   if (opts.sendConversationIdHeader) {
     const hdrName = opts.conversationIdHeaderName || 'X-River-Conversation-Id';
     headers[hdrName] = crypto.randomUUID().toLowerCase();
   }
   const isStreaming = Boolean(opts.streaming);
-  const body: Record<string, unknown> = {
-    model: modelIdentifier,
-    stream: isStreaming,
-    temperature: typeof opts.temperature === 'number' ? opts.temperature : 0.4,
-    max_tokens: typeof opts.maxTokens === 'number' ? Math.max(defaultMaxTokens, opts.maxTokens) : defaultMaxTokens,
-    messages: [{ role: 'user', content: prompt }],
-  };
-  if (typeof opts.enableThinking === 'boolean') {
-    body.chat_template_kwargs = { enable_thinking: opts.enableThinking };
-  }
+  const body = buildCompatChatPayload(modelIdentifier, prompt, defaultMaxTokens, opts, variant);
   return { headers, body, isStreaming };
 }
 
@@ -479,6 +555,8 @@ function getEnvKeyFlags(): Record<string, boolean> {
     GROQ_API_KEY: Boolean(cleanSecretStr(process.env.GROQ_API_KEY)),
     OPENAI_API_KEY: Boolean(cleanSecretStr(process.env.OPENAI_API_KEY)),
     ANTHROPIC_API_KEY: Boolean(cleanSecretStr(process.env.ANTHROPIC_API_KEY)),
+    COHERE_API_KEY: Boolean(cleanSecretStr(process.env.COHERE_API_KEY)),
+    MISTRAL_API_KEY: Boolean(cleanSecretStr(process.env.MISTRAL_API_KEY)),
     NVIDIA_API_KEY: Boolean(cleanSecretStr(process.env.NVIDIA_API_KEY)),
     FOOTBALL_DATA_API_KEY: Boolean(cleanSecretStr(process.env.FOOTBALL_DATA_API_KEY)),
     API_FOOTBALL_KEY: Boolean(cleanSecretStr(process.env.API_FOOTBALL_KEY)),
@@ -618,17 +696,23 @@ function loadSecrets(): ServerSecrets {
   return fresh;
 }
 
+function atomicWriteFileSync(targetPath: string, content: string, mode?: number) {
+  const dir = path.dirname(targetPath);
+  const tmpPath = path.join(dir, `.${path.basename(targetPath)}.${process.pid}.${Date.now()}.tmp`);
+  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', ...(mode ? { mode } : {}) });
+  if (mode) {
+    try {
+      fs.chmodSync(tmpPath, mode);
+    } catch {
+      // ignore on filesystems that disallow chmod
+    }
+  }
+  fs.renameSync(tmpPath, targetPath);
+}
+
 function saveSecrets(secrets: ServerSecrets) {
   ensureDataDir();
-  fs.writeFileSync(SECRETS_FILE, JSON.stringify(secrets, null, 2), {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
-  try {
-    fs.chmodSync(SECRETS_FILE, 0o600);
-  } catch {
-    // ignore on filesystems that disallow chmod
-  }
+  atomicWriteFileSync(SECRETS_FILE, JSON.stringify(secrets, null, 2), 0o600);
 }
 
 function maskKeyHint(key: string): string {
@@ -659,6 +743,8 @@ function redactSensitiveText(raw: string, secrets?: ServerSecrets): string {
     process.env.GROQ_API_KEY,
     process.env.OPENAI_API_KEY,
     process.env.ANTHROPIC_API_KEY,
+    process.env.COHERE_API_KEY,
+    process.env.MISTRAL_API_KEY,
     process.env.NVIDIA_API_KEY,
     process.env.FOOTBALL_DATA_API_KEY,
     process.env.API_FOOTBALL_KEY,
@@ -688,6 +774,10 @@ function envKeyForProvider(provider: ProviderConfig): string | null {
       return cleanSecretStr(process.env.OPENAI_API_KEY);
     case 'ANTHROPIC':
       return cleanSecretStr(process.env.ANTHROPIC_API_KEY);
+    case 'COHERE':
+      return cleanSecretStr(process.env.COHERE_API_KEY);
+    case 'MISTRAL':
+      return cleanSecretStr(process.env.MISTRAL_API_KEY);
     case 'NVIDIA':
       return cleanSecretStr(process.env.NVIDIA_API_KEY);
     case 'FOOTBALL_DATA':
@@ -704,12 +794,7 @@ function envKeyForProvider(provider: ProviderConfig): string | null {
 }
 
 function normalizeOpenAiEndpointUrl(rawUrl: string, providerType: ProviderConfig['providerType']): string {
-  const trimmed = rawUrl.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
-  if (providerType === 'OPENAI' && /^https?:\/\/openai\.com$/i.test(trimmed)) {
-    return 'https://api.openai.com/v1';
-  }
-  return trimmed;
+  return normalizeProviderBaseUrl(rawUrl, providerType);
 }
 
 function resolveProviderEndpoint(provider: ProviderConfig): string {
@@ -719,12 +804,8 @@ function resolveProviderEndpoint(provider: ProviderConfig): string {
       : provider.providerType === 'OPENAI' || provider.providerType === 'CUSTOM_OPENAI'
         ? cleanSecretStr(process.env.OPENAI_BASE_URL) || ''
         : '';
-  const candidate = envEndpoint || provider.endpoint?.trim() || '';
-  if (candidate) return normalizeOpenAiEndpointUrl(candidate, provider.providerType);
-  if (provider.providerType === 'OPENAI' || provider.providerType === 'CUSTOM_OPENAI') {
-    return 'https://api.openai.com/v1';
-  }
-  return '';
+  // Owner-saved Base URL ALWAYS takes precedence over env vars
+  return resolveEffectiveBaseUrl(provider.endpoint, envEndpoint, provider.providerType);
 }
 
 const providerAuthBackoffUntil = new Map<string, number>();
@@ -987,27 +1068,17 @@ function loadState(secrets: ServerSecrets): ServerState {
 
       const rawSettings = (raw?.settings || ledger?.settings || {}) as Partial<PipelineSettings>;
       const defaults = buildDefaultSettings();
-      const hasLegacyThresholds =
-        rawSettings.activeModelVersion !== defaults.activeModelVersion &&
-        ((rawSettings.over25Threshold ?? 0.52) > 0.56 || (rawSettings.bttsThreshold ?? 0.52) > 0.56);
-      const needsValueMigration =
-        !rawSettings.activeModelVersion ||
-        rawSettings.activeModelVersion === 'v3.0-funnel' ||
-        hasLegacyThresholds ||
+      const needsCopyMigration =
         rawSettings.coverageNote?.includes('free tier') ||
         rawSettings.scheduleTimeUtc3?.includes('UTC+3');
 
       const mergedSettings: PipelineSettings = {
         ...defaults,
         ...rawSettings,
-        ...(needsValueMigration
+        ...(needsCopyMigration
           ? {
-              over25Threshold: Math.min(rawSettings.over25Threshold ?? 0.52, 0.52),
-              bttsThreshold: Math.min(rawSettings.bttsThreshold ?? 0.52, 0.52),
               scheduleTimeUtc3: defaults.scheduleTimeUtc3,
               coverageNote: defaults.coverageNote,
-              activeModelVersion: defaults.activeModelVersion,
-              lastRunIso: null,
             }
           : {}),
       };
@@ -1015,10 +1086,12 @@ function loadState(secrets: ServerSecrets): ServerState {
       const combinedRawPreds = [
         ...(Array.isArray(raw?.predictions) ? raw.predictions : []),
         ...(Array.isArray(ledger?.predictions) ? ledger.predictions : []),
-      ];
-      const cleanedPredictions = prioritizePredictionsForPersistence(
-        combinedRawPreds.filter(
-          (p) => p.settlementStatus !== 'PENDING' || isWithinOddsBand(p.decimalOdds)
+      ].map((p) => backfillPredictionMetadata(p));
+      const cleanedPredictions = dedupePendingPredictionsByFixture(
+        prioritizePredictionsForPersistence(
+          combinedRawPreds.filter(
+            (p) => p.settlementStatus !== 'PENDING' || isWithinOddsBand(p.decimalOdds)
+          )
         )
       );
 
@@ -1101,9 +1174,8 @@ function loadState(secrets: ServerSecrets): ServerState {
         quotaDayUtc3: raw?.quotaDayUtc3 || todayUtc3,
         quotaMonthUtc3: raw?.quotaMonthUtc3 || monthUtc3,
         quotaMinuteWindowStart: raw?.quotaMinuteWindowStart || Date.now(),
-        lastScheduledRunDateUtc3: needsValueMigration
-          ? null
-          : (raw?.lastScheduledRunDateUtc3 ?? ledger?.lastScheduledRunDateUtc3 ?? null),
+        lastScheduledRunDateUtc3:
+          raw?.lastScheduledRunDateUtc3 ?? ledger?.lastScheduledRunDateUtc3 ?? null,
         fixtures: loadedFixtures,
         predictions: cleanedPredictions,
         cardPredictions: rawCardPreds,
@@ -1124,6 +1196,11 @@ function loadState(secrets: ServerSecrets): ServerState {
         postMortem: mergedPostMortem,
         coordinatorSummary: raw?.coordinatorSummary ?? null,
         fotmobEnabled: raw?.fotmobEnabled !== false,
+        apiAnything: sanitizeApiAnythingConfig(raw?.apiAnything),
+        apiAnythingCache:
+          raw?.apiAnythingCache && typeof raw.apiAnythingCache === 'object'
+            ? raw.apiAnythingCache
+            : {},
       };
       for (const p of state.providers) {
         registerManualModelsForProvider(state, p);
@@ -1162,6 +1239,8 @@ function loadState(secrets: ServerSecrets): ServerState {
     yesterdayBackfilledDateUtc3: null,
     weeklyBackfilledThroughUtc3: null,
     postMortem: buildDefaultPostMortemState(),
+    apiAnything: buildDefaultApiAnythingConfig(),
+    apiAnythingCache: {},
   };
   saveState(initial);
   return initial;
@@ -1266,8 +1345,8 @@ function saveState(state: ServerState) {
     playerPhotoCache: ledgerSnapshot.playerPhotoCache,
     postMortem: ledgerSnapshot.postMortem ?? buildDefaultPostMortemState(),
   };
-  fs.writeFileSync(STATE_FILE, JSON.stringify(trimmed, null, 2), 'utf8');
-  fs.writeFileSync(LEDGER_FILE, JSON.stringify(ledgerSnapshot, null, 2), 'utf8');
+  atomicWriteFileSync(STATE_FILE, JSON.stringify(trimmed, null, 2));
+  atomicWriteFileSync(LEDGER_FILE, JSON.stringify(ledgerSnapshot, null, 2));
 }
 
 interface FirebaseAppletConfig {
@@ -1725,11 +1804,368 @@ function resolveMatchedFixtureTeam(
 // =========================================================================
 // Multi-Provider AI Discovery & Invocation
 // =========================================================================
+function getApiAnythingExecEnv(): NodeJS.ProcessEnv {
+  const browserCandidates = [
+    process.env.API_ANYTHING_BROWSER,
+    '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
+  ].filter((p): p is string => Boolean(p));
+  const resolvedBrowser = browserCandidates.find((p) => {
+    try {
+      return fs.existsSync(p);
+    } catch {
+      return false;
+    }
+  });
+  return {
+    ...process.env,
+    API_ANYTHING_PLAINTEXT: '1',
+    ...(resolvedBrowser ? { API_ANYTHING_BROWSER: resolvedBrowser } : {}),
+  };
+}
+
+async function executeApiAnythingCall(
+  state: ServerState,
+  req: { site: string; operation: string; params?: Record<string, string | number | boolean> },
+  options?: { bypassEnabledCheck?: boolean; bypassCache?: boolean }
+): Promise<{
+  ok: boolean;
+  latencyMs: number;
+  summary: string;
+  rawPreview?: string;
+  error?: string;
+  cached?: boolean;
+}> {
+  const cfg = state.apiAnything ?? buildDefaultApiAnythingConfig();
+  const safe = buildSafeApiAnythingArgs(cfg, req, {
+    bypassEnabledCheck: options?.bypassEnabledCheck,
+  });
+  if (!safe.ok) {
+    return { ok: false, latencyMs: 0, summary: '', error: safe.error };
+  }
+  const cacheMap = (state.apiAnythingCache = state.apiAnythingCache ?? {});
+  const ttlMs = safe.rule.cacheMinutes * 60_000;
+  const hit = cacheMap[safe.cacheKey];
+  if (!options?.bypassCache && hit && Date.now() - hit.ts < ttlMs) {
+    return {
+      ok: true,
+      latencyMs: 0,
+      summary: hit.summary,
+      rawPreview: hit.rawPreview,
+      cached: true,
+    };
+  }
+  const t0 = Date.now();
+  try {
+    const { stdout, stderr } = await execFileAsync('npx', ['-y', 'api-anything', ...safe.args], {
+      shell: false,
+      timeout: 15_000,
+      maxBuffer: 512 * 1024,
+      windowsHide: true,
+      env: getApiAnythingExecEnv(),
+    });
+    const latencyMs = Date.now() - t0;
+    const rawOut = String(stdout || stderr || '').trim();
+    const envCheck = parseApiAnythingJsonEnvelope(rawOut);
+    if (!envCheck.ok) {
+      return {
+        ok: false,
+        latencyMs,
+        summary: '',
+        error: envCheck.error || 'api-anything call returned ok=false',
+      };
+    }
+    const summary = summarizeApiAnythingOutput(rawOut, 260);
+    const rawPreview = rawOut.slice(0, 1200);
+    cacheMap[safe.cacheKey] = { ts: Date.now(), summary, rawPreview };
+    safe.rule.hitCount = (safe.rule.hitCount ?? 0) + 1;
+    safe.rule.lastUsedAt = new Date().toISOString();
+    // Bound cache size
+    const keys = Object.keys(cacheMap);
+    if (keys.length > 120) {
+      for (const oldKey of keys.slice(0, keys.length - 120)) {
+        delete cacheMap[oldKey];
+      }
+    }
+    return { ok: true, latencyMs, summary, rawPreview, cached: false };
+  } catch (err: unknown) {
+    const latencyMs = Date.now() - t0;
+    const errAny = err as { stdout?: unknown; stderr?: unknown; message?: string };
+    const combinedErrOut = String(errAny?.stdout || errAny?.stderr || '').trim();
+    const envCheck = combinedErrOut ? parseApiAnythingJsonEnvelope(combinedErrOut) : null;
+    const msg = envCheck && !envCheck.ok && envCheck.error
+      ? envCheck.error
+      : err instanceof Error
+        ? err.message
+        : 'api-anything invocation failed';
+    return { ok: false, latencyMs, summary: '', error: msg.slice(0, 220) };
+  }
+}
+
+function recordApiAnythingActivity(
+  state: ServerState,
+  entry: Omit<ApiAnythingActivityEntry, 'ts'>
+) {
+  const cfg = (state.apiAnything = state.apiAnything ?? buildDefaultApiAnythingConfig());
+  const next: ApiAnythingActivityEntry = {
+    ts: new Date().toISOString(),
+    action: entry.action,
+    target: String(entry.target || '').slice(0, 100),
+    ok: entry.ok,
+    note: String(entry.note || '').slice(0, 180),
+  };
+  cfg.recentActivity = [next, ...(cfg.recentActivity ?? [])].slice(0, 25);
+}
+
+/**
+ * Autonomous agent bridge for api-anything:
+ * 1) Tries any matching active (non-paused) registered rule first.
+ * 2) When autoDiscover is on and no rule succeeds, searches the catalog, pulls uninstalled
+ *    sites if needed, inspects ops, maps parameters cleanly, auto-registers (origin: AUTO_AGENT),
+ *    executes, and caches the verified JSON payload.
+ * 3) Optionally runs `learn` on an explicitly supplied public HTTPS URL when autoLearn is enabled.
+ */
+async function discoverAndFetchWithApiAnything(
+  state: ServerState,
+  need: {
+    query: string;
+    purpose: string;
+    teamName?: string;
+    competition?: string;
+    dateDdMmYyyy?: string;
+    dateIso?: string;
+    params?: Record<string, string | number | boolean>;
+    learnCandidateUrl?: string;
+    budgetRef?: { spent: number; max: number };
+  }
+): Promise<{
+  ok: boolean;
+  summary: string;
+  rawPreview: string;
+  sourceLabel: string;
+  assetUrl: string | null;
+} | null> {
+  const cfg = (state.apiAnything = state.apiAnything ?? buildDefaultApiAnythingConfig());
+  if (!cfg.enabled) return null;
+  const maxBudget = need.budgetRef?.max ?? cfg.maxCallsPerRun ?? 12;
+  if (need.budgetRef && need.budgetRef.spent >= maxBudget) return null;
+
+  const execEnv = getApiAnythingExecEnv();
+  const activeRules = cfg.rules.filter((r) => !r.paused);
+  const queryTokens = `${need.query} ${need.purpose}`
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length >= 3);
+
+  // 1) Try matching already-registered rule(s)
+  const matchingRules = activeRules.filter((r) => {
+    const hay = `${r.site} ${r.operation} ${r.purpose || ''} ${r.label || ''}`.toLowerCase();
+    return queryTokens.some((tok) => hay.includes(tok));
+  });
+  for (const existingRule of matchingRules.slice(0, 2)) {
+    if (need.budgetRef && need.budgetRef.spent >= maxBudget) return null;
+    const picked = selectBestApiAnythingOperation(
+      [{ operation: existingRule.operation, params: existingRule.allowedParams, readOnly: true }],
+      need
+    );
+    const callParams = picked?.callParams ?? {};
+    const res = await executeApiAnythingCall(state, {
+      site: existingRule.site,
+      operation: existingRule.operation,
+      params: callParams,
+    });
+    if (need.budgetRef && !res.cached) need.budgetRef.spent++;
+    if (res.ok && (res.summary || res.rawPreview)) {
+      return {
+        ok: true,
+        summary: res.summary,
+        rawPreview: res.rawPreview || '',
+        sourceLabel: `Adapter (${existingRule.site}/${existingRule.operation})`,
+        assetUrl: extractAssetUrlFromJson(res.rawPreview || res.summary),
+      };
+    }
+  }
+
+  // 2) Autonomous catalog discovery (search -> pull if needed -> ops -> auto-register -> call)
+  if (cfg.autoDiscover === false) return null;
+  if (need.budgetRef && need.budgetRef.spent >= maxBudget) return null;
+
+  const searchTerms = Array.from(
+    new Set(
+      [need.purpose, 'football', 'scores']
+        .map((t) => t.trim())
+        .filter(Boolean)
+    )
+  );
+  let foundSites: ReturnType<typeof parseApiAnythingSearchOutput> = [];
+  for (const term of searchTerms) {
+    const safeSearch = buildSafeSearchArgs(term);
+    if (!safeSearch.ok) continue;
+    try {
+      const { stdout } = await execFileAsync('npx', ['-y', 'api-anything', ...safeSearch.args], {
+        shell: false,
+        timeout: 12_000,
+        maxBuffer: 256 * 1024,
+        windowsHide: true,
+        env: execEnv,
+      });
+      foundSites = parseApiAnythingSearchOutput(String(stdout || ''));
+      if (foundSites.length > 0) {
+        recordApiAnythingActivity(state, {
+          action: 'SEARCH',
+          target: term,
+          ok: true,
+          note: `Found ${foundSites.length} candidate site(s); top: ${foundSites[0].site}.`,
+        });
+        break;
+      }
+    } catch (err: unknown) {
+      recordApiAnythingActivity(state, {
+        action: 'SEARCH',
+        target: term,
+        ok: false,
+        note: err instanceof Error ? err.message.slice(0, 120) : 'Search failed',
+      });
+    }
+  }
+
+  // 3) Optional bounded public-HTTPS learn fallback when catalog has no match
+  if (foundSites.length === 0 && cfg.autoLearn && need.learnCandidateUrl) {
+    const safeUrlErr = await assertSafePublicDestination(need.learnCandidateUrl);
+    const safeLearn = !safeUrlErr
+      ? buildSafeLearnArgs(need.learnCandidateUrl)
+      : { ok: false as const, error: safeUrlErr };
+    if (safeLearn.ok) {
+      try {
+        await execFileAsync('npx', ['-y', 'api-anything', ...safeLearn.args], {
+          shell: false,
+          timeout: 20_000,
+          maxBuffer: 256 * 1024,
+          windowsHide: true,
+          env: execEnv,
+        });
+        foundSites = [{ site: safeLearn.hostSlug, installed: true, source: 'learned' }];
+        recordApiAnythingActivity(state, {
+          action: 'LEARN',
+          target: safeLearn.hostSlug,
+          ok: true,
+          note: `Auto-learned public site for ${need.purpose}.`,
+        });
+      } catch (err: unknown) {
+        recordApiAnythingActivity(state, {
+          action: 'LEARN',
+          target: safeLearn.hostSlug,
+          ok: false,
+          note: err instanceof Error ? err.message.slice(0, 120) : 'Learn failed',
+        });
+      }
+    }
+  }
+
+  if (foundSites.length === 0) return null;
+
+  for (const candSite of foundSites.slice(0, 3)) {
+    if (need.budgetRef && need.budgetRef.spent >= maxBudget) break;
+    const siteSlug = candSite.site;
+
+    if (candSite.installed === false) {
+      const safePull = buildSafePullArgs(siteSlug);
+      if (safePull.ok) {
+        try {
+          const { stdout } = await execFileAsync('npx', ['-y', 'api-anything', ...safePull.args], {
+            shell: false,
+            timeout: 15_000,
+            maxBuffer: 256 * 1024,
+            windowsHide: true,
+            env: execEnv,
+          });
+          const pullEnv = parseApiAnythingJsonEnvelope(String(stdout || ''));
+          if (!pullEnv.ok) continue;
+        } catch {
+          continue;
+        }
+      }
+    }
+
+    const safeOps = buildSafeOpsArgs(siteSlug);
+    if (!safeOps.ok) continue;
+    let ops: ReturnType<typeof parseApiAnythingOpsOutput> = [];
+    try {
+      const { stdout } = await execFileAsync('npx', ['-y', 'api-anything', ...safeOps.args], {
+        shell: false,
+        timeout: 12_000,
+        maxBuffer: 256 * 1024,
+        windowsHide: true,
+        env: execEnv,
+      });
+      ops = parseApiAnythingOpsOutput(String(stdout || ''));
+      recordApiAnythingActivity(state, {
+        action: 'OPS',
+        target: siteSlug,
+        ok: ops.length > 0,
+        note: ops.length > 0 ? `Discovered ${ops.length} op(s) on ${siteSlug}.` : 'No read ops listed.',
+      });
+    } catch (err: unknown) {
+      recordApiAnythingActivity(state, {
+        action: 'OPS',
+        target: siteSlug,
+        ok: false,
+        note: err instanceof Error ? err.message.slice(0, 120) : 'Ops lookup failed',
+      });
+      continue;
+    }
+
+    const selectedOp = selectBestApiAnythingOperation(ops, need);
+    if (!selectedOp) continue;
+
+    const reg = autoRegisterApiAnythingRule(state.apiAnything ?? cfg, {
+      site: siteSlug,
+      operation: selectedOp.operation,
+      allowedParams: selectedOp.allowedParams,
+      purpose: need.purpose,
+      cacheMinutes: 120,
+    });
+    state.apiAnything = reg.config;
+    if (reg.added && reg.rule) {
+      recordApiAnythingActivity(state, {
+        action: 'REGISTER',
+        target: `${reg.rule.site}/${reg.rule.operation}`,
+        ok: true,
+        note: `Auto-registered for ${need.purpose}.`,
+      });
+    }
+    if (!reg.rule || reg.rule.paused) continue;
+
+    if (need.budgetRef) need.budgetRef.spent++;
+    const finalRes = await executeApiAnythingCall(state, {
+      site: reg.rule.site,
+      operation: reg.rule.operation,
+      params: selectedOp.callParams,
+    });
+    recordApiAnythingActivity(state, {
+      action: 'CALL',
+      target: `${reg.rule.site}/${reg.rule.operation}`,
+      ok: finalRes.ok,
+      note: finalRes.ok ? `Fetched (${finalRes.latencyMs}ms).` : (finalRes.error || 'Failed').slice(0, 120),
+    });
+    if (finalRes.ok && (finalRes.summary || finalRes.rawPreview)) {
+      return {
+        ok: true,
+        summary: finalRes.summary,
+        rawPreview: finalRes.rawPreview || '',
+        sourceLabel: `Adapter (${reg.rule.site}/${reg.rule.operation})`,
+        assetUrl: extractAssetUrlFromJson(finalRes.rawPreview || finalRes.summary),
+      };
+    }
+  }
+  return null;
+}
+
 async function discoverOpenRouterModels(provider: ProviderConfig, apiKey: string | null) {
   const start = Date.now();
-  const base = provider.endpoint.replace(/\/+$/, '');
+  const base = resolveProviderEndpoint(provider) || 'https://openrouter.ai/api/v1';
+  const includePaid = Boolean(provider.providerOptions?.includePaidModels);
   const resp = await fetch(`${base}/models`, {
-    headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+    headers: buildProviderAuthHeaders('OPENROUTER', apiKey, provider.providerOptions),
     redirect: 'error',
     signal: AbortSignal.timeout(20_000),
   });
@@ -1752,28 +2188,27 @@ async function discoverOpenRouterModels(provider: ProviderConfig, apiKey: string
       errorMessage: 'OpenRouter returned a non-JSON response.',
     };
   }
-  const data: any[] = Array.isArray(json?.data) ? json.data : [];
+  const data = extractDiscoveredModelList(json);
   const now = new Date().toISOString();
   const models: AiModelRecord[] = [];
 
   for (const item of data) {
     const id = String(item.id || '');
+    if (!id || NON_CHAT_MODEL_RE.test(id)) continue;
+    const verifiedFree = isOpenRouterModelFree(item);
+    if (!includePaid && !verifiedFree) continue;
     const name = String(item.name || id);
     const contextLen = Number(item.context_length || 0);
-    const promptPrice = Number.parseFloat(item?.pricing?.prompt ?? '-1');
-    const completionPrice = Number.parseFloat(item?.pricing?.completion ?? '-1');
-    const verifiedFree = (promptPrice === 0 && completionPrice === 0) || id.endsWith(':free');
-    if (!verifiedFree) continue;
     const supportedParams: string[] = Array.isArray(item.supported_parameters)
-      ? item.supported_parameters
+      ? item.supported_parameters.map(String)
       : [];
     models.push({
       id: `${provider.id}_${id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120),
       providerId: provider.id,
       providerName: provider.name,
       modelIdentifier: id,
-      displayName: name,
-      freeAvailable: true,
+      displayName: verifiedFree ? name : `${name} (Paid)`,
+      freeAvailable: verifiedFree,
       selectedForPool: false,
       contextCapacity: contextLen,
       supportsReasoning:
@@ -1784,14 +2219,17 @@ async function discoverOpenRouterModels(provider: ProviderConfig, apiKey: string
       supportsTools: supportedParams.includes('tools'),
       available: true,
       latencyMs,
-      lastTestedStatus: 'VERIFIED_FREE',
+      lastTestedStatus: verifiedFree ? 'VERIFIED_FREE' : 'PAID_AVAILABLE',
       createdAt: now,
       updatedAt: now,
     });
   }
 
-  models.sort((a, b) => b.contextCapacity - a.contextCapacity);
-  return { success: true, latencyMs, models: models.slice(0, 50) };
+  // Sort free models first, then larger context window; keep a generous cap so free models are never hidden
+  models.sort(
+    (a, b) => Number(b.freeAvailable) - Number(a.freeAvailable) || b.contextCapacity - a.contextCapacity
+  );
+  return { success: true, latencyMs, models: models.slice(0, includePaid ? 120 : 100) };
 }
 
 async function discoverAnthropicModels(provider: ProviderConfig, apiKey: string | null) {
@@ -1803,7 +2241,7 @@ async function discoverAnthropicModels(provider: ProviderConfig, apiKey: string 
       needsBaseUrl: true,
       models: [] as AiModelRecord[],
       errorMessage:
-        'Base URL is required for this Anthropic (OpenAI-compatible / custom) provider. Enter your Base URL and click Save.',
+        'Base URL is required for this Anthropic (OpenAI-compatible / custom) provider. Enter your Base URL and click Save & Test.',
     };
   }
   const dnsErr = await assertSafePublicDestination(base);
@@ -1815,6 +2253,30 @@ async function discoverAnthropicModels(provider: ProviderConfig, apiKey: string 
       errorMessage: dnsErr,
     };
   }
+  const opts = provider.providerOptions;
+  const manualFallback = (): AiModelRecord[] => {
+    const manualList = opts?.manualModels ?? [];
+    if (manualList.length === 0) return [];
+    const now = new Date().toISOString();
+    return manualList.map((id) => ({
+      id: `${provider.id}_${id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120),
+      providerId: provider.id,
+      providerName: provider.name,
+      modelIdentifier: id,
+      displayName: id,
+      freeAvailable: true,
+      selectedForPool: true,
+      contextCapacity: 200_000,
+      supportsReasoning: true,
+      supportsStructuredOutput: true,
+      supportsTools: true,
+      available: true,
+      latencyMs: 0,
+      lastTestedStatus: 'MANUAL_CONFIGURED',
+      createdAt: now,
+      updatedAt: now,
+    }));
+  };
   if (!apiKey) {
     return {
       success: false,
@@ -1825,39 +2287,38 @@ async function discoverAnthropicModels(provider: ProviderConfig, apiKey: string 
   }
 
   const start = Date.now();
-  const isOfficialAnthropic = (() => {
-    try {
-      return new URL(base).hostname === 'api.anthropic.com';
-    } catch {
-      return false;
-    }
-  })();
+  const useNative = isOfficialAnthropicHost(base) || opts?.protocol === 'anthropic-native';
+  const tryBases = base.endsWith('/v1') ? [base] : [base, `${base}/v1`];
+  const headerSets = useNative
+    ? [
+        buildProviderAuthHeaders('ANTHROPIC', apiKey, { ...opts, authMode: 'x-api-key' }, { forAnthropicNative: true }),
+      ]
+    : [
+        buildProviderAuthHeaders('ANTHROPIC', apiKey, opts),
+        buildProviderAuthHeaders('ANTHROPIC', apiKey, { ...opts, authMode: 'x-api-key' }, { forAnthropicNative: true }),
+      ];
 
-  if (isOfficialAnthropic) {
-    const nativeResp = await fetch(`${base}/models`, {
-      headers: {
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      redirect: 'error',
-      signal: AbortSignal.timeout(15_000),
-    });
-    const latencyMs = Date.now() - start;
-    const body = await nativeResp.text();
-    if (nativeResp.ok) {
+  let lastStatus = 0;
+  let lastBody = '';
+  for (const activeBase of tryBases) {
+    for (const headers of headerSets) {
+      const resp = await fetch(`${activeBase}/models`, {
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
+      });
+      const body = await resp.text();
+      lastStatus = resp.status;
+      lastBody = body;
+      if (!resp.ok) continue;
       const json = safeJsonParse<any>(body);
-      if (!json) {
-        return {
-          success: false,
-          latencyMs,
-          models: [] as AiModelRecord[],
-          errorMessage: 'Anthropic returned a non-JSON model list.',
-        };
-      }
-      const arr: any[] = Array.isArray(json?.data) ? json.data : [];
+      if (!json) continue;
+      const arr = extractDiscoveredModelList(json);
       const now = new Date().toISOString();
-      const models: AiModelRecord[] = arr.slice(0, 25).map((item) => {
-        const id = String(item.id || '');
+      const latencyMs = Date.now() - start;
+      if (activeBase !== base) provider.endpoint = activeBase;
+      const models: AiModelRecord[] = arr.slice(0, 50).map((item) => {
+        const id = String(item.id || item.name || '');
         return {
           id: `${provider.id}_${id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120),
           providerId: provider.id,
@@ -1866,77 +2327,31 @@ async function discoverAnthropicModels(provider: ProviderConfig, apiKey: string 
           displayName: String(item.display_name || id),
           freeAvailable: true,
           selectedForPool: false,
-          contextCapacity: 200_000,
-          supportsReasoning: id.includes('sonnet') || id.includes('opus'),
+          contextCapacity: Number(item.context_window || item.context_length || 200_000),
+          supportsReasoning: id.includes('sonnet') || id.includes('opus') || id.includes('r1'),
           supportsStructuredOutput: true,
           supportsTools: true,
           available: true,
           latencyMs,
-          lastTestedStatus: 'ANTHROPIC_READY',
+          lastTestedStatus: useNative ? 'ANTHROPIC_READY' : 'OPENAI_COMPAT_READY',
           createdAt: now,
           updatedAt: now,
         };
       });
       return { success: true, latencyMs, models };
     }
-    return {
-      success: false,
-      latencyMs,
-      models: [] as AiModelRecord[],
-      errorMessage: `HTTP ${nativeResp.status}: ${body.slice(0, 160)}`,
-    };
   }
 
-  // OpenAI-compatible Bearer /models for Anthropic-compatible proxies
-  const compatResp = await fetch(`${base}/models`, {
-    headers: { Authorization: `Bearer ${apiKey}` },
-    redirect: 'error',
-    signal: AbortSignal.timeout(15_000),
-  });
   const latencyMs = Date.now() - start;
-  const body = await compatResp.text();
-
-  if (compatResp.ok) {
-    const json = safeJsonParse<any>(body);
-    if (!json) {
-      return {
-        success: false,
-        latencyMs,
-        models: [] as AiModelRecord[],
-        errorMessage: `${provider.name} returned a non-JSON model list.`,
-      };
-    }
-    const arr: any[] = Array.isArray(json?.data) ? json.data : [];
-    const now = new Date().toISOString();
-    const models: AiModelRecord[] = arr.slice(0, 35).map((item) => {
-      const id = String(item.id || '');
-      return {
-        id: `${provider.id}_${id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120),
-        providerId: provider.id,
-        providerName: provider.name,
-        modelIdentifier: id,
-        displayName: String(item.display_name || id),
-        freeAvailable: true,
-        selectedForPool: false,
-        contextCapacity: Number(item.context_window || 200_000),
-        supportsReasoning: id.includes('sonnet') || id.includes('opus') || id.includes('r1'),
-        supportsStructuredOutput: true,
-        supportsTools: true,
-        available: true,
-        latencyMs,
-        lastTestedStatus: 'OPENAI_COMPAT_READY',
-        createdAt: now,
-        updatedAt: now,
-      };
-    });
-    return { success: true, latencyMs, models };
+  const manuals = manualFallback();
+  if (manuals.length > 0) {
+    return { success: true, latencyMs, models: manuals };
   }
-
   return {
     success: false,
     latencyMs,
     models: [] as AiModelRecord[],
-    errorMessage: `HTTP ${compatResp.status}: ${body.slice(0, 160)}`,
+    errorMessage: `HTTP ${lastStatus || 0}: ${lastBody.slice(0, 160)}`,
   };
 }
 
@@ -1948,7 +2363,7 @@ async function discoverOpenAiCompatModels(provider: ProviderConfig, apiKey: stri
       latencyMs: 0,
       needsBaseUrl: true,
       models: [] as AiModelRecord[],
-      errorMessage: `Base URL is required for ${provider.name}. Enter the OpenAI-compatible Base URL and click Save.`,
+      errorMessage: `Base URL is required for ${provider.name}. Enter the OpenAI-compatible Base URL and click Save & Test.`,
     };
   }
   const dnsErr = await assertSafePublicDestination(base);
@@ -1969,10 +2384,7 @@ async function discoverOpenAiCompatModels(provider: ProviderConfig, apiKey: stri
     };
   }
   const start = Date.now();
-  const reqHeaders: Record<string, string> = {
-    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-    ...sanitizeCustomHeaders(provider.providerOptions?.customHeaders),
-  };
+  const reqHeaders = buildProviderAuthHeaders(provider.providerType, apiKey, provider.providerOptions);
   if (provider.providerOptions?.sendConversationIdHeader) {
     const hdrName = provider.providerOptions.conversationIdHeaderName || 'X-River-Conversation-Id';
     reqHeaders[hdrName] = crypto.randomUUID().toLowerCase();
@@ -1984,7 +2396,7 @@ async function discoverOpenAiCompatModels(provider: ProviderConfig, apiKey: stri
     signal: AbortSignal.timeout(15_000),
   });
   let bodyStr = await resp.text();
-  if (!resp.ok && resp.status === 404 && !activeBase.endsWith('/v1')) {
+  if (!resp.ok && (resp.status === 404 || resp.status === 405) && !activeBase.endsWith('/v1')) {
     const v1Base = `${activeBase}/v1`;
     const v1Resp = await fetch(`${v1Base}/models`, {
       headers: reqHeaders,
@@ -2040,23 +2452,23 @@ async function discoverOpenAiCompatModels(provider: ProviderConfig, apiKey: stri
       errorMessage: `${provider.name} returned a non-JSON model list.`,
     };
   }
-  const rawArr: any[] = Array.isArray(json?.data) ? json.data : [];
+  const rawArr = extractDiscoveredModelList(json);
   const arr = rawArr.filter((obj) => {
-    const id = String(obj?.id || '');
+    const id = String(obj?.id || obj?.name || '');
     return id && !NON_CHAT_MODEL_RE.test(id);
   });
   const now = new Date().toISOString();
-  const models: AiModelRecord[] = arr.slice(0, 45).map((obj) => {
-    const id = String(obj.id || '');
+  const models: AiModelRecord[] = arr.slice(0, 60).map((obj) => {
+    const id = String(obj.id || obj.name || '');
     return {
       id: `${provider.id}_${id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120),
       providerId: provider.id,
       providerName: provider.name,
       modelIdentifier: id,
-      displayName: id,
+      displayName: String(obj.display_name || id),
       freeAvailable: true,
       selectedForPool: false,
-      contextCapacity: Number(obj.context_window || 32_768),
+      contextCapacity: Number(obj.context_window || obj.context_length || 32_768),
       supportsReasoning: id.toLowerCase().includes('r1') || id.toLowerCase().includes('reason'),
       supportsStructuredOutput: true,
       supportsTools: true,
@@ -2102,35 +2514,32 @@ async function invokeModelText(
       return { success: text.length > 0, text };
     }
 
-    if (provider.providerType === 'ANTHROPIC') {
-      if (!apiKey) return { success: false, text: '', error: 'Missing Anthropic API key' };
-      const base = resolveProviderEndpoint(provider);
-      if (!base) {
-        return {
-          success: false,
-          text: '',
-          error: 'Base URL missing for Anthropic (OpenAI-compatible / custom)',
-        };
-      }
-      const ssrfErr = await assertSafePublicDestination(base);
-      if (ssrfErr) return { success: false, text: '', error: ssrfErr };
+    const base = resolveProviderEndpoint(provider);
+    if (!base) {
+      return {
+        success: false,
+        text: '',
+        error: `Missing Base URL for ${provider.name}. Enter an HTTPS Base URL in Admin.`,
+      };
+    }
+    const ssrfErr = await assertSafePublicDestination(base);
+    if (ssrfErr) return { success: false, text: '', error: ssrfErr };
 
-      const isOfficialAnthropic = (() => {
-        try {
-          return new URL(base).hostname === 'api.anthropic.com';
-        } catch {
-          return false;
-        }
-      })();
+    const useAnthropicNative =
+      provider.providerOptions?.protocol === 'anthropic-native' ||
+      (provider.providerType === 'ANTHROPIC' && isOfficialAnthropicHost(base));
 
-      if (isOfficialAnthropic) {
-        const nativeResp = await fetch(`${base}/messages`, {
+    if (useAnthropicNative) {
+      if (!apiKey) return { success: false, text: '', error: `Missing API key for ${provider.name}` };
+      const tryBases = base.endsWith('/v1') ? [base] : [base, `${base}/v1`];
+      let lastStatus = 0;
+      for (const activeBase of tryBases) {
+        const nativeResp = await fetch(`${activeBase}/messages`, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': apiKey,
-            'anthropic-version': '2023-06-01',
-          },
+          headers: buildProviderAuthHeaders(provider.providerType, apiKey, provider.providerOptions, {
+            forAnthropicNative: true,
+            withJson: true,
+          }),
           body: JSON.stringify({
             model: model.modelIdentifier,
             max_tokens: maxTokens,
@@ -2139,70 +2548,71 @@ async function invokeModelText(
           redirect: 'error',
           signal: AbortSignal.timeout(22_000),
         });
+        lastStatus = nativeResp.status;
+        if (nativeResp.status === 404 && activeBase !== tryBases[tryBases.length - 1]) continue;
         const body = await nativeResp.text();
-        if (!nativeResp.ok) return { success: false, text: '', error: `HTTP ${nativeResp.status}` };
+        if (!nativeResp.ok) return { success: false, text: '', error: `HTTP ${nativeResp.status}: ${body.slice(0, 120)}` };
         const parsed = safeJsonParse<any>(body);
         if (!parsed) return { success: false, text: '', error: 'Invalid JSON response' };
         const txt = (parsed?.content?.[0]?.text ?? '').trim();
         return { success: txt.length > 0, text: txt };
       }
-
-      // OpenAI-compatible /chat/completions call for Anthropic-compatible proxies
-      const compatResp = await fetch(`${base}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: model.modelIdentifier,
-          messages: [{ role: 'user', content: prompt }],
-          max_tokens: maxTokens,
-        }),
-        redirect: 'error',
-        signal: AbortSignal.timeout(22_000),
-      });
-      if (compatResp.ok) {
-        const parsed = safeJsonParse<any>(await compatResp.text());
-        if (!parsed) return { success: false, text: '', error: 'Invalid JSON response' };
-        const txt = (parsed?.choices?.[0]?.message?.content ?? '').trim();
-        return { success: txt.length > 0, text: txt };
-      }
-
-      return { success: false, text: '', error: `HTTP ${compatResp.status}` };
+      return { success: false, text: '', error: `HTTP ${lastStatus}` };
     }
 
-    // OpenAI-compatible (OpenRouter, Groq, OpenAI, Custom/River, Nvidia)
+    // OpenAI-compatible (OpenRouter, Groq, OpenAI, Cohere, Mistral, Nvidia, Anthropic-compat proxies, Custom)
     if (!apiKey && provider.providerType !== 'CUSTOM_OPENAI') {
       return { success: false, text: '', error: `Missing key for ${provider.name}` };
     }
-    const base = resolveProviderEndpoint(provider);
-    if (!base) return { success: false, text: '', error: `Missing Base URL for ${provider.name}` };
-    const ssrfErr = await assertSafePublicDestination(base);
-    if (ssrfErr) return { success: false, text: '', error: ssrfErr };
-    const built = buildOpenAiCompatRequest(
-      provider,
-      apiKey,
-      model.modelIdentifier,
-      prompt,
-      maxTokens
-    );
-    const resp = await fetch(`${base}/chat/completions`, {
-      method: 'POST',
-      headers: built.headers,
-      body: JSON.stringify(built.body),
-      redirect: 'error',
-      signal: AbortSignal.timeout(built.isStreaming ? 40_000 : 22_000),
-    });
-    if (!resp.ok) return { success: false, text: '', error: `HTTP ${resp.status}` };
-    const ctype = (resp.headers.get('content-type') || '').toLowerCase();
-    if (built.isStreaming || ctype.includes('text/event-stream')) {
-      const txt = await readOpenAiSseCompletion(resp);
-      return { success: txt.length > 0, text: txt };
+
+    const tryBases = base.endsWith('/v1') ? [base] : [base, `${base}/v1`];
+    const variants: Array<'default' | 'max_completion_tokens' | 'no_temperature'> = [
+      'default',
+      'max_completion_tokens',
+      'no_temperature',
+    ];
+    let lastError = 'Request failed';
+    for (const activeBase of tryBases) {
+      for (const variant of variants) {
+        const built = buildOpenAiCompatRequest(
+          provider,
+          apiKey,
+          model.modelIdentifier,
+          prompt,
+          maxTokens,
+          variant
+        );
+        const resp = await fetch(`${activeBase}/chat/completions`, {
+          method: 'POST',
+          headers: built.headers,
+          body: JSON.stringify(built.body),
+          redirect: 'error',
+          signal: AbortSignal.timeout(built.isStreaming ? 40_000 : 22_000),
+        });
+        if (resp.ok) {
+          if (activeBase !== base) provider.endpoint = activeBase;
+          const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+          if (built.isStreaming || ctype.includes('text/event-stream')) {
+            const txt = await readOpenAiSseCompletion(resp);
+            return { success: txt.length > 0, text: txt };
+          }
+          const parsed = await resp.json();
+          const rawContent = parsed?.choices?.[0]?.message?.content;
+          const txt = (typeof rawContent === 'string' ? rawContent : '').trim();
+          return { success: txt.length > 0, text: txt };
+        }
+        const errBody = await resp.text().catch(() => '');
+        lastError = `HTTP ${resp.status}: ${errBody.slice(0, 120)}`;
+        if (resp.status === 404 && activeBase !== tryBases[tryBases.length - 1]) {
+          break; // Retry with /v1 appended
+        }
+        // Only try alternate payload shapes on 400/422 compatibility rejections
+        if (resp.status !== 400 && resp.status !== 422) {
+          return { success: false, text: '', error: lastError };
+        }
+      }
     }
-    const parsed = await resp.json();
-    const txt = (parsed?.choices?.[0]?.message?.content ?? '').trim();
-    return { success: txt.length > 0, text: txt };
+    return { success: false, text: '', error: lastError };
   } catch (err: unknown) {
     return {
       success: false,
@@ -2362,9 +2772,10 @@ Weigh context holistically in this priority order:
 
 Hard grounding rules:
 - ONLY pick players whose exact names appear verbatim in the supplied lineup list or verified team-news excerpt.
-- Prefer real midfielders, full-backs, and defenders in high-contact match zones (target up to 3 varied picks across both teams).
-- If no grounded candidate is supported by the evidence, return {"picks": []}.
-- Return strict JSON only: {"picks":[{"playerName":"...","playerTeam":"...","position":"...","bookingProbability":0.58,"bookingAngle":"One concise natural sentence explaining the matchup, tactical, and official context without mentioning weights, models, agents, odds, or probabilities.","supportingFactors":["Concise grounded factor 1","Concise grounded factor 2"],"riskFactors":["Concise grounded risk 1"]}]}
+- STRICTLY EXCLUDE goalkeepers (GK) and strikers/forwards (CF, ST, SS, Striker, Center Forward, Forward). Only pick midfielders, wingbacks, or defenders (CDM, CM, CAM, DM, CB, RB, LB, RWB, LWB).
+- Every bookingAngle MUST cite concrete player/match facts (actual yellow cards, fouls/game, confirmed starter role, or named referee). NEVER use generic boilerplate like "High defensive duel workload" or "tactical recovery foul risk over 75+ minutes".
+- If no grounded non-striker candidate is supported by real disciplinary or referee evidence, return {"picks": []}.
+- Return strict JSON only: {"picks":[{"playerName":"...","playerTeam":"...","position":"...","bookingProbability":0.58,"bookingAngle":"One concise factual sentence citing actual stats/referee/matchup without mentioning weights, models, agents, odds, or probabilities.","supportingFactors":["Concise grounded factor 1","Concise grounded factor 2"],"riskFactors":["Concise grounded risk 1"]}]}
 `.trim();
 
 const ATTACKER_RESEARCH_SKILL = `
@@ -2921,6 +3332,7 @@ async function fetchVerifiedFixturePlayerContext(
       matchPlayerIdentity(p.name, p.team, entry.name, entry.team)
     );
     if (existing) {
+      existing.position = mergePlayerPosition(existing.position, entry.position);
       if (entry.lineupStatus === 'CONFIRMED') existing.lineupStatus = 'CONFIRMED';
       if (!existing.photoUrl && entry.photoUrl) existing.photoUrl = entry.photoUrl;
       if (!existing.apiPlayerId && entry.apiPlayerId) existing.apiPlayerId = entry.apiPlayerId;
@@ -3255,7 +3667,7 @@ async function fetchVerifiedFixturePlayerContext(
             upsertCandidatePlayer({
               name: sp.name,
               team: teamName,
-              position: 'Starter',
+              position: sp.positionId === 11 ? 'Goalkeeper' : 'Starter',
               photoUrl: pPhoto || getCachedPlayerPhoto(state, sp.name, teamName),
               lineupStatus: 'CONFIRMED',
               dataBasis: 'FotMob Official XI',
@@ -3270,9 +3682,20 @@ async function fetchVerifiedFixturePlayerContext(
         }
       }
       for (const pr of fmMatch.playerRows) {
-        if (pr.isGoalkeeper) continue;
         const pPhoto = buildFotMobPlayerPhotoUrl(pr.playerId);
         if (pPhoto) cachePlayerPhoto(state, pr.name, pr.teamName, pPhoto);
+        if (pr.isGoalkeeper) {
+          // Explicitly tag as Goalkeeper so any earlier Starter placeholder gets overwritten and excluded from Cards
+          upsertCandidatePlayer({
+            name: pr.name,
+            team: pr.teamName,
+            position: 'Goalkeeper',
+            photoUrl: pPhoto || getCachedPlayerPhoto(state, pr.name, pr.teamName),
+            lineupStatus: fmMatch.homeStarters.length >= 8 ? 'CONFIRMED' : overallStatus,
+            dataBasis: 'FotMob Match Stats',
+          });
+          continue;
+        }
         upsertCandidatePlayer({
           name: pr.name,
           team: pr.teamName,
@@ -3340,8 +3763,7 @@ async function fetchVerifiedFixturePlayerContext(
     if (fsLineups) {
       const addFsPlayers = (list: Array<{ name: string; shirtNumber: number | null }>, teamName: string) => {
         for (const fp of list) {
-          if (players.some((existing) => matchPlayerIdentity(existing.name, fp.name))) continue;
-          players.push({
+          upsertCandidatePlayer({
             name: fp.name,
             team: teamName,
             position: 'Starter',
@@ -3368,6 +3790,54 @@ async function fetchVerifiedFixturePlayerContext(
         fsStats.homeYellowCards != null && fsStats.awayYellowCards != null ? `YC ${fsStats.homeYellowCards}-${fsStats.awayYellowCards}` : '',
       ].filter(Boolean);
       if (bits.length > 0) evidenceParts.push(`Match stats: ${bits.join(', ')}`);
+    }
+  }
+
+  // Tier 2c: Zero-quota 365scores recent appearance & goal/card candidate fallback when prior tiers lack players
+  if (players.length < 4 && state.apiAnything?.enabled !== false) {
+    const games365 = await fetch365ScoresGamesCached(todayUtc3ForPlayer).catch(() => []);
+    const matched365 = games365.find(
+      (g) =>
+        teamsEquivalent(g.homeTeam, fixture.homeTeam) &&
+        teamsEquivalent(g.awayTeam, fixture.awayTeam)
+    );
+    if (matched365) {
+      const [hPlayers, aPlayers] = await Promise.all([
+        fetch365ScoresRecentPlayersForTeam(matched365.homeId, todayUtc3ForPlayer).catch(() => []),
+        fetch365ScoresRecentPlayersForTeam(matched365.awayId, todayUtc3ForPlayer).catch(() => []),
+      ]);
+      const add365Players = (list: Parsed365ScoresPlayerCandidate[], teamName: string) => {
+        const sorted = [...list].sort(
+          (a, b) =>
+            b.goals * 4 +
+            b.assists * 2 +
+            b.yellowCards -
+            (a.goals * 4 + a.assists * 2 + a.yellowCards)
+        );
+        for (const p of sorted.slice(0, 8)) {
+          // Strict Cards safety: tag non-scorers as 'Outfield' so unverified role players never enter Cards market
+          upsertCandidatePlayer({
+            name: p.name,
+            team: teamName,
+            position: p.goals > 0 ? 'Forward' : 'Outfield',
+            lineupStatus: 'PROJECTED',
+            dataBasis: '365Scores Recent Lineup',
+            goals: p.goals > 0 ? p.goals : undefined,
+            assists: p.assists > 0 ? p.assists : undefined,
+            yellowCardsSeason: p.yellowCards > 0 ? p.yellowCards : undefined,
+          });
+        }
+      };
+      add365Players(hPlayers, fixture.homeTeam);
+      add365Players(aPlayers, fixture.awayTeam);
+      if (hPlayers.length > 0 || aPlayers.length > 0) {
+        if (!primaryBasis || primaryBasis === 'Matchday Team News') {
+          primaryBasis = '365Scores Recent Lineup';
+        }
+        evidenceParts.push(
+          `365Scores recent match squads loaded (${hPlayers.length}H / ${aPlayers.length}A candidates).`
+        );
+      }
     }
   }
 
@@ -3438,12 +3908,19 @@ function selectPlayerPipelineFixtures(
   predictions: MatchPrediction[],
   nowMs: number
 ): FootballFixture[] {
+  const todayUtc3 = getTodayDateUtc3(nowMs);
+  const eligibleFixtures = fixtures.filter((f) => isAllowedKickoffTimeUtc3(f.kickoffIso, todayUtc3));
   const shortlistedIds = new Set(
     predictions
-      .filter((p) => p.verificationStatus === 'VERIFIED' && p.settlementStatus === 'PENDING')
+      .filter(
+        (p) =>
+          p.verificationStatus === 'VERIFIED' &&
+          p.settlementStatus === 'PENDING' &&
+          isAllowedKickoffTimeUtc3(p.kickoffIso, todayUtc3)
+      )
       .map((p) => p.fixtureId)
   );
-  return selectBalancedPlayerFixtures(fixtures, shortlistedIds, nowMs, 40);
+  return selectBalancedPlayerFixtures(eligibleFixtures, shortlistedIds, nowMs, 40);
 }
 
 async function runPlayerMarketsPipeline(
@@ -3614,8 +4091,9 @@ async function runPlayerMarketsPipeline(
         a.lineupStatus === 'CONFIRMED'
     ).length;
 
+    const cardLeagueEligible = isMajorCardLeague(fx.competition);
     const needMoreCards =
-      context.overallStatus === 'CONFIRMED' ? activeConfirmedCards < 3 : true;
+      cardLeagueEligible && (context.overallStatus === 'CONFIRMED' ? activeConfirmedCards < 3 : true);
     const needMoreScoreAssist =
       context.overallStatus === 'CONFIRMED' ? activeConfirmedScoreAssist < 2 : true;
     const needMoreShots =
@@ -3677,13 +4155,13 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
         }
       }
 
-      // Deterministic telemetry supplement strictly from verified roster/lineup entries when AI output is sparse
+      // Deterministic telemetry supplement strictly from verified Defenders/Midfielders with REAL disciplinary stats
       if (rawCardPicks.length < 3 && context.players.length > 0) {
         const cardPool = [...context.players]
-          .filter((p) => !/\b(goalkeeper|keeper|gk)\b/i.test(p.position))
+          .filter((p) => isEligiblePendingCardPosition(p.position))
           .sort((a, b) => {
             const scorePos = (pos: string) =>
-              /midfield/i.test(pos) ? 3 : /defen/i.test(pos) ? 2 : 1;
+              /midfield|\b(cdm|dm|cm|cam|mf)\b/i.test(pos) ? 3 : /defen|\b(cb|rb|lb|rwb|lwb|df)\b/i.test(pos) ? 2 : 1;
             const aScore = scorePos(a.position) * 10 + (a.yellowCardsSeason ?? 0) * 2 + (a.foulsAvg ?? 0) * 3;
             const bScore = scorePos(b.position) * 10 + (b.yellowCardsSeason ?? 0) * 2 + (b.foulsAvg ?? 0) * 3;
             return bScore - aScore;
@@ -3693,6 +4171,36 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
           if (rawCardPicks.some((rp) => rp.playerName && matchPlayerIdentity(cand.name, cand.team, rp.playerName, rp.playerTeam))) {
             continue;
           }
+          const opponent = cand.team === fx.homeTeam ? fx.awayTeam : fx.homeTeam;
+          const groundedAngle = buildGroundedCardExplanation({
+            playerName: cand.name,
+            playerTeam: cand.team,
+            opponent,
+            competition: fx.competition,
+            position: cand.position,
+            lineupStatus: cand.lineupStatus === 'CONFIRMED' ? 'CONFIRMED' : 'PROJECTED',
+            dataBasis: cand.dataBasis,
+            yellowCardsSeason: cand.yellowCardsSeason,
+            foulsAvg: cand.foulsAvg,
+            refereeName: context.refereeName,
+          });
+          // Strict real-data rule: skip candidate rather than fabricating generic boilerplate
+          if (!groundedAngle) continue;
+
+          const factors: string[] = [];
+          if (typeof cand.yellowCardsSeason === 'number' && cand.yellowCardsSeason > 0) {
+            factors.push(`${cand.yellowCardsSeason} yellow card(s) recorded this season.`);
+          }
+          if (typeof cand.foulsAvg === 'number' && cand.foulsAvg > 0) {
+            factors.push(`Averaging ${cand.foulsAvg.toFixed(2)} fouls committed per appearance.`);
+          }
+          if (context.refereeName) {
+            factors.push(`Assigned match official: ${context.refereeName}.`);
+          }
+          if (factors.length === 0) {
+            factors.push(`${cand.lineupStatus === 'CONFIRMED' ? 'Confirmed' : 'Projected'} ${cand.position.toLowerCase()} starter via ${cand.dataBasis}.`);
+          }
+
           rawCardPicks.push({
             playerName: cand.name,
             playerTeam: cand.team,
@@ -3701,13 +4209,8 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
               cardsThreshold + 0.02,
               cand.lineupStatus === 'CONFIRMED' ? 0.57 : 0.54
             ),
-            bookingAngle: `High defensive duel workload in ${fx.competition} transitions against ${cand.team === fx.homeTeam ? fx.awayTeam : fx.homeTeam} increases tactical recovery foul risk over 75+ minutes.`,
-            supportingFactors: [
-              `Projected ${cand.position.toLowerCase()} starter for ${cand.team} via ${cand.dataBasis.toLowerCase()}.`,
-              context.refereeName
-                ? `Match official ${context.refereeName} set for high-tempo league duel.`
-                : `Competitive match tempo with midfield and wide overload duels.`,
-            ],
+            bookingAngle: groundedAngle,
+            supportingFactors: factors.slice(0, 3),
             riskFactors: [
               cand.lineupStatus === 'PROJECTED'
                 ? 'Subject to automatic official starting XI confirmation pre-kickoff.'
@@ -3720,9 +4223,10 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
       for (const pick of rawCardPicks.slice(0, 3)) {
         const playerName = String(pick?.playerName || '').trim().slice(0, 80);
         const rawTeam = String(pick?.playerTeam || '').trim().slice(0, 80);
-        const position = String(pick?.position || 'Midfielder').trim().slice(0, 40) || 'Midfielder';
-        const angle = scrubPublicBookingAngle(String(pick?.bookingAngle || ''));
-        if (playerName.length < 3 || angle.length < 18) continue;
+        const position = String(pick?.position || '').trim().slice(0, 40);
+        const rawAngle = scrubPublicBookingAngle(String(pick?.bookingAngle || ''));
+        if (playerName.length < 3) continue;
+        if (position && isDisallowedCardPosition(position)) continue;
 
         const lineupMatch = context.players.find((lp) =>
           matchPlayerIdentity(lp.name, lp.team, playerName, rawTeam || undefined)
@@ -3733,12 +4237,32 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
           continue;
         }
 
+        if (lineupMatch && isDisallowedCardPosition(lineupMatch.position)) continue;
         const finalName = lineupMatch?.name || playerName;
         const finalTeam = lineupMatch?.team || resolveMatchedFixtureTeam(rawTeam, fx);
         if (!finalTeam) continue;
-        const finalPos = lineupMatch?.position || position;
+        const finalPos = lineupMatch
+          ? mergePlayerPosition(lineupMatch.position, position)
+          : position;
+        if (!isEligiblePendingCardPosition(finalPos)) continue;
         const lineupStatus: PlayerLineupStatus =
           lineupMatch?.lineupStatus === 'CONFIRMED' ? 'CONFIRMED' : 'PROJECTED';
+        const opponent = finalTeam === fx.homeTeam ? fx.awayTeam : fx.homeTeam;
+        const angle = !isGenericCardExplanation(rawAngle)
+          ? rawAngle
+          : buildGroundedCardExplanation({
+              playerName: finalName,
+              playerTeam: finalTeam,
+              opponent,
+              competition: fx.competition,
+              position: finalPos,
+              lineupStatus,
+              dataBasis: lineupMatch?.dataBasis || 'Matchday Team News',
+              yellowCardsSeason: lineupMatch?.yellowCardsSeason,
+              foulsAvg: lineupMatch?.foulsAvg,
+              refereeName: context.refereeName,
+            });
+        if (!angle) continue;
         const dataBasis = lineupMatch?.dataBasis || 'Matchday Team News';
 
         const slug = normalizePlayerToken(`${fx.id}_${finalName}`).replace(/\s+/g, '_').slice(0, 96);
@@ -4869,7 +5393,12 @@ async function settlePlayerCardPredictions(
 
       // Zero-quota FotMob SSR finished events check first (saves API-Football 100/day budget)
       if (fx.fotmobMatchId) {
-        const fmCardRes = await settleCardFromFotMob(fx.fotmobMatchId, card.playerName, getTodayDateUtc3());
+        const fmCardRes = await settleCardFromFotMob(
+          fx.fotmobMatchId,
+          card.playerName,
+          card.playerTeam,
+          getTodayDateUtc3()
+        );
         if (fmCardRes) {
           settled++;
           return {
@@ -4920,7 +5449,14 @@ async function settlePlayerCardPredictions(
 
       if (fx.flashscoreMatchId) {
         fotmobCircuitBreaker.recordFallback('flashscore');
-        const fsRes = await settleCardFromFlashscore(fx.flashscoreMatchId, card.playerName, getTodayDateUtc3());
+        const fsRes = await settleCardFromFlashscore(
+          fx.flashscoreMatchId,
+          card.playerName,
+          card.playerTeam,
+          fx.homeTeam,
+          fx.awayTeam,
+          getTodayDateUtc3()
+        );
         if (fsRes) {
           settled++;
           return {
@@ -4976,6 +5512,7 @@ async function settlePlayerAttackerPredictions(
         const fmAttRes = await settleAttackerFromFotMob(
           fx.fotmobMatchId,
           att.playerName,
+          att.playerTeam,
           att.marketType,
           getTodayDateUtc3()
         );
@@ -5057,7 +5594,14 @@ async function settlePlayerAttackerPredictions(
       // Zero-quota Flashscore.mobi Summary fallback for Score or Assist settlement
       if (att.marketType === 'SCORE_OR_ASSIST' && fx.flashscoreMatchId) {
         fotmobCircuitBreaker.recordFallback('flashscore');
-        const fsRes = await settleAttackerFromFlashscore(fx.flashscoreMatchId, att.playerName, getTodayDateUtc3());
+        const fsRes = await settleAttackerFromFlashscore(
+          fx.flashscoreMatchId,
+          att.playerName,
+          att.playerTeam,
+          fx.homeTeam,
+          fx.awayTeam,
+          getTodayDateUtc3()
+        );
         if (fsRes) {
           settled++;
           return {
@@ -5108,6 +5652,11 @@ const fsH2hMemoryCache = new Map<string, { dateUtc3: string; data: FlashscoreH2h
 const fsLineupsMemoryCache = new Map<string, { dateUtc3: string; data: FlashscoreLineupsParsed }>();
 const fsStatsMemoryCache = new Map<string, { dateUtc3: string; data: FlashscoreMatchStatsParsed }>();
 const fsIncidentsMemoryCache = new Map<string, { dateUtc3: string; data: FlashscoreIncident[] }>();
+const fs1x2OddsMemoryCache = new Map<string, { dateUtc3: string; data: FlashscoreLive1x2Odds | null }>();
+const espnScoreboardOddsCache = new Map<string, { dateUtc3: string; data: EspnParsedMatchOdds[] }>();
+const three65GamesByDayCache = new Map<string, Parsed365ScoresFixture[]>();
+const three65StandingsCache = new Map<string, { dateUtc3: string; data: ReturnType<typeof parse365ScoresStandings> }>();
+const three65TeamPlayersCache = new Map<string, { dateUtc3: string; data: Parsed365ScoresPlayerCandidate[] }>();
 
 // =========================================================================
 // Unified FotMob Public SSR Client + Circuit Breaker + Intelligence Hub
@@ -5280,18 +5829,22 @@ async function buildUnifiedMatchIntelligence(
 async function settleCardFromFotMob(
   fotmobMatchId: string,
   playerName: string,
+  playerTeam: string | undefined,
   todayUtc3: string
 ): Promise<{ status: 'WON' | 'LOST' | 'VOID'; cardType: CardSettlementType } | null> {
   const match = await fetchFotMobMatchCached(fotmobMatchId, todayUtc3);
   if (!match || !match.finished) return null;
   for (const ev of match.events) {
     if (ev.type === 'YELLOW' || ev.type === 'SECOND_YELLOW' || ev.type === 'RED') {
-      if (matchPlayerIdentity(ev.playerName, playerName)) {
+      const evTeam = ev.isHome ? match.homeTeam : match.awayTeam;
+      if (matchPlayerIdentity(ev.playerName, evTeam, playerName, playerTeam)) {
         return { status: 'WON', cardType: ev.type };
       }
     }
   }
-  const playedRow = match.playerRows.find((r) => matchPlayerIdentity(r.name, playerName));
+  const playedRow = match.playerRows.find((r) =>
+    matchPlayerIdentity(r.name, r.teamName, playerName, playerTeam)
+  );
   if (playedRow) {
     const mins = playedRow.minutes ?? 0;
     return { status: mins > 0 ? 'LOST' : 'VOID', cardType: 'NONE' };
@@ -5302,6 +5855,7 @@ async function settleCardFromFotMob(
 async function settleAttackerFromFotMob(
   fotmobMatchId: string,
   playerName: string,
+  playerTeam: string | undefined,
   marketType: AttackerMarketType,
   todayUtc3: string
 ): Promise<{ status: 'WON' | 'LOST' | 'VOID'; outcomeType: AttackerSettlementType; actualShotsOnTarget?: number | null } | null> {
@@ -5310,7 +5864,9 @@ async function settleAttackerFromFotMob(
 
   if (marketType === 'SHOTS_ON_TARGET_2_PLUS') {
     if (!match.hasShotmap && match.playerRows.length === 0) return null;
-    const row = match.playerRows.find((r) => matchPlayerIdentity(r.name, playerName));
+    const row = match.playerRows.find((r) =>
+      matchPlayerIdentity(r.name, r.teamName, playerName, playerTeam)
+    );
     if (!row) return null;
     if ((row.minutes ?? 0) <= 0) {
       return { status: 'VOID', outcomeType: 'NONE', actualShotsOnTarget: 0 };
@@ -5327,14 +5883,17 @@ async function settleAttackerFromFotMob(
   let assisted = false;
   for (const ev of match.events) {
     if (ev.type !== 'GOAL' || ev.ownGoal) continue;
-    if (matchPlayerIdentity(ev.playerName, playerName)) scored = true;
-    if (ev.assistName && matchPlayerIdentity(ev.assistName, playerName)) assisted = true;
+    const evTeam = ev.isHome ? match.homeTeam : match.awayTeam;
+    if (matchPlayerIdentity(ev.playerName, evTeam, playerName, playerTeam)) scored = true;
+    if (ev.assistName && matchPlayerIdentity(ev.assistName, evTeam, playerName, playerTeam)) assisted = true;
   }
   if (scored && assisted) return { status: 'WON', outcomeType: 'GOAL_AND_ASSIST' };
   if (scored) return { status: 'WON', outcomeType: 'GOAL' };
   if (assisted) return { status: 'WON', outcomeType: 'ASSIST' };
 
-  const playedRow = match.playerRows.find((r) => matchPlayerIdentity(r.name, playerName));
+  const playedRow = match.playerRows.find((r) =>
+    matchPlayerIdentity(r.name, r.teamName, playerName, playerTeam)
+  );
   if (playedRow) {
     return { status: (playedRow.minutes ?? 0) > 0 ? 'LOST' : 'VOID', outcomeType: 'NONE' };
   }
@@ -5388,6 +5947,218 @@ async function fetchFlashscoreStatsCached(
   return parsed;
 }
 
+async function fetchFlashscoreMatch1x2OddsCached(
+  matchId: string,
+  todayUtc3: string
+): Promise<FlashscoreLive1x2Odds | null> {
+  if (!matchId) return null;
+  const cached = fs1x2OddsMemoryCache.get(matchId);
+  if (cached && cached.dateUtc3 === todayUtc3) return cached.data;
+  const html = await fetchFlashscoreHtmlPage(`https://www.flashscore.mobi/match/${encodeURIComponent(matchId)}/`, 8_000);
+  const parsed = html ? parseFlashscoreMatch1x2Odds(html) : null;
+  fs1x2OddsMemoryCache.set(matchId, { dateUtc3: todayUtc3, data: parsed });
+  return parsed;
+}
+
+async function call365ScoresAdapterRaw(
+  operation: string,
+  params: Record<string, string | number | boolean>
+): Promise<string | null> {
+  const args = ['call', '365scores', operation];
+  for (const [k, v] of Object.entries(params)) {
+    args.push(`${k}=${String(v)}`);
+  }
+  try {
+    const { stdout } = await execFileAsync('npx', ['-y', 'api-anything', ...args], {
+      shell: false,
+      timeout: 10_000,
+      maxBuffer: 512 * 1024,
+      windowsHide: true,
+      env: getApiAnythingExecEnv(),
+    });
+    return String(stdout || '').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetch365ScoresGamesCached(todayUtc3: string): Promise<Parsed365ScoresFixture[]> {
+  const hit = three65GamesByDayCache.get(todayUtc3);
+  if (hit) return hit;
+  const [y, m, d] = todayUtc3.split('-');
+  if (!y || !m || !d) return [];
+  const ddmmyyyy = `${d}/${m}/${y}`;
+  const raw = await call365ScoresAdapterRaw('gamesByDay', {
+    sport: 1,
+    from: ddmmyyyy,
+    to: ddmmyyyy,
+    timezone: 'Africa/Kampala',
+  });
+  const parsed = raw ? parse365ScoresGamesList(raw) : [];
+  if (parsed.length > 0) {
+    three65GamesByDayCache.set(todayUtc3, parsed);
+  }
+  return parsed;
+}
+
+async function fetch365ScoresStandingsCached(
+  competitionId: string,
+  todayUtc3: string
+): Promise<ReturnType<typeof parse365ScoresStandings>> {
+  if (!competitionId) return null;
+  const cached = three65StandingsCache.get(competitionId);
+  if (cached && cached.dateUtc3 === todayUtc3) return cached.data;
+  const raw = await call365ScoresAdapterRaw('standings', { competitionId });
+  const parsed = raw ? parse365ScoresStandings(raw) : null;
+  three65StandingsCache.set(competitionId, { dateUtc3: todayUtc3, data: parsed });
+  return parsed;
+}
+
+async function fetch365ScoresRecentPlayersForTeam(
+  teamId: string,
+  todayUtc3: string
+): Promise<Parsed365ScoresPlayerCandidate[]> {
+  if (!teamId) return [];
+  const cached = three65TeamPlayersCache.get(teamId);
+  if (cached && cached.dateUtc3 === todayUtc3) return cached.data;
+  const rawRes = await call365ScoresAdapterRaw('teamResults', { teamId, timezone: 'Africa/Kampala' });
+  const games = rawRes ? parse365ScoresGamesList(rawRes) : [];
+  const latestGameId = games[0]?.gameId;
+  if (!latestGameId) {
+    three65TeamPlayersCache.set(teamId, { dateUtc3: todayUtc3, data: [] });
+    return [];
+  }
+  const rawGame = await call365ScoresAdapterRaw('getGame', { gameId: latestGameId, timezone: 'Africa/Kampala' });
+  const parsed = rawGame ? parse365ScoresGamePlayerCandidates(rawGame).filter((p) => p.teamId === teamId) : [];
+  three65TeamPlayersCache.set(teamId, { dateUtc3: todayUtc3, data: parsed });
+  return parsed;
+}
+
+async function fetchEspnScoreboardCached(
+  slug: string,
+  todayUtc3: string
+): Promise<EspnParsedMatchOdds[]> {
+  const key = `${slug}:${todayUtc3}`;
+  const hit = espnScoreboardOddsCache.get(key);
+  if (hit && hit.dateUtc3 === todayUtc3) return hit.data;
+  const compactDate = todayUtc3.replace(/-/g, '');
+  try {
+    const resp = await fetch(
+      `https://site.api.espn.com/apis/site/v2/sports/soccer/${encodeURIComponent(slug)}/scoreboard?dates=${compactDate}`,
+      { redirect: 'error', signal: AbortSignal.timeout(9_000) }
+    );
+    if (!resp.ok) return [];
+    const json = safeJsonParse<unknown>(await resp.text());
+    const parsed = parseEspnScoreboardOdds(json, slug);
+    espnScoreboardOddsCache.set(key, { dateUtc3: todayUtc3, data: parsed });
+    return parsed;
+  } catch {
+    return [];
+  }
+}
+
+async function harvestFreePublicOddsForFixtures(
+  fixtures: FootballFixture[],
+  state: ServerState,
+  todayUtc3: string
+): Promise<number> {
+  if (fixtures.length === 0) return 0;
+  let enrichedCount = 0;
+
+  // 1. Free ESPN DraftKings sportsbook O/U 2.5 + 1X2 Moneylines for mapped major leagues/cups
+  const espnSlugs = mapCompetitionToEspnSlugs(fixtures.map((f) => f.competition)).slice(0, 8);
+  const espnAll: EspnParsedMatchOdds[] = [];
+  if (espnSlugs.length > 0) {
+    const chunks = await Promise.all(espnSlugs.map((slug) => fetchEspnScoreboardCached(slug, todayUtc3)));
+    for (const list of chunks) espnAll.push(...list);
+  }
+
+  for (const fx of fixtures) {
+    if (fx.over25Odds != null && fx.bttsYesOdds != null) continue;
+    const fxKo = fx.kickoffEpochMs || parseIsoEpochOrZero(fx.kickoffIso);
+    const espnMatch = espnAll.find((eo) => {
+      if (!teamsEquivalent(eo.homeTeam, fx.homeTeam) || !teamsEquivalent(eo.awayTeam, fx.awayTeam)) {
+        return false;
+      }
+      const eKo = parseIsoEpochOrZero(eo.kickoffIso);
+      return fxKo === 0 || eKo === 0 || Math.abs(eKo - fxKo) <= 36 * 3_600_000;
+    });
+    if (espnMatch) {
+      if (espnMatch.over25Odds && !fx.over25Odds) {
+        fx.over25Odds = espnMatch.over25Odds;
+      }
+      if (
+        (!fx.over25Odds || !fx.bttsYesOdds) &&
+        espnMatch.homeOdds &&
+        espnMatch.drawOdds &&
+        espnMatch.awayOdds
+      ) {
+        const derived = deriveGoalMarketPricesFrom1x2({
+          homeOdds: espnMatch.homeOdds,
+          drawOdds: espnMatch.drawOdds,
+          awayOdds: espnMatch.awayOdds,
+          priorLeagueAvgGoals: fx.leagueAvgGoals,
+        });
+        if (derived) {
+          if (!fx.over25Odds) fx.over25Odds = derived.over25Odds;
+          if (!fx.bttsYesOdds) fx.bttsYesOdds = derived.bttsYesOdds;
+        }
+      }
+      if (fx.over25Odds || fx.bttsYesOdds) {
+        fx.oddsSource = espnMatch.bookmakerName;
+        fx.oddsAgeMinutes = 0;
+        enrichedCount++;
+        continue;
+      }
+    }
+  }
+
+  // 2. Zero-quota Flashscore.mobi live 1xBet 1X2 bookmaker odds for any fixture still missing live goal-market odds
+  const needFlashscoreOdds = fixtures
+    .filter((f) => Boolean(f.flashscoreMatchId) && (f.over25Odds == null || f.bttsYesOdds == null))
+    .slice(0, 42);
+
+  for (let i = 0; i < needFlashscoreOdds.length; i += 6) {
+    const batch = needFlashscoreOdds.slice(i, i + 6);
+    await Promise.all(
+      batch.map(async (fx) => {
+        const live = await fetchFlashscoreMatch1x2OddsCached(fx.flashscoreMatchId!, todayUtc3);
+        if (!live) return;
+        const derived = deriveGoalMarketPricesFrom1x2({
+          homeOdds: live.homeOdds,
+          drawOdds: live.drawOdds,
+          awayOdds: live.awayOdds,
+          priorLeagueAvgGoals: fx.leagueAvgGoals,
+        });
+        if (!derived) return;
+        if (fx.over25Odds == null) fx.over25Odds = derived.over25Odds;
+        if (fx.bttsYesOdds == null) fx.bttsYesOdds = derived.bttsYesOdds;
+        if (!fx.oddsSource) fx.oddsSource = `${live.bookmakerName} (Live 1X2)`;
+        fx.oddsAgeMinutes = 0;
+        enrichedCount++;
+      })
+    );
+  }
+
+  if (enrichedCount > 0) {
+    // Also mirror fetched odds cleanly back onto state.fixtures entries
+    const byId = new Map(fixtures.map((f) => [f.id, f]));
+    state.fixtures = state.fixtures.map((sf) => {
+      const updated = byId.get(sf.id);
+      if (!updated) return sf;
+      return {
+        ...sf,
+        over25Odds: updated.over25Odds ?? sf.over25Odds,
+        bttsYesOdds: updated.bttsYesOdds ?? sf.bttsYesOdds,
+        oddsSource: updated.oddsSource ?? sf.oddsSource,
+        oddsAgeMinutes: updated.oddsSource ? 0 : sf.oddsAgeMinutes,
+      };
+    });
+  }
+
+  return enrichedCount;
+}
+
 async function fetchFlashscoreIncidentsCached(
   matchId: string,
   todayUtc3: string
@@ -5405,6 +6176,9 @@ async function fetchFlashscoreIncidentsCached(
 async function settleCardFromFlashscore(
   matchId: string,
   playerName: string,
+  playerTeam: string | undefined,
+  homeTeam: string,
+  awayTeam: string,
   todayUtc3: string
 ): Promise<{ status: 'WON' | 'LOST' | 'VOID'; cardType: CardSettlementType } | null> {
   const incidents = await fetchFlashscoreIncidentsCached(matchId, todayUtc3);
@@ -5412,7 +6186,7 @@ async function settleCardFromFlashscore(
   const hit = incidents.find(
     (inc) =>
       (inc.kind === 'YELLOW_CARD' || inc.kind === 'SECOND_YELLOW' || inc.kind === 'RED_CARD') &&
-      matchPlayerIdentity(inc.playerName, playerName)
+      matchPlayerIdentity(inc.playerName, inc.teamAbbr || undefined, playerName, playerTeam)
   );
   if (hit) {
     return {
@@ -5422,15 +6196,19 @@ async function settleCardFromFlashscore(
   }
   const lineups = await fetchFlashscoreLineupsCached(matchId, todayUtc3);
   if (!lineups) return null;
-  const played = [...lineups.homePlayers, ...lineups.awayPlayers].some((p) =>
-    matchPlayerIdentity(p.name, playerName)
-  );
+  const played = [
+    ...lineups.homePlayers.map((p) => ({ name: p.name, team: homeTeam })),
+    ...lineups.awayPlayers.map((p) => ({ name: p.name, team: awayTeam })),
+  ].some((p) => matchPlayerIdentity(p.name, p.team, playerName, playerTeam));
   return { status: played ? 'LOST' : 'VOID', cardType: 'NONE' };
 }
 
 async function settleAttackerFromFlashscore(
   matchId: string,
   playerName: string,
+  playerTeam: string | undefined,
+  homeTeam: string,
+  awayTeam: string,
   todayUtc3: string
 ): Promise<{ status: 'WON' | 'LOST' | 'VOID'; outcomeType: AttackerSettlementType } | null> {
   const incidents = await fetchFlashscoreIncidentsCached(matchId, todayUtc3);
@@ -5439,8 +6217,8 @@ async function settleAttackerFromFlashscore(
   let assisted = false;
   for (const inc of incidents) {
     if (inc.kind !== 'GOAL' || inc.isOwnGoal) continue;
-    if (matchPlayerIdentity(inc.playerName, playerName)) scored = true;
-    if (inc.assistName && matchPlayerIdentity(inc.assistName, playerName)) assisted = true;
+    if (matchPlayerIdentity(inc.playerName, inc.teamAbbr || undefined, playerName, playerTeam)) scored = true;
+    if (inc.assistName && matchPlayerIdentity(inc.assistName, inc.teamAbbr || undefined, playerName, playerTeam)) assisted = true;
   }
   if (scored || assisted) {
     return {
@@ -5450,9 +6228,10 @@ async function settleAttackerFromFlashscore(
   }
   const lineups = await fetchFlashscoreLineupsCached(matchId, todayUtc3);
   if (!lineups) return null;
-  const played = [...lineups.homePlayers, ...lineups.awayPlayers].some((p) =>
-    matchPlayerIdentity(p.name, playerName)
-  );
+  const played = [
+    ...lineups.homePlayers.map((p) => ({ name: p.name, team: homeTeam })),
+    ...lineups.awayPlayers.map((p) => ({ name: p.name, team: awayTeam })),
+  ].some((p) => matchPlayerIdentity(p.name, p.team, playerName, playerTeam));
   return { status: played ? 'LOST' : 'VOID', outcomeType: 'NONE' };
 }
 
@@ -6739,6 +7518,7 @@ let settlementRunning = false;
 let bootstrapRunning = false;
 let crestHydrationRunning = false;
 let lastAutoBootstrapMs = 0;
+let lastZeroPublicRecoveryMs = 0;
 let lastAutoSettleMs = 0;
 let lastCrestHydrationMs = 0;
 let lastFetchHadFixtures = true;
@@ -6990,6 +7770,30 @@ async function hydrateCrestsWithApiFootball(
       }
     }
 
+    // Tier 4 (Autonomous api-anything fallback): let agents hunt missing club crests if enabled
+    if (state.apiAnything?.enabled && state.apiAnything.autoDiscover !== false) {
+      const todayIso = getTodayDateUtc3();
+      const [y, m, d] = todayIso.split('-');
+      const dateDdMmYyyy = y && m && d ? `${d}/${m}/${y}` : undefined;
+      const stillMissing = missingTeams.filter((t) => !getCachedTeamCrest(state, t)).slice(0, 3);
+      for (const team of stillMissing) {
+        const aaCrest = await discoverAndFetchWithApiAnything(state, {
+          query: team,
+          teamName: team,
+          dateIso: todayIso,
+          dateDdMmYyyy,
+          purpose: 'football team crest scores',
+        }).catch(() => null);
+        if (aaCrest?.assetUrl) {
+          const safeUrl = safeVerifiedAssetUrl(aaCrest.assetUrl);
+          if (safeUrl) {
+            cacheTeamCrest(state, team, safeUrl);
+            fetched++;
+          }
+        }
+      }
+    }
+
     // Propagate real verified crests & player portraits across ALL 5 markets + fixtures
     let updated = 0;
     for (const fx of state.fixtures) {
@@ -7049,12 +7853,14 @@ async function hydrateCrestsWithApiFootball(
 }
 
 function hasConfiguredFixtureProvider(state: ServerState, secrets: ServerSecrets): boolean {
-  return state.providers.some(
+  const hasKeyedProvider = state.providers.some(
     (p) =>
       p.enabled &&
       (p.providerType === 'FOOTBALL_DATA' || p.providerType === 'API_FOOTBALL') &&
       Boolean(getProviderSecretKey(p, secrets))
   );
+  // Zero-key public sources (Flashscore.mobi, FotMob SSR, ESPN, 365scores) remain active even without API keys
+  return hasKeyedProvider || true;
 }
 
 function modelAutoSelectPriority(m: AiModelRecord): number {
@@ -7074,8 +7880,13 @@ async function autoBootstrapModelsFromSecrets(state: ServerState, secrets: Serve
   bootstrapRunning = true;
   try {
     state.providers = syncProviderKeyMetadata(state.providers, secrets);
+    const lockedProviderIds = new Set(
+      state.providers.filter((p) => p.userLockedModels === true).map((p) => p.id)
+    );
     state.models = state.models.map((m) =>
-      m.selectedForPool && !isEligibleChatModel(m) ? { ...m, selectedForPool: false } : m
+      m.selectedForPool && !isEligibleChatModel(m) && !lockedProviderIds.has(m.providerId)
+        ? { ...m, selectedForPool: false }
+        : m
     );
 
     let changed = false;
@@ -7102,7 +7913,11 @@ async function autoBootstrapModelsFromSecrets(state: ServerState, secrets: Serve
         continue;
       }
 
-      if (!['OPENROUTER', 'GROQ', 'OPENAI', 'ANTHROPIC', 'CUSTOM_OPENAI'].includes(provider.providerType)) {
+      if (
+        !['OPENROUTER', 'GROQ', 'OPENAI', 'ANTHROPIC', 'COHERE', 'MISTRAL', 'CUSTOM_OPENAI'].includes(
+          provider.providerType
+        )
+      ) {
         continue;
       }
       const key = getProviderSecretKey(provider, secrets);
@@ -7111,7 +7926,7 @@ async function autoBootstrapModelsFromSecrets(state: ServerState, secrets: Serve
       const existingEligibleSelected = state.models.filter(
         (m) => m.providerId === provider.id && m.selectedForPool && isEligibleChatModel(m)
       ).length;
-      if (existingEligibleSelected >= 2 && provider.status === 'CONNECTED') {
+      if (!shouldBootstrapRediscoverProvider(provider, existingEligibleSelected)) {
         continue;
       }
 
@@ -7138,9 +7953,12 @@ async function autoBootstrapModelsFromSecrets(state: ServerState, secrets: Serve
 
           for (const dm of sortedModels) {
             const prev = existingById.get(dm.id);
-            const keepPrev = Boolean(prev?.selectedForPool && isEligibleChatModel(dm));
+            const keepPrev = Boolean(prev?.selectedForPool);
             const autoPick =
-              existingEligibleSelected === 0 && isEligibleChatModel(dm) && pickedForProvider < 4;
+              !provider.userLockedModels &&
+              existingEligibleSelected === 0 &&
+              isEligibleChatModel(dm) &&
+              pickedForProvider < 4;
             const selectedForPool = keepPrev || autoPick;
             if (autoPick && !prev?.selectedForPool) pickedForProvider++;
             existingById.set(dm.id, { ...dm, selectedForPool });
@@ -7152,10 +7970,15 @@ async function autoBootstrapModelsFromSecrets(state: ServerState, secrets: Serve
       }
     }
 
-    // Fallback: if models exist from earlier runs without pool selections, auto-select top chat models now
+    // Fallback: auto-select ONLY for providers with zero selections and NOT locked by the owner
     for (const provider of state.providers) {
-      if (!provider.enabled || (!provider.hasKey && provider.providerType !== 'OPENROUTER')) continue;
-      if (!['GEMINI', 'OPENROUTER', 'GROQ', 'OPENAI', 'ANTHROPIC', 'CUSTOM_OPENAI'].includes(provider.providerType)) {
+      if (!provider.enabled || provider.userLockedModels === true) continue;
+      if (!provider.hasKey && provider.providerType !== 'OPENROUTER') continue;
+      if (
+        !['GEMINI', 'OPENROUTER', 'GROQ', 'OPENAI', 'ANTHROPIC', 'COHERE', 'MISTRAL', 'CUSTOM_OPENAI'].includes(
+          provider.providerType
+        )
+      ) {
         continue;
       }
       const alreadyPicked = state.models.filter(
@@ -7182,21 +8005,17 @@ async function autoBootstrapModelsFromSecrets(state: ServerState, secrets: Serve
     );
     if (pool.length > 0) {
       state.agents.forEach((agent, idx) => {
-        const curPrimary = state.models.find((m) => m.id === agent.assignedModelId);
-        const curProviderReady =
-          curPrimary && isEligibleChatModel(curPrimary)
-            ? enabledReadyIds.has(curPrimary.providerId)
-            : false;
-        const shouldSpreadCritic = agent.roleGroup === 'CRITIC' && pool.length >= 3;
-        if (!curProviderReady || shouldSpreadCritic) {
-          const primary = pool[idx % pool.length];
-          const fallback = pool[(idx + 1) % pool.length];
-          if (agent.assignedModelId !== primary.id || agent.fallbackModelId !== fallback.id) {
-            agent.assignedModelId = primary.id;
-            agent.fallbackModelId = fallback.id;
-            agent.updatedAt = new Date().toISOString();
-            changed = true;
-          }
+        // Strictly respect owner-locked agents & existing valid assignments (never silently overwrite!)
+        if (!shouldBootstrapUpdateAgent(agent, state.models, enabledReadyIds, isEligibleChatModel)) {
+          return;
+        }
+        const primary = pool[idx % pool.length];
+        const fallback = pool[(idx + 1) % pool.length];
+        if (agent.assignedModelId !== primary.id || agent.fallbackModelId !== fallback.id) {
+          agent.assignedModelId = primary.id;
+          agent.fallbackModelId = fallback.id;
+          agent.updatedAt = new Date().toISOString();
+          changed = true;
         }
       });
     }
@@ -7219,6 +8038,7 @@ function computeWinningOnlyThreshold(
   losingCount: number;
   winningAvgProb: number;
   changed: boolean;
+  rationale?: string;
 } {
   const genuine = predictions.filter(
     (p) =>
@@ -7227,45 +8047,24 @@ function computeWinningOnlyThreshold(
       isGenuinePreKickoffPrediction(p) &&
       (p.settlementStatus === 'WON' || p.settlementStatus === 'LOST')
   );
-  const wins = genuine
-    .filter((p) => p.settlementStatus === 'WON' && Number.isFinite(p.selectedProbability) && p.selectedProbability > 0)
-    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-    .slice(0, 40);
-  const losses = genuine.filter((p) => p.settlementStatus === 'LOST');
-
-  if (wins.length < 3) {
-    return {
-      nextThreshold: fallbackThreshold,
-      winningCount: wins.length,
-      losingCount: losses.length,
-      winningAvgProb:
-        wins.length > 0
-          ? Number((wins.reduce((s, p) => s + p.selectedProbability, 0) / wins.length).toFixed(4))
-          : fallbackThreshold,
-      changed: false,
-    };
-  }
-
-  // Recency-weighted mean strictly over WINNING games using each pick's model probability.
-  // Guardrail clamp [0.48, 0.58] stops a few early high-prob wins from choking the whole daily slate,
-  // while still respecting any manual owner override set above 0.58.
-  let weightedSum = 0;
-  let weightTotal = 0;
-  wins.forEach((win, idx) => {
-    const weight = 1 + Math.max(0, wins.length - idx) / Math.max(1, wins.length) * 0.35;
-    weightedSum += win.selectedProbability * weight;
-    weightTotal += weight;
+  const samples = genuine
+    .filter((p) => Number.isFinite(p.selectedProbability) && p.selectedProbability > 0)
+    .map((p) => ({
+      won: p.settlementStatus === 'WON',
+      prob: p.selectedProbability,
+      kickoffIso: p.kickoffIso,
+    }));
+  const cal = computeBalancedThreshold(samples, fallbackThreshold, {
+    minFloor: 0.5,
+    autoCeiling: 0.7,
   });
-  const rawAvg = weightedSum / Math.max(0.0001, weightTotal);
-  const autoUpper = fallbackThreshold > 0.58 ? fallbackThreshold : 0.58;
-  const clamped = Math.min(autoUpper, Math.max(0.48, Math.round(rawAvg * 100) / 100));
-  const changed = Math.abs(clamped - fallbackThreshold) >= 0.01;
   return {
-    nextThreshold: clamped,
-    winningCount: wins.length,
-    losingCount: losses.length,
-    winningAvgProb: Number(rawAvg.toFixed(4)),
-    changed,
+    nextThreshold: cal.nextThreshold,
+    winningCount: cal.winningCount,
+    losingCount: cal.losingCount,
+    winningAvgProb: cal.winningAvgProb,
+    changed: cal.changed,
+    rationale: cal.rationale,
   };
 }
 
@@ -7278,59 +8077,38 @@ function computeWinningOnlyCardsThreshold(
   losingCount: number;
   winningAvgProb: number;
   changed: boolean;
+  rationale?: string;
 } {
   const genuine = cardPredictions.filter(
     (c) =>
       c.verificationStatus === 'VERIFIED' &&
       c.publishedBeforeKickoff !== false &&
+      c.lineupStatus !== 'SUPERSEDED' &&
       (c.settlementStatus === 'WON' || c.settlementStatus === 'LOST')
   );
-  const wins = genuine
+  const samples = genuine
     .filter(
       (c) =>
-        c.settlementStatus === 'WON' &&
         typeof c.bookingProbability === 'number' &&
         Number.isFinite(c.bookingProbability) &&
         c.bookingProbability > 0
     )
-    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-    .slice(0, 40);
-  const losses = genuine.filter((c) => c.settlementStatus === 'LOST');
-
-  if (wins.length < 3) {
-    return {
-      nextThreshold: fallbackThreshold,
-      winningCount: wins.length,
-      losingCount: losses.length,
-      winningAvgProb:
-        wins.length > 0
-          ? Number(
-              (
-                wins.reduce((s, c) => s + (c.bookingProbability ?? fallbackThreshold), 0) /
-                wins.length
-              ).toFixed(4)
-            )
-          : fallbackThreshold,
-      changed: false,
-    };
-  }
-
-  let weightedSum = 0;
-  let weightTotal = 0;
-  wins.forEach((win, idx) => {
-    const weight = 1 + (Math.max(0, wins.length - idx) / Math.max(1, wins.length)) * 0.35;
-    weightedSum += (win.bookingProbability ?? fallbackThreshold) * weight;
-    weightTotal += weight;
+    .map((c) => ({
+      won: c.settlementStatus === 'WON',
+      prob: c.bookingProbability ?? fallbackThreshold,
+      kickoffIso: c.kickoffIso,
+    }));
+  const cal = computeBalancedThreshold(samples, fallbackThreshold, {
+    minFloor: 0.48,
+    autoCeiling: 0.72,
   });
-  const rawAvg = weightedSum / Math.max(0.0001, weightTotal);
-  const clamped = Math.min(0.8, Math.max(0.45, Math.round(rawAvg * 100) / 100));
-  const changed = Math.abs(clamped - fallbackThreshold) >= 0.01;
   return {
-    nextThreshold: clamped,
-    winningCount: wins.length,
-    losingCount: losses.length,
-    winningAvgProb: Number(rawAvg.toFixed(4)),
-    changed,
+    nextThreshold: cal.nextThreshold,
+    winningCount: cal.winningCount,
+    losingCount: cal.losingCount,
+    winningAvgProb: cal.winningAvgProb,
+    changed: cal.changed,
+    rationale: cal.rationale,
   };
 }
 
@@ -7344,6 +8122,7 @@ function computeWinningOnlyAttackersThreshold(
   losingCount: number;
   winningAvgProb: number;
   changed: boolean;
+  rationale?: string;
 } {
   const genuine = attackerPredictions.filter(
     (a) =>
@@ -7355,53 +8134,30 @@ function computeWinningOnlyAttackersThreshold(
         : a.marketType !== 'SHOTS_ON_TARGET_2_PLUS') &&
       (a.settlementStatus === 'WON' || a.settlementStatus === 'LOST')
   );
-  const wins = genuine
+  const samples = genuine
     .filter(
       (a) =>
-        a.settlementStatus === 'WON' &&
         typeof a.goalAssistProbability === 'number' &&
         Number.isFinite(a.goalAssistProbability) &&
         a.goalAssistProbability > 0
     )
-    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-    .slice(0, 40);
-  const losses = genuine.filter((a) => a.settlementStatus === 'LOST');
-
-  if (wins.length < 3) {
-    return {
-      nextThreshold: fallbackThreshold,
-      winningCount: wins.length,
-      losingCount: losses.length,
-      winningAvgProb:
-        wins.length > 0
-          ? Number(
-              (
-                wins.reduce((s, a) => s + (a.goalAssistProbability ?? fallbackThreshold), 0) /
-                wins.length
-              ).toFixed(4)
-            )
-          : fallbackThreshold,
-      changed: false,
-    };
-  }
-
-  let weightedSum = 0;
-  let weightTotal = 0;
-  wins.forEach((win, idx) => {
-    const weight = 1 + (Math.max(0, wins.length - idx) / Math.max(1, wins.length)) * 0.35;
-    weightedSum += (win.goalAssistProbability ?? fallbackThreshold) * weight;
-    weightTotal += weight;
+    .map((a) => ({
+      won: a.settlementStatus === 'WON',
+      prob: a.goalAssistProbability ?? fallbackThreshold,
+      kickoffIso: a.kickoffIso,
+    }));
+  const minFloor = targetMarket === 'SHOTS_ON_TARGET_2_PLUS' ? 0.45 : 0.46;
+  const cal = computeBalancedThreshold(samples, fallbackThreshold, {
+    minFloor,
+    autoCeiling: 0.72,
   });
-  const rawAvg = weightedSum / Math.max(0.0001, weightTotal);
-  const minBound = targetMarket === 'SHOTS_ON_TARGET_2_PLUS' ? 0.42 : 0.44;
-  const clamped = Math.min(0.8, Math.max(minBound, Math.round(rawAvg * 100) / 100));
-  const changed = Math.abs(clamped - fallbackThreshold) >= 0.01;
   return {
-    nextThreshold: clamped,
-    winningCount: wins.length,
-    losingCount: losses.length,
-    winningAvgProb: Number(rawAvg.toFixed(4)),
-    changed,
+    nextThreshold: cal.nextThreshold,
+    winningCount: cal.winningCount,
+    losingCount: cal.losingCount,
+    winningAvgProb: cal.winningAvgProb,
+    changed: cal.changed,
+    rationale: cal.rationale,
   };
 }
 
@@ -7415,6 +8171,8 @@ const AI_PROVIDER_TYPES_FOR_LEARNING = new Set<ProviderType>([
   'ANTHROPIC',
   'CUSTOM_OPENAI',
   'NVIDIA',
+  'COHERE',
+  'MISTRAL',
 ]);
 
 function getConnectedPostMortemTargets(
@@ -7450,9 +8208,39 @@ async function runPostMortemAgentCall(
   const nowIso = new Date().toISOString();
   const targets = getConnectedPostMortemTargets(state, secrets);
 
-  if (targets.length > 0) {
-    // Run across ALL connected providers & selected models (cap 6 concurrent calls per item for latency/quota hygiene)
-    const activeTargets = targets.slice(0, 6);
+  // Honor owner-configured Post-Mortem provider/model override FIRST before ensemble fallbacks
+  const pmProvId = state.settings.postMortemProviderId?.trim() || null;
+  const pmModelId = state.settings.postMortemModelId?.trim() || null;
+  const orderedTargets = [...targets];
+  if (pmProvId || pmModelId) {
+    const prefIdx = orderedTargets.findIndex(
+      (t) =>
+        (!pmProvId || t.provider.id === pmProvId) &&
+        (!pmModelId || t.model.id === pmModelId)
+    );
+    if (prefIdx > 0) {
+      const [pref] = orderedTargets.splice(prefIdx, 1);
+      orderedTargets.unshift(pref);
+    } else if (prefIdx === -1 && pmProvId) {
+      const prefProv = state.providers.find(
+        (p) => p.id === pmProvId && p.enabled && AI_PROVIDER_TYPES_FOR_LEARNING.has(p.providerType)
+      );
+      if (prefProv) {
+        const keyInfo = getProviderSecretInfo(prefProv, secrets);
+        const usableKey = keyInfo.key || (prefProv.providerType === 'CUSTOM_OPENAI' ? '' : null);
+        const prefModel =
+          (pmModelId ? state.models.find((m) => m.id === pmModelId && m.providerId === prefProv.id) : null) ||
+          state.models.find((m) => m.providerId === prefProv.id && m.available && isEligibleChatModel(m));
+        if (usableKey !== null && prefModel) {
+          orderedTargets.unshift({ provider: prefProv, model: prefModel, key: usableKey });
+        }
+      }
+    }
+  }
+
+  if (orderedTargets.length > 0) {
+    // Run preferred owner model + connected pool (cap 6 concurrent calls per item for latency/quota hygiene)
+    const activeTargets = orderedTargets.slice(0, 6);
     const settled = await Promise.allSettled(
       activeTargets.map(async (t) => {
         const res = await invokeModelText(t.provider, t.model, t.key, prompt, state, 240, secrets);
@@ -7553,6 +8341,8 @@ async function runPostMortemAnalysis(
     const seen = new Set(pm.analyzedPredictionIds || []);
     const nowIso = new Date().toISOString();
 
+    // Ensure legacy settled records carry inferred statsBasis & competitionTier before bucketing
+    state.predictions = state.predictions.map((p) => backfillPredictionMetadata(p));
     const genuineSettled = state.predictions.filter(
       (p) =>
         p.verificationStatus === 'VERIFIED' &&
@@ -7562,7 +8352,7 @@ async function runPostMortemAnalysis(
     const unanalyzed = genuineSettled
       .filter((p) => !seen.has(p.id))
       .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-      .slice(0, 12);
+      .slice(0, 20);
 
     const lossAgent = state.agents.find((a) => a.agentCode === 'AGENT_13') || state.agents[0];
     const winAgent = state.agents.find((a) => a.agentCode === 'AGENT_14') || state.agents[0];
@@ -7638,7 +8428,7 @@ async function runPostMortemAnalysis(
     const unanalyzedCards = genuineSettledCards
       .filter((c) => !seen.has(c.id))
       .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-      .slice(0, 8);
+      .slice(0, 12);
 
     for (const card of unanalyzedCards) {
       const cardContext =
@@ -7691,7 +8481,7 @@ async function runPostMortemAnalysis(
     const unanalyzedAttackers = genuineSettledAttackers
       .filter((a) => !seen.has(a.id))
       .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-      .slice(0, 12);
+      .slice(0, 16);
 
     for (const att of unanalyzedAttackers) {
       const isShotsMarket = att.marketType === 'SHOTS_ON_TARGET_2_PLUS';
@@ -7782,7 +8572,7 @@ async function runPostMortemAnalysis(
           winningSampleCount: overCal.winningCount,
           losingSampleCount: overCal.losingCount,
           winningAvgProb: overCal.winningAvgProb,
-          rationale: `Updated strictly from ${overCal.winningCount} winning Over 2.5 picks (weighted winning avg ${(overCal.winningAvgProb * 100).toFixed(1)}%).`,
+          rationale: overCal.rationale || `Balanced Over 2.5 calibration (${overCal.winningCount}W-${overCal.losingCount}L).`,
           createdAt: nowIso,
         });
         state.settings.over25Threshold = overCal.nextThreshold;
@@ -7796,7 +8586,7 @@ async function runPostMortemAnalysis(
           winningSampleCount: bttsCal.winningCount,
           losingSampleCount: bttsCal.losingCount,
           winningAvgProb: bttsCal.winningAvgProb,
-          rationale: `Updated strictly from ${bttsCal.winningCount} winning BTTS Yes picks (weighted winning avg ${(bttsCal.winningAvgProb * 100).toFixed(1)}%).`,
+          rationale: bttsCal.rationale || `Balanced BTTS Yes calibration (${bttsCal.winningCount}W-${bttsCal.losingCount}L).`,
           createdAt: nowIso,
         });
         state.settings.bttsThreshold = bttsCal.nextThreshold;
@@ -7810,7 +8600,7 @@ async function runPostMortemAnalysis(
           winningSampleCount: cardsCal.winningCount,
           losingSampleCount: cardsCal.losingCount,
           winningAvgProb: cardsCal.winningAvgProb,
-          rationale: `Updated strictly from ${cardsCal.winningCount} winning Player Card picks (weighted winning avg ${(cardsCal.winningAvgProb * 100).toFixed(1)}%).`,
+          rationale: cardsCal.rationale || `Balanced Player Card calibration (${cardsCal.winningCount}W-${cardsCal.losingCount}L).`,
           createdAt: nowIso,
         });
         state.settings.cardsThreshold = cardsCal.nextThreshold;
@@ -7824,7 +8614,7 @@ async function runPostMortemAnalysis(
           winningSampleCount: attackerCal.winningCount,
           losingSampleCount: attackerCal.losingCount,
           winningAvgProb: attackerCal.winningAvgProb,
-          rationale: `Updated strictly from ${attackerCal.winningCount} winning Score/Assist picks (weighted winning avg ${(attackerCal.winningAvgProb * 100).toFixed(1)}%).`,
+          rationale: attackerCal.rationale || `Balanced Score/Assist calibration (${attackerCal.winningCount}W-${attackerCal.losingCount}L).`,
           createdAt: nowIso,
         });
         state.settings.attackerThreshold = attackerCal.nextThreshold;
@@ -7838,7 +8628,7 @@ async function runPostMortemAnalysis(
           winningSampleCount: shotsCal.winningCount,
           losingSampleCount: shotsCal.losingCount,
           winningAvgProb: shotsCal.winningAvgProb,
-          rationale: `Updated strictly from ${shotsCal.winningCount} winning 2+ Shots on Target picks (weighted winning avg ${(shotsCal.winningAvgProb * 100).toFixed(1)}%).`,
+          rationale: shotsCal.rationale || `Balanced 2+ SoT calibration (${shotsCal.winningCount}W-${shotsCal.losingCount}L).`,
           createdAt: nowIso,
         });
         state.settings.shotsThreshold = shotsCal.nextThreshold;
@@ -7896,13 +8686,30 @@ async function runPostMortemAnalysis(
     );
     const ensembleTag =
       activeProviderNames.length > 0 ? ` Ensemble: ${activeProviderNames.join(', ')}.` : '';
+    const structuredMemory = computePostMortemMemoryStats(
+      state.predictions,
+      state.cardPredictions ?? [],
+      state.attackerPredictions ?? []
+    );
+    const blockedCount = structuredMemory.activeRules.filter((r) => r.action === 'BLOCK').length;
+    const penalizeCount = structuredMemory.activeRules.filter((r) => r.action === 'PENALIZE').length;
+    const rulesTag =
+      structuredMemory.activeRules.length > 0
+        ? ` Active rules: ${blockedCount} BLOCK, ${penalizeCount} PENALIZE.`
+        : '';
+
     const summary =
       `Reviewed ${totalReviewed} newly settled picks (${unanalyzed.length} goals, ${unanalyzedCards.length} cards, ${unanalyzedAttackers.length} attackers/SoT). ` +
-      `Thresholds: Over 2.5 ${(state.settings.over25Threshold * 100).toFixed(0)}% (${overCal.winningCount}W), ` +
-      `BTTS ${(state.settings.bttsThreshold * 100).toFixed(0)}% (${bttsCal.winningCount}W), ` +
-      `Cards ${(finalCardsTh * 100).toFixed(0)}% (${cardsCal.winningCount}W), ` +
-      `G/A ${(finalAttTh * 100).toFixed(0)}% (${attackerCal.winningCount}W), ` +
-      `2+SoT ${(finalShotsTh * 100).toFixed(0)}% (${shotsCal.winningCount}W).${ensembleTag}`;
+      `Thresholds: Over 2.5 ${(state.settings.over25Threshold * 100).toFixed(0)}% (${overCal.winningCount}W-${overCal.losingCount}L), ` +
+      `BTTS ${(state.settings.bttsThreshold * 100).toFixed(0)}% (${bttsCal.winningCount}W-${bttsCal.losingCount}L), ` +
+      `Cards ${(finalCardsTh * 100).toFixed(0)}% (${cardsCal.winningCount}W-${cardsCal.losingCount}L), ` +
+      `G/A ${(finalAttTh * 100).toFixed(0)}% (${attackerCal.winningCount}W-${attackerCal.losingCount}L), ` +
+      `2+SoT ${(finalShotsTh * 100).toFixed(0)}% (${shotsCal.winningCount}W-${shotsCal.losingCount}L).${rulesTag}${ensembleTag}`;
+
+    const calibrationSamples = genuineSettled
+      .filter((p) => Number.isFinite(p.selectedProbability) && p.selectedProbability > 0.01 && p.selectedProbability < 0.99)
+      .map((p) => ({ rawProb: p.selectedProbability, won: p.settlementStatus === 'WON' }));
+    const fittedCal = fitCalibrationLogitScale(calibrationSamples);
 
     state.postMortem = {
       lastAnalyzedIso: nowIso,
@@ -7920,6 +8727,11 @@ async function runPostMortemAnalysis(
       lessons: mergedLessons,
       calibrationHistory: [...newCalEvents, ...(pm.calibrationHistory || [])].slice(0, 60),
       providerContributions: Array.from(contributionMap.values()).slice(0, 20),
+      structuredMemory,
+      calibrationFit: {
+        ...fittedCal,
+        updatedAt: nowIso,
+      },
       lastSummary: summary,
     };
 
@@ -8242,11 +9054,11 @@ async function runDailyFunnel(
       if (afFixtures.length > 0) afProvider.status = 'CONNECTED';
     }
 
-    // 1b. Zero-quota Flashscore.mobi global harvester (direct mobile HTML + Tavily fallback + real standings tables)
+    // 1b. Zero-quota Flashscore.mobi global harvester (strictly yesterday for settlement + today, NO tomorrow)
     const fsFixtures = await fetchFromFlashscoreMobi(state, secrets, {
       includeYesterday: true,
       includeToday: true,
-      includeTomorrow: true,
+      includeTomorrow: false,
       maxStandingsTables: 24,
     }).catch(() => [] as FootballFixture[]);
     if (fsFixtures.length > 0) {
@@ -8385,12 +9197,17 @@ async function runDailyFunnel(
           f.matchStatus === 'SCHEDULED' &&
           Boolean(f.flashscoreMatchId) &&
           (f.competitionTier ?? 4) <= 4 &&
-          f.kickoffWindow !== 'HORIZON' &&
+          isAllowedKickoffTimeUtc3(f.kickoffIso, todayUtc3) &&
           f.statsBasis !== 'LEAGUE_STANDINGS' &&
           f.statsBasis !== 'CROSS_COMP_CACHE' &&
           f.statsBasis !== 'RECENT_FORM'
       )
-      .slice(0, 16);
+      .sort(
+        (a, b) =>
+          classifyCompetitionTier(b.competition).priorityScore -
+          classifyCompetitionTier(a.competition).priorityScore
+      )
+      .slice(0, 22);
 
     for (let i = 0; i < h2hTargets.length; i += 4) {
       const batch = h2hTargets.slice(i, i + 4);
@@ -8421,6 +9238,63 @@ async function runDailyFunnel(
       );
     }
 
+    // 1d. Zero-quota 365scores league standings gap-fill for TODAY's T1–T4 fixtures still lacking stats
+    const stillMissingStats = state.fixtures
+      .filter(
+        (f) =>
+          f.matchStatus === 'SCHEDULED' &&
+          (f.competitionTier ?? 4) <= 4 &&
+          isAllowedKickoffTimeUtc3(f.kickoffIso, todayUtc3) &&
+          (f.statsBasis === 'NONE' || f.sampleSizeMatches < 2)
+      )
+      .sort(
+        (a, b) =>
+          classifyCompetitionTier(b.competition).priorityScore -
+          classifyCompetitionTier(a.competition).priorityScore
+      );
+    if (stillMissingStats.length > 0 && state.apiAnything?.enabled !== false) {
+      const games365 = await fetch365ScoresGamesCached(todayUtc3).catch(() => []);
+      if (games365.length > 0) {
+        const compIdsToLoad = new Set<string>();
+        const matchedGameByFxId = new Map<string, Parsed365ScoresFixture>();
+        for (const fx of stillMissingStats) {
+          const hit = games365.find(
+            (g) =>
+              teamsEquivalent(g.homeTeam, fx.homeTeam) &&
+              teamsEquivalent(g.awayTeam, fx.awayTeam)
+          );
+          if (hit && hit.competitionId) {
+            matchedGameByFxId.set(fx.id, hit);
+            if (compIdsToLoad.size < 6) compIdsToLoad.add(hit.competitionId);
+          }
+        }
+        const standingsByComp = new Map<string, Awaited<ReturnType<typeof fetch365ScoresStandingsCached>>>();
+        for (const compId of compIdsToLoad) {
+          const table = await fetch365ScoresStandingsCached(compId, todayUtc3).catch(() => null);
+          standingsByComp.set(compId, table);
+        }
+        for (const fx of stillMissingStats) {
+          const hit = matchedGameByFxId.get(fx.id);
+          if (!hit) continue;
+          const table = standingsByComp.get(hit.competitionId);
+          if (!table || table.rows.length < 4) continue;
+          const hs = table.rows.find((r) => teamsEquivalent(r.teamName, fx.homeTeam));
+          const as = table.rows.find((r) => teamsEquivalent(r.teamName, fx.awayTeam));
+          if (hs && as && hs.played >= 2 && as.played >= 2) {
+            fx.homeAvgGoalsScored = Math.max(0.25, hs.avgScored);
+            fx.homeAvgGoalsConceded = Math.max(0.25, hs.avgConceded);
+            fx.awayAvgGoalsScored = Math.max(0.25, as.avgScored);
+            fx.awayAvgGoalsConceded = Math.max(0.25, as.avgConceded);
+            fx.leagueAvgGoals = table.leagueAvgGoals;
+            fx.sampleSizeMatches = Math.min(hs.played, as.played);
+            fx.homeForm = fx.homeForm || hs.form;
+            fx.awayForm = fx.awayForm || as.form;
+            fx.statsBasis = 'LEAGUE_STANDINGS';
+          }
+        }
+      }
+    }
+
     // 2. Statistical Dixon-Coles Poisson scoring on ALL upcoming scheduled fixtures with a valid labeled basis
     const funnelDropoffs: CoordinatorFunnelDropoffs = {
       skippedNonScheduled: 0,
@@ -8435,6 +9309,11 @@ async function runDailyFunnel(
     const scheduledToday: FootballFixture[] = [];
     for (const f of state.fixtures) {
       if (f.matchStatus !== 'SCHEDULED' || (f.kickoffEpochMs > 0 && f.kickoffEpochMs <= nowMs - 15 * 60_000)) {
+        funnelDropoffs.skippedNonScheduled++;
+        continue;
+      }
+      // Strictly TODAY only and skip 00:00–12:59 UTC+3 kickoff window
+      if (!isAllowedKickoffTimeUtc3(f.kickoffIso, todayUtc3)) {
         funnelDropoffs.skippedNonScheduled++;
         continue;
       }
@@ -8455,13 +9334,43 @@ async function runDailyFunnel(
       scheduledToday.push(f);
     }
 
+    // Pre-stage free public bookmaker odds harvest (ESPN DraftKings + Flashscore.mobi 1xBet 1X2-implied)
+    // so Dixon-Coles candidate pricing sees live market odds even when paid Odds API skips holidays/off-days
+    const prePricePool = [...scheduledToday]
+      .filter((f) => f.over25Odds == null || f.bttsYesOdds == null)
+      .sort(
+        (a, b) =>
+          classifyCompetitionTier(b.competition).priorityScore +
+          (b.sampleSizeMatches > 0 ? 15 : 0) -
+          (classifyCompetitionTier(a.competition).priorityScore +
+            (a.sampleSizeMatches > 0 ? 15 : 0))
+      )
+      .slice(0, 42);
+    if (prePricePool.length > 0) {
+      await harvestFreePublicOddsForFixtures(prePricePool, state, todayUtc3).catch(() => 0);
+    }
+
+    // Fit calibration slope dynamically from real settled outcomes to eliminate overconfidence bias
+    const calibrationFit = fitCalibrationLogitScale(
+      state.predictions
+        .filter(
+          (p) =>
+            p.verificationStatus === 'VERIFIED' &&
+            isGenuinePreKickoffPrediction(p) &&
+            (p.settlementStatus === 'WON' || p.settlementStatus === 'LOST')
+        )
+        .map((p) => ({ rawProb: p.selectedProbability, won: p.settlementStatus === 'WON' }))
+    );
+
     const rawCandidates: MatchPrediction[] = [];
     for (const fx of scheduledToday) {
       const cands = buildCandidatePredictions(
         fx,
         state.settings.over25Threshold,
         state.settings.bttsThreshold,
-        state.settings.activeModelVersion
+        state.settings.activeModelVersion,
+        180,
+        calibrationFit.logitScale
       );
       if (cands.length === 0) {
         funnelDropoffs.belowThreshold++;
@@ -8477,14 +9386,15 @@ async function runDailyFunnel(
       }
       return true;
     });
-    const shortlisted = selectBalancedShortlist(inBandCandidates, {
+    const singleMarketCandidates = selectBestGoalsMarketPerFixture(inBandCandidates);
+    const shortlisted = selectBalancedShortlist(singleMarketCandidates, {
       maxShortlist: 36,
       perWindowGuarantee: 4,
       perTierGuarantee: 4,
       softPerLeagueOnPass1: 3,
     });
 
-    // 3. Fetch odds once per sport group from The Odds API strictly for shortlisted matches
+    // 3. Fetch odds once per sport group from The Odds API strictly for shortlisted matches, then fallback harvest
     const shortlistedFixtures = Array.from(
       new Map(
         shortlisted
@@ -8509,6 +9419,15 @@ async function runDailyFunnel(
       }
     }
 
+    const stillMissingShortlistOdds = shortlistedFixtures.filter(
+      (f) => f.over25Odds == null || f.bttsYesOdds == null
+    );
+    if (stillMissingShortlistOdds.length > 0) {
+      await harvestFreePublicOddsForFixtures(stillMissingShortlistOdds, state, todayUtc3).catch(
+        () => 0
+      );
+    }
+
     // Refresh shortlisted odds from fused fixtures & run Agents 01–11
     const coordinator = state.agents.find((a) => a.agentCode === 'AGENT_01') || state.agents[0];
     const researcher = state.agents.find((a) => a.agentCode === 'AGENT_02') || state.agents[0];
@@ -8522,6 +9441,10 @@ async function runDailyFunnel(
     let verifiedCount = 0;
     let rejectedCount = 0;
     const MAX_LIVE_LLM_SHORTLIST = 12;
+    const aaBudgetRef = {
+      spent: 0,
+      max: state.apiAnything?.maxCallsPerRun ?? 12,
+    };
 
     for (let candIdx = 0; candIdx < shortlisted.length; candIdx++) {
       const cand = shortlisted[candIdx];
@@ -8577,18 +9500,72 @@ async function runDailyFunnel(
         });
       }
 
+      // Autonomous api-anything gap-fill: agents discover, register, and fetch missing match data/crests/stats
+      if (state.apiAnything?.enabled) {
+        const candDateIso = cand.matchDateUtc3 || getTodayDateUtc3();
+        const [cy, cm, cd] = candDateIso.split('-');
+        const aaRes = await discoverAndFetchWithApiAnything(state, {
+          query: `${cand.homeTeam} ${cand.awayTeam}`,
+          teamName: cand.homeTeam,
+          competition: cand.competition,
+          dateIso: candDateIso,
+          dateDdMmYyyy: cy && cm && cd ? `${cd}/${cm}/${cy}` : undefined,
+          purpose: 'football match stats lineups scores',
+          budgetRef: aaBudgetRef,
+        }).catch(() => null);
+        if (aaRes?.ok && aaRes.summary) {
+          supportingClaims.push({
+            claim: aaRes.summary.slice(0, 180),
+            source: aaRes.sourceLabel,
+          });
+        }
+        if (aaRes?.assetUrl && fx && !fx.homeCrestUrl) {
+          const safeUrl = safeVerifiedAssetUrl(aaRes.assetUrl);
+          if (safeUrl) {
+            cacheTeamCrest(state, fx.homeTeam, safeUrl);
+            fx.homeCrestUrl = safeUrl;
+          }
+        }
+      }
+
       const isValueRange = cand.decimalOdds >= 1.7 && cand.decimalOdds <= 2.2;
       const impliedPct = ((1 / cand.decimalOdds) * 100).toFixed(1);
 
-      // 5. Specialist trust & value evaluation (with active post-mortem lessons + unified hub briefing injected)
+      // 5. Specialist trust & value evaluation (with active post-mortem lessons + structured risk gate)
       const pmState = state.postMortem ?? buildDefaultPostMortemState();
+      const pmStructured =
+        pmState.structuredMemory ??
+        computePostMortemMemoryStats(
+          state.predictions,
+          state.cardPredictions ?? [],
+          state.attackerPredictions ?? []
+        );
+      const riskGate = evaluatePostMortemRiskGate(cand, pmStructured);
+      if (riskGate.matchedReasons.length > 0) {
+        for (const reason of riskGate.matchedReasons.slice(0, 3)) {
+          contradictingClaims.push({
+            claim: reason.slice(0, 180),
+            source: 'Post-Mortem Risk Memory',
+          });
+        }
+      }
+      const ctxWins = selectContextualLessons(cand, pmState.lessons || [], 'WIN_SIGNAL', 2);
+      const ctxLosses = selectContextualLessons(cand, pmState.lessons || [], 'LOSS_WARNING', 2);
       const winLessons =
-        cand.market === 'OVER_2_5' ? pmState.over25WinSignals : pmState.bttsWinSignals;
+        ctxWins.length > 0
+          ? ctxWins
+          : cand.market === 'OVER_2_5'
+            ? pmState.over25WinSignals
+            : pmState.bttsWinSignals;
       const lossLessons =
-        cand.market === 'OVER_2_5' ? pmState.over25LossWarnings : pmState.bttsLossWarnings;
+        ctxLosses.length > 0
+          ? ctxLosses
+          : cand.market === 'OVER_2_5'
+            ? pmState.over25LossWarnings
+            : pmState.bttsLossWarnings;
       const lessonHint =
-        winLessons.length > 0 || lossLessons.length > 0
-          ? ` Apply prior audit lessons — repeat wins: ${winLessons.slice(0, 2).join('; ') || 'none'}. Avoid traps: ${lossLessons.slice(0, 2).join('; ') || 'none'}.`
+        winLessons.length > 0 || lossLessons.length > 0 || riskGate.matchedReasons.length > 0
+          ? ` Apply prior audit lessons — repeat wins: ${winLessons.slice(0, 2).join('; ') || 'none'}. Avoid traps: ${[...riskGate.matchedReasons.slice(0, 2), ...lossLessons.slice(0, 2)].join('; ') || 'none'}.`
           : '';
       const hubSpecBrief = intelBundle
         ? ` Verified hub: ${formatBundleContextForAgent(intelBundle, cand.market === 'OVER_2_5' ? 'OVER_2_5' : 'BTTS')}.`
@@ -8612,82 +9589,86 @@ async function runDailyFunnel(
         });
       }
 
-      // 6. 10 Adversarial Critic Challenges (stress-testing traps vs genuine statistical value)
-      let criticPasses = 0;
+      // 6. 10 Distinct Adversarial Critic Checks (zero duplicate voting; LLM PASS cannot override hard gates)
       const criticTotal = 10;
       const minMarketThreshold =
         cand.market === 'OVER_2_5' ? state.settings.over25Threshold : state.settings.bttsThreshold;
-      const minExpectedGoals = cand.market === 'OVER_2_5' ? 2.42 : 2.12;
+      const minEdge = 0.01;
+      const hasRealBookmakerLine = Boolean(cand.hasLiveBookmakerOdds);
+      const effectiveProb = riskGate.effectiveProbability;
 
-      for (let i = 0; i < criticTotal; i++) {
-        const criticAgent = critics[i % Math.max(1, critics.length)] || coordinator;
-        const challengeAngle = [
-          'xG conversion sustainability',
-          'pace & low-block tempo risk',
-          'away attacking split',
-          'home defensive clean-sheet threat',
-          'fixture congestion & fatigue',
-          'squad availability risk',
-          'small sample variance',
-          'league-wide goal trend drift',
-          'bookmaker implied probability edge',
-          'higher-odds value validity vs line trap',
-        ][i];
+      const distinctEval = evaluateTenDistinctCritics({
+        market: cand.market,
+        expectedHomeGoals: cand.expectedHomeGoals,
+        expectedAwayGoals: cand.expectedAwayGoals,
+        expectedTotalGoals: cand.expectedTotalGoals,
+        selectedProbability: cand.selectedProbability,
+        effectiveProbability: effectiveProb,
+        minMarketThreshold,
+        decimalOdds: cand.decimalOdds,
+        hasLiveBookmakerOdds: hasRealBookmakerLine,
+        edgeValue: cand.edgeValue,
+        minEdge,
+        sampleSizeMatches: fx?.sampleSizeMatches ?? 0,
+        statsBasis: fx?.statsBasis ?? cand.statsBasis,
+        competitionTier: fx?.competitionTier ?? cand.competitionTier ?? 4,
+        riskGateHardBlocked: riskGate.hardBlocked,
+        riskGatePenalty: riskGate.totalPenalty,
+        homeAvgGoalsConceded: fx?.homeAvgGoalsConceded ?? 0,
+        awayAvgGoalsConceded: fx?.awayAvgGoalsConceded ?? 0,
+        homeAvgGoalsScored: fx?.homeAvgGoalsScored ?? 0,
+        awayAvgGoalsScored: fx?.awayAvgGoalsScored ?? 0,
+      });
 
-        const hasRealBookmakerLine = Boolean(cand.hasLiveBookmakerOdds);
-        const hubCriticBrief = intelBundle
-          ? ` Hub: ${formatBundleContextForAgent(intelBundle, 'CRITIC')}.`
-          : '';
-        const criticPrompt =
-          `Stress-test ${cand.homeTeam} vs ${cand.awayTeam} (${cand.market}) strictly on ${challengeAngle}. ` +
-          `Stats: Model ${(cand.selectedProbability * 100).toFixed(1)}% vs ${hasRealBookmakerLine ? 'bookmaker' : 'fair model'} implied ${impliedPct}% (odds ${cand.decimalOdds.toFixed(2)}), ` +
-          `xG=${cand.expectedTotalGoals.toFixed(2)}${hasRealBookmakerLine ? `, market edge=${(cand.edgeValue * 100).toFixed(1)}%` : ''}.${hubCriticBrief}` +
-          `${lossLessons.length > 0 ? ` Check against prior loss warning: ${lossLessons[0]}.` : ''} ` +
-          `${isValueRange ? 'This is a 1.70+ value candidate: try to eliminate traps, OR output PASS if the statistical value is genuinely valid.' : ''} ` +
-          `Start reply with PASS or CONCERN followed by 1 factual sentence. Never say guaranteed or sure.`;
-
-        const cRes =
-          allowLiveLlm && criticAgent.enabled && i < 3
-            ? await runAgentWithFallback(criticAgent, criticPrompt, state, secrets)
-            : { text: '', modelUsed: 'Statistical Stress-Test', usedFallback: true };
-
-        const edgePasses = hasRealBookmakerLine
-          ? isValueRange
-            ? cand.edgeValue >= -0.025
-            : cand.edgeValue >= -0.045 ||
-              (cand.selectedProbability >= minMarketThreshold + 0.055 && cand.edgeValue >= -0.07)
-          : true;
-        const statisticalValuePass =
-          cand.selectedProbability >= minMarketThreshold &&
-          cand.expectedTotalGoals >= minExpectedGoals &&
-          edgePasses;
-
-        const concernMatch = /^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)\b/i.test(cRes.text);
-        const passMatch = /^\s*[*#-]*\s*(PASS|APPROVE|VERIFIED)\b/i.test(cRes.text);
-        const passed = cRes.text ? passMatch || (!concernMatch && statisticalValuePass) : statisticalValuePass;
-        if (passed) {
-          criticPasses++;
-        } else if (cRes.text) {
+      let criticPasses = distinctEval.passes;
+      for (const chk of distinctEval.checks) {
+        if (!chk.passed) {
           contradictingClaims.push({
-            claim: cRes.text.replace(/^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)[:\s*-]*/i, '').slice(0, 180),
-            source: `Risk Check #${i + 1}`,
+            claim: `${chk.name}: ${chk.reason}`.slice(0, 180),
+            source: `Risk Check #${chk.index + 1}`,
           });
         }
       }
 
+      // Run up to 3 live LLM adversarial reviews ONLY when hard gates haven't already disqualified the pick
+      if (allowLiveLlm && !distinctEval.hardFailed) {
+        const hubCriticBrief = intelBundle
+          ? ` Hub: ${formatBundleContextForAgent(intelBundle, 'CRITIC')}.`
+          : '';
+        const gateTrapText =
+          riskGate.matchedReasons.length > 0
+            ? ` Active post-mortem risk flags: ${riskGate.matchedReasons.slice(0, 2).join('; ')}.`
+            : '';
+        for (let i = 0; i < 3; i++) {
+          const criticAgent = critics[i % Math.max(1, critics.length)] || coordinator;
+          if (!criticAgent.enabled) continue;
+          const chk = distinctEval.checks[i];
+          const criticPrompt =
+            `Stress-test ${cand.homeTeam} vs ${cand.awayTeam} (${cand.market}) strictly on ${chk.name}. ` +
+            `Stats: Model ${(cand.selectedProbability * 100).toFixed(1)}% (adjusted ${(effectiveProb * 100).toFixed(1)}%) vs bookmaker implied ${impliedPct}% (odds ${cand.decimalOdds.toFixed(2)}), ` +
+            `xG=${cand.expectedTotalGoals.toFixed(2)}, market edge=${(cand.edgeValue * 100).toFixed(1)}%.${hubCriticBrief}${gateTrapText}` +
+            `${lossLessons.length > 0 ? ` Check against prior loss warning: ${lossLessons[0]}.` : ''} ` +
+            `Start reply with PASS or CONCERN followed by 1 factual sentence. Never say guaranteed or sure.`;
+          const cRes = await runAgentWithFallback(criticAgent, criticPrompt, state, secrets);
+          const concernMatch = /^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)\b/i.test(cRes.text);
+          if (concernMatch && chk.passed) {
+            criticPasses = Math.max(0, criticPasses - 1);
+            contradictingClaims.push({
+              claim: cRes.text.replace(/^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)[:\s*-]*/i, '').slice(0, 180),
+              source: `${criticAgent.name}`,
+            });
+          }
+        }
+      }
+
       // 7 & 8. Statistical Judge & Risk Compliance Judge Consensus
-      // When Poisson value passes AND critics agree (>= 6/10), approve including 1.70-2.00 value plays!
-      const meetsMinCritics = criticPasses >= 6;
-      const hasRealBookmakerLine = Boolean(cand.hasLiveBookmakerOdds);
-      const passesEdgeCheck = hasRealBookmakerLine
-        ? isValueRange
-          ? cand.edgeValue >= -0.025
-          : cand.edgeValue >= -0.045 ||
-            (cand.selectedProbability >= minMarketThreshold + 0.055 && cand.edgeValue >= -0.07)
-        : true;
+      // Strictly enforces live bookmaker odds, EV >= +1%, Post-Mortem BLOCK rules, and >= 7/10 distinct critic checks
+      const meetsMinCritics = criticPasses >= 7;
+      const passesEdgeCheck = hasRealBookmakerLine && cand.edgeValue >= minEdge;
       const passesPoissonValue =
-        cand.selectedProbability >= minMarketThreshold &&
-        cand.expectedTotalGoals >= minExpectedGoals &&
+        !riskGate.hardBlocked &&
+        !distinctEval.hardFailed &&
+        effectiveProb >= minMarketThreshold &&
         passesEdgeCheck;
       const isVerified =
         cand.verificationStatus !== 'REJECTED' &&
@@ -8706,9 +9687,11 @@ async function runDailyFunnel(
       const verdictText = sanitizePublicCopy(
         isVerified
           ? isValueRange
-            ? `Approved for publication after passing expected-value screening (${(cand.selectedProbability * 100).toFixed(1)}% vs ${impliedPct}% implied) and ${criticPasses}/${criticTotal} tactical risk checks.`
-            : `Approved after clearing ${criticPasses}/${criticTotal} tactical risk checks and goal-tempo calibration (${(cand.selectedProbability * 100).toFixed(1)}%).`
-          : `Filtered out after ${criticPasses}/${criticTotal} risk checks fell short of quantitative value standards.`
+            ? `Approved for publication after passing expected-value screening (${(cand.selectedProbability * 100).toFixed(1)}% vs ${impliedPct}% implied, +${(cand.edgeValue * 100).toFixed(1)}% edge) and ${criticPasses}/${criticTotal} distinct risk checks.`
+            : `Approved after clearing ${criticPasses}/${criticTotal} distinct risk checks and calibrated probability screening (${(effectiveProb * 100).toFixed(1)}%).`
+          : distinctEval.hardFailed
+            ? `Filtered out: ${distinctEval.hardFailReasons[0]}`
+            : `Filtered out after ${criticPasses}/${criticTotal} distinct risk checks fell short of value standards.`
       );
 
       finalPredictionsForToday.push({
@@ -8734,10 +9717,18 @@ async function runDailyFunnel(
       });
     }
 
-    // Merge today's predictions while preserving historical settled predictions, pruning any stale out-of-band pending picks
+    // Merge today's predictions while preserving historical settled predictions, pruning out-of-band or invalid <13:00 UTC+3 today pending picks
     const byId = new Map<string, MatchPrediction>(
       state.predictions
-        .filter((p) => p.settlementStatus !== 'PENDING' || isWithinOddsBand(p.decimalOdds))
+        .filter((p) => {
+          if (p.settlementStatus !== 'PENDING') return true;
+          if (!isWithinOddsBand(p.decimalOdds)) return false;
+          const koDate = formatUtc3Date(p.kickoffIso);
+          if (koDate === todayUtc3 && !isAllowedKickoffTimeUtc3(p.kickoffIso, todayUtc3)) {
+            return false;
+          }
+          return true;
+        })
         .map((p) => [p.id, p])
     );
     for (const pred of finalPredictionsForToday) {
@@ -8745,16 +9736,19 @@ async function runDailyFunnel(
       if (existing && existing.settlementStatus !== 'PENDING') continue;
       byId.set(pred.id, pred);
     }
-    state.predictions = Array.from(byId.values()).sort((a, b) =>
-      b.kickoffIso.localeCompare(a.kickoffIso)
+    state.predictions = dedupePendingPredictionsByFixture(Array.from(byId.values())).sort(
+      (a, b) => b.kickoffIso.localeCompare(a.kickoffIso)
     );
 
     // Enrich verified predictions & fixtures with official API-Football club crests without touching player reserve
     await hydrateCrestsWithApiFootball(state, secrets, 6, quotaLedger);
 
-    // 9. Build Special 2/3/5/10 combinations strictly from above-threshold elite picks
+    // 9. Build Special 2/3/5/10 combinations strictly from TODAY's 13:00–23:59 UTC+3 elite picks
     const verifiedPendingToday = state.predictions.filter(
-      (p) => p.verificationStatus === 'VERIFIED' && p.settlementStatus === 'PENDING'
+      (p) =>
+        p.verificationStatus === 'VERIFIED' &&
+        p.settlementStatus === 'PENDING' &&
+        isAllowedKickoffTimeUtc3(p.kickoffIso, todayUtc3)
     );
     const aboveThresholdPending = verifiedPendingToday.filter(
       (p) => p.isAboveThreshold === true || (typeof p.thresholdMargin === 'number' && p.thresholdMargin > 0)
@@ -8780,32 +9774,38 @@ async function runDailyFunnel(
         errorNote: err instanceof Error ? err.message.slice(0, 140) : 'Player pipeline failed.',
       })
     );
-    if (playerPipelineRes.cardRecords.length > 0) {
-      const cardMap = new Map<string, PlayerCardPrediction>(
-        (state.cardPredictions ?? []).map((c) => [c.id, c])
-      );
-      for (const cp of playerPipelineRes.cardRecords) {
-        const existingCard = cardMap.get(cp.id);
-        if (existingCard && existingCard.settlementStatus !== 'PENDING') continue;
-        cardMap.set(cp.id, cp);
-      }
-      state.cardPredictions = Array.from(cardMap.values())
-        .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-        .slice(0, 400);
+    const keepPendingIfTodayWindowValid = <
+      T extends { settlementStatus: string; kickoffIso: string }
+    >(
+      item: T
+    ): boolean => {
+      if (item.settlementStatus !== 'PENDING') return true;
+      return formatUtc3Date(item.kickoffIso) !== todayUtc3 || isAllowedKickoffTimeUtc3(item.kickoffIso, todayUtc3);
+    };
+
+    const cardMap = new Map<string, PlayerCardPrediction>(
+      (state.cardPredictions ?? []).filter(keepPendingIfTodayWindowValid).map((c) => [c.id, c])
+    );
+    for (const cp of playerPipelineRes.cardRecords) {
+      const existingCard = cardMap.get(cp.id);
+      if (existingCard && existingCard.settlementStatus !== 'PENDING') continue;
+      cardMap.set(cp.id, cp);
     }
-    if (playerPipelineRes.attackerRecords.length > 0) {
-      const attMap = new Map<string, PlayerAttackerPrediction>(
-        (state.attackerPredictions ?? []).map((a) => [a.id, a])
-      );
-      for (const ap of playerPipelineRes.attackerRecords) {
-        const existingAtt = attMap.get(ap.id);
-        if (existingAtt && existingAtt.settlementStatus !== 'PENDING') continue;
-        attMap.set(ap.id, ap);
-      }
-      state.attackerPredictions = Array.from(attMap.values())
-        .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-        .slice(0, 400);
+    state.cardPredictions = Array.from(cardMap.values())
+      .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
+      .slice(0, 400);
+
+    const attMap = new Map<string, PlayerAttackerPrediction>(
+      (state.attackerPredictions ?? []).filter(keepPendingIfTodayWindowValid).map((a) => [a.id, a])
+    );
+    for (const ap of playerPipelineRes.attackerRecords) {
+      const existingAtt = attMap.get(ap.id);
+      if (existingAtt && existingAtt.settlementStatus !== 'PENDING') continue;
+      attMap.set(ap.id, ap);
     }
+    state.attackerPredictions = Array.from(attMap.values())
+      .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
+      .slice(0, 400);
 
     const providerErrors = [fdProvider?.lastError, afProvider?.lastError, playerPipelineRes.errorNote]
       .map((s) => (typeof s === 'string' ? s.trim() : ''))
@@ -9054,13 +10054,16 @@ function triggerAutoRunIfNeeded(
 ): boolean {
   const now = Date.now();
   const todayUtc3 = getTodayDateUtc3(now);
-  const activeUpcoming = state.predictions.filter((p) => {
+  const publicVisibleUpcoming = state.predictions.filter((p) => {
     const koMs = parseIsoEpochOrZero(p.kickoffIso);
     return (
       p.verificationStatus === 'VERIFIED' &&
       p.settlementStatus === 'PENDING' &&
-      (koMs === 0 || koMs > now - 2 * 3_600_000) &&
-      (p.matchDateUtc3 === todayUtc3 || koMs > now)
+      isGenuinePreKickoffPrediction(p) &&
+      Boolean(p.hasLiveBookmakerOdds) &&
+      isWithinOddsBand(p.decimalOdds) &&
+      isAllowedKickoffTimeUtc3(p.kickoffIso, todayUtc3) &&
+      (koMs === 0 || koMs > now - 3 * 3_600_000)
     );
   });
   // Detect if fixtures are entering the ~75 min pre-kickoff official lineup window while player picks are still PROJECTED or missing
@@ -9069,14 +10072,14 @@ function triggerAutoRunIfNeeded(
       c.verificationStatus === 'VERIFIED' &&
       c.settlementStatus === 'PENDING' &&
       c.lineupStatus !== 'SUPERSEDED' &&
-      c.matchDateUtc3 === todayUtc3
+      isAllowedKickoffTimeUtc3(c.kickoffIso, todayUtc3)
   );
   const activeAttackersAllToday = (state.attackerPredictions ?? []).filter(
     (a) =>
       a.verificationStatus === 'VERIFIED' &&
       a.settlementStatus === 'PENDING' &&
       a.lineupStatus !== 'SUPERSEDED' &&
-      a.matchDateUtc3 === todayUtc3
+      isAllowedKickoffTimeUtc3(a.kickoffIso, todayUtc3)
   );
   const activeScoreAssistToday = activeAttackersAllToday.filter(
     (a) => a.marketType !== 'SHOTS_ON_TARGET_2_PLUS'
@@ -9084,14 +10087,21 @@ function triggerAutoRunIfNeeded(
   const activeShotsToday = activeAttackersAllToday.filter(
     (a) => a.marketType === 'SHOTS_ON_TARGET_2_PLUS'
   );
+  const hasEligibleCardFixturesToday = state.fixtures.some(
+    (f) =>
+      f.matchStatus === 'SCHEDULED' &&
+      isAllowedKickoffTimeUtc3(f.kickoffIso, todayUtc3) &&
+      isMajorCardLeague(f.competition)
+  );
   const lineupWindowDue = state.fixtures.some((f) => {
     if (f.matchStatus !== 'SCHEDULED') return false;
+    if (!isAllowedKickoffTimeUtc3(f.kickoffIso, todayUtc3)) return false;
     const koMs = parseIsoEpochOrZero(f.kickoffIso);
     const inWindow = koMs > now + 5 * 60_000 && koMs <= now + 75 * 60_000;
     if (!inWindow) return false;
-    const hasConfirmedCard = activeCardsToday.some(
-      (c) => c.fixtureId === f.id && c.lineupStatus === 'CONFIRMED'
-    );
+    const hasConfirmedCard =
+      !isMajorCardLeague(f.competition) ||
+      activeCardsToday.some((c) => c.fixtureId === f.id && c.lineupStatus === 'CONFIRMED');
     const hasConfirmedScoreAssist = activeScoreAssistToday.some(
       (a) => a.fixtureId === f.id && a.lineupStatus === 'CONFIRMED'
     );
@@ -9101,10 +10111,9 @@ function triggerAutoRunIfNeeded(
     return !hasConfirmedCard || !hasConfirmedScoreAssist || !hasConfirmedShots;
   });
   const missingPlayerMarketsToday =
-    activeUpcoming.length > 0 &&
-    (activeCardsToday.length === 0 ||
-      activeScoreAssistToday.length === 0 ||
-      activeShotsToday.length === 0);
+    publicVisibleUpcoming.length > 0 &&
+    ((hasEligibleCardFixturesToday && activeCardsToday.length === 0) ||
+      activeScoreAssistToday.length === 0);
 
   const alreadyRanToday = state.lastScheduledRunDateUtc3 === todayUtc3;
   const lastRunMs = state.settings.lastRunIso ? Date.parse(state.settings.lastRunIso) : 0;
@@ -9115,16 +10124,22 @@ function triggerAutoRunIfNeeded(
     state.settings.automationEnabled &&
     hasConfiguredFixtureProvider(state, secrets)
   ) {
-    if (!alreadyRanToday || activeUpcoming.length === 0) {
-      const fullCooldownMs = alreadyRanToday
-        ? lastFetchHadFixtures
-          ? 30 * 60_000
-          : 10 * 60_000
-        : 5 * 60_000;
-      if (now - lastAutoBootstrapMs > fullCooldownMs && sinceLastRunMs > fullCooldownMs) {
-        lastAutoBootstrapMs = now;
-        void runDailyFunnel(triggerLabel, state, secrets).catch(() => {});
-        return true;
+    if (!alreadyRanToday || publicVisibleUpcoming.length === 0) {
+      if (!alreadyRanToday) {
+        if (now - lastAutoBootstrapMs > 5 * 60_000 && sinceLastRunMs > 5 * 60_000) {
+          lastAutoBootstrapMs = now;
+          void runDailyFunnel(triggerLabel, state, secrets).catch(() => {});
+          return true;
+        }
+      } else {
+        // Recover immediately once per boot (and pace retries via lastFetchHadFixtures) if visitor board shows zero picks
+        const recoveryCooldownMs = lastFetchHadFixtures ? 5 * 60_000 : 10 * 60_000;
+        if (now - lastZeroPublicRecoveryMs > recoveryCooldownMs) {
+          lastZeroPublicRecoveryMs = now;
+          lastAutoBootstrapMs = now;
+          void runDailyFunnel(triggerLabel, state, secrets).catch(() => {});
+          return true;
+        }
       }
     } else if (lineupWindowDue || missingPlayerMarketsToday) {
       const playerCooldownMs = lineupWindowDue ? 5 * 60_000 : 15 * 60_000;
@@ -9301,7 +10316,6 @@ async function startServer() {
     if (cached && Date.now() - cached.fetchedAt < 24 * 3_600_000) {
       res.setHeader('Content-Type', cached.contentType);
       res.setHeader('Cache-Control', 'public, max-age=86400');
-      res.setHeader('Access-Control-Allow-Origin', '*');
       return res.send(cached.buf);
     }
 
@@ -9321,7 +10335,6 @@ async function startServer() {
         });
         res.setHeader('Content-Type', ctype.split(';')[0].trim());
         res.setHeader('Cache-Control', 'public, max-age=86400');
-        res.setHeader('Access-Control-Allow-Origin', '*');
         return res.send(buf);
       } catch {
         // try next CDN mirror
@@ -9355,13 +10368,18 @@ async function startServer() {
       void hydrateCrestsWithApiFootball(state, secrets, 6).catch(() => {});
     }
 
-    const verifiedPredictions: MatchPrediction[] = state.predictions
-      .filter(
+    const todayUtc3Public = getTodayDateUtc3();
+    const verifiedPredictions: MatchPrediction[] = dedupePendingPredictionsByFixture(
+      state.predictions.filter(
         (p) =>
           p.verificationStatus === 'VERIFIED' &&
           isGenuinePreKickoffPrediction(p) &&
-          (p.settlementStatus !== 'PENDING' || isWithinOddsBand(p.decimalOdds))
+          (p.settlementStatus !== 'PENDING' ||
+            (Boolean(p.hasLiveBookmakerOdds) &&
+              isWithinOddsBand(p.decimalOdds) &&
+              isAllowedKickoffTimeUtc3(p.kickoffIso, todayUtc3Public)))
       )
+    )
       .map((p) => {
         const fullMatrix = scorelineMatrix(p.expectedHomeGoals, p.expectedAwayGoals);
         const grid5x5 = fullMatrix.slice(0, 5).map((row) =>
@@ -9417,6 +10435,8 @@ async function startServer() {
           appliedThreshold: p.appliedThreshold,
           thresholdMargin: p.thresholdMargin,
           isAboveThreshold: Boolean(p.isAboveThreshold),
+          statsBasis: p.statsBasis,
+          competitionTier: p.competitionTier,
           scorelineGrid: grid5x5,
           createdAt: p.createdAt,
           updatedAt: p.updatedAt,
@@ -9430,7 +10450,12 @@ async function startServer() {
           c.publishedBeforeKickoff !== false &&
           c.lineupStatus !== 'SUPERSEDED' &&
           (c.confirmedStarter === true || c.lineupStatus === 'PROJECTED' || c.lineupStatus === 'CONFIRMED') &&
-          Boolean(c.playerName)
+          Boolean(c.playerName) &&
+          (c.settlementStatus !== 'PENDING' ||
+            (isAllowedKickoffTimeUtc3(c.kickoffIso, todayUtc3Public) &&
+              isMajorCardLeague(c.competition) &&
+              isEligiblePendingCardPosition(c.position) &&
+              !isGenericCardExplanation(scrubPublicBookingAngle(c.bookingAngle))))
       )
       .map((c) => ({
         id: c.id,
@@ -9491,7 +10516,9 @@ async function startServer() {
           a.publishedBeforeKickoff !== false &&
           a.lineupStatus !== 'SUPERSEDED' &&
           (a.confirmedStarter === true || a.lineupStatus === 'PROJECTED' || a.lineupStatus === 'CONFIRMED') &&
-          Boolean(a.playerName)
+          Boolean(a.playerName) &&
+          (a.settlementStatus !== 'PENDING' ||
+            isAllowedKickoffTimeUtc3(a.kickoffIso, todayUtc3Public))
       )
       .map((a) => ({
         id: a.id,
@@ -9566,7 +10593,17 @@ async function startServer() {
         homeCrestUrl: f.homeCrestUrl || getCachedTeamCrest(state, f.homeTeam),
         awayCrestUrl: f.awayCrestUrl || getCachedTeamCrest(state, f.awayTeam),
       }));
-    const specialCombinationsOnly = state.combinations.filter(isSpecialCombination);
+    const allowedPendingPredIds = new Set(
+      verifiedPredictions.filter((p) => p.settlementStatus === 'PENDING').map((p) => p.id)
+    );
+    const specialCombinationsOnly = state.combinations.filter(
+      (c) =>
+        isSpecialCombination(c) &&
+        (c.settlementStatus !== 'PENDING' ||
+          (Array.isArray(c.selections) &&
+            c.selections.length > 0 &&
+            c.selections.every((leg) => allowedPendingPredIds.has(leg.predictionId))))
+    );
     const performance = evaluatePerformance(
       verifiedPredictions,
       specialCombinationsOnly,
@@ -9593,6 +10630,7 @@ async function startServer() {
         lastRunIso: state.settings.lastRunIso,
         nextScheduledRunIso: computeNextMidnightUtc3Iso(),
         scheduleTimeUtc3: state.settings.scheduleTimeUtc3 || '00:00',
+        slateDateUtc3: todayUtc3Public,
         coverageNote: sanitizePublicCopy(state.settings.coverageNote),
         supportedLeagues: dynamicSupportedLeagues,
         activeCompetitionsCount: dynamicSupportedLeagues.length,
@@ -9956,6 +10994,7 @@ async function startServer() {
       provider.lastError = cleanDiscErr;
       if (disc.models.length > 0) {
         const existingById = new Map(state.models.map((m) => [m.id, m]));
+        const ownerLocked = Boolean(provider.userLockedModels);
         const alreadySelected = state.models.filter(
           (m) => m.providerId === provider.id && m.selectedForPool && isEligibleChatModel(m)
         ).length;
@@ -9965,9 +11004,13 @@ async function startServer() {
         let picked = alreadySelected;
         for (const dm of sorted) {
           const prev = existingById.get(dm.id);
-          const autoPick = alreadySelected === 0 && isEligibleChatModel(dm) && picked < 4;
-          const selectedForPool = Boolean(prev?.selectedForPool && isEligibleChatModel(dm)) || autoPick;
-          if (autoPick && !prev?.selectedForPool) picked++;
+          const eligible = isEligibleChatModel(dm);
+          const autoPick =
+            !ownerLocked && alreadySelected === 0 && eligible && picked < 4;
+          const selectedForPool = prev
+            ? Boolean(prev.selectedForPool && (ownerLocked || eligible))
+            : autoPick;
+          if (!prev && autoPick) picked++;
           existingById.set(dm.id, { ...dm, selectedForPool });
         }
         state.models = Array.from(existingById.values());
@@ -10022,6 +11065,7 @@ async function startServer() {
       coordinatorSummary: state.coordinatorSummary ?? null,
       fotmobHealth: fotmobCircuitBreaker.toSummary(),
       realAssetsSummary: computeRealAssetsSummary(state),
+      apiAnything: state.apiAnything ?? buildDefaultApiAnythingConfig(),
     };
   };
 
@@ -10105,6 +11149,8 @@ async function startServer() {
     'ANTHROPIC',
     'CUSTOM_OPENAI',
     'NVIDIA',
+    'COHERE',
+    'MISTRAL',
     'FOOTBALL_DATA',
     'API_FOOTBALL',
     'THE_ODDS_API',
@@ -10195,8 +11241,8 @@ async function startServer() {
       provider.status = 'UNTESTED';
       provider.enabled = true;
       provider.lastError = null;
-      providerAuthBackoffUntil.delete(provider.id);
     }
+    providerAuthBackoffUntil.delete(provider.id);
     provider.updatedAt = new Date().toISOString();
 
     let testResult: { success: boolean; status: string; latencyMs: number; message: string } | undefined;
@@ -10320,6 +11366,7 @@ async function startServer() {
 
     if (result.models.length > 0) {
       const existingById = new Map(state.models.map((m) => [m.id, m]));
+      const ownerLocked = Boolean(provider.userLockedModels);
       const alreadySelectedCount = state.models.filter(
         (m) => m.providerId === provider.id && m.selectedForPool && isEligibleChatModel(m)
       ).length;
@@ -10329,8 +11376,8 @@ async function startServer() {
         const prev = existingById.get(dm.id);
         const eligible = isEligibleChatModel(dm);
         const autoSelect = prev
-          ? Boolean(prev.selectedForPool && eligible)
-          : alreadySelectedCount === 0 && eligible && picked < 3;
+          ? Boolean(prev.selectedForPool && (ownerLocked || eligible))
+          : !ownerLocked && alreadySelectedCount === 0 && eligible && picked < 3;
         if (!prev && autoSelect) picked++;
         existingById.set(dm.id, { ...dm, selectedForPool: autoSelect });
       });
@@ -10354,6 +11401,11 @@ async function startServer() {
     if (!model) return res.status(404).json({ error: 'Model not found.' });
     model.selectedForPool = !model.selectedForPool;
     model.updatedAt = new Date().toISOString();
+    const prov = state.providers.find((p) => p.id === model.providerId);
+    if (prov) {
+      prov.userLockedModels = true;
+      prov.updatedAt = model.updatedAt;
+    }
     saveState(state);
     return res.json(buildAdminPayload());
   });
@@ -10367,6 +11419,7 @@ async function startServer() {
         const fallback = activePool[(idx + 1) % activePool.length];
         agent.assignedModelId = primary.id;
         agent.fallbackModelId = fallback.id;
+        agent.assignmentLockedByOwner = false;
         agent.updatedAt = new Date().toISOString();
       });
       saveState(state);
@@ -10377,13 +11430,68 @@ async function startServer() {
   app.post('/api/admin/agents/:id', requireAdmin, (req, res) => {
     const agent = state.agents.find((a) => a.id === req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found.' });
-    const { assignedModelId, fallbackModelId, enabled } = req.body ?? {};
-    if (typeof assignedModelId === 'string') agent.assignedModelId = assignedModelId;
-    if (typeof fallbackModelId === 'string') agent.fallbackModelId = fallbackModelId;
+    const { assignedModelId, fallbackModelId, enabled, unlock } = req.body ?? {};
+    if (typeof assignedModelId === 'string') {
+      agent.assignedModelId = assignedModelId;
+      agent.assignmentLockedByOwner = unlock === true ? false : true;
+    }
+    if (typeof fallbackModelId === 'string') {
+      agent.fallbackModelId = fallbackModelId;
+      agent.assignmentLockedByOwner = unlock === true ? false : true;
+    }
+    if (unlock === true && assignedModelId === undefined && fallbackModelId === undefined) {
+      agent.assignmentLockedByOwner = false;
+    }
     if (typeof enabled === 'boolean') agent.enabled = enabled;
     agent.updatedAt = new Date().toISOString();
     saveState(state);
     return res.json(buildAdminPayload());
+  });
+
+  app.post('/api/admin/api-anything/config', requireAdmin, (req, res) => {
+    const nextCfg = sanitizeApiAnythingConfig(req.body ?? {});
+    const prev = state.apiAnything ?? buildDefaultApiAnythingConfig();
+    state.apiAnything = {
+      ...nextCfg,
+      recentActivity: prev.recentActivity ?? [],
+      lastStatus: prev.lastStatus ?? 'IDLE',
+      lastMessage: prev.lastMessage ?? null,
+      lastTestedAt: prev.lastTestedAt ?? null,
+      lastLatencyMs: prev.lastLatencyMs ?? 0,
+    };
+    saveState(state);
+    return res.json(buildAdminPayload());
+  });
+
+  app.post('/api/admin/api-anything/test', requireAdmin, async (req, res) => {
+    const { site, operation, params } = req.body ?? {};
+    const safeParams: Record<string, string | number | boolean> = {};
+    if (params && typeof params === 'object' && !Array.isArray(params)) {
+      for (const [k, v] of Object.entries(params)) {
+        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+          safeParams[k] = v;
+        }
+      }
+    }
+    const testRes = await executeApiAnythingCall(
+      state,
+      { site: String(site || ''), operation: String(operation || ''), params: safeParams },
+      { bypassEnabledCheck: true, bypassCache: true }
+    );
+    const nowIso = new Date().toISOString();
+    const cur = state.apiAnything ?? buildDefaultApiAnythingConfig();
+    state.apiAnything = {
+      ...cur,
+      lastStatus: testRes.ok ? 'OK' : 'ERROR',
+      lastMessage: (testRes.ok ? testRes.summary || 'Call succeeded.' : testRes.error || 'Call failed.').slice(0, 200),
+      lastTestedAt: nowIso,
+      lastLatencyMs: testRes.latencyMs,
+    };
+    saveState(state);
+    return res.json({
+      ...buildAdminPayload(),
+      apiAnythingTestResult: testRes,
+    });
   });
 
   app.post('/api/admin/providers/:id/models/manual', requireAdmin, (req, res) => {
@@ -10764,10 +11872,14 @@ async function startServer() {
 
       if (
         state.settings.automationEnabled &&
-        utc3Hour === 0 &&
-        state.lastScheduledRunDateUtc3 !== utc3Date
+        state.lastScheduledRunDateUtc3 !== utc3Date &&
+        !pipelineRunning
       ) {
-        await runDailyFunnel('AUTO_SCHEDULE_00_00_UTC3', state, secrets);
+        await runDailyFunnel(
+          utc3Hour === 0 ? 'AUTO_SCHEDULE_00_00_UTC3' : 'AUTO_MIDNIGHT_CATCHUP_UTC3',
+          state,
+          secrets
+        );
       }
 
       const isDue = (item: {
@@ -10835,7 +11947,17 @@ async function startServer() {
     setTimeout(() => {
       triggerAutoRunIfNeeded('STARTUP_AUTO_SYNC', state, secrets);
       triggerSettlementIfDue(state, secrets);
-    }, 1500);
+      // Catch up Post-Mortem learning automatically whenever settled picks lack lessons or structured memory
+      if (
+        hasUnanalyzedSettledPicks({
+          predictions: state.predictions,
+          analyzedIds: state.postMortem?.analyzedPredictionIds ?? [],
+          hasStructuredMemory: Boolean(state.postMortem?.structuredMemory),
+        })
+      ) {
+        void runPostMortemAnalysis(state, secrets, 'STARTUP_CATCHUP_POST_MORTEM').catch(() => {});
+      }
+    }, 500);
   });
 }
 

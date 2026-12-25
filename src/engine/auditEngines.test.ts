@@ -309,13 +309,13 @@ describe('footballDataHelpers', () => {
     assert.equal(cleanSecretToken('   \n  '), null);
   });
 
-  it('builds a safe inclusive 8-day football-data.org v4 window', () => {
+  it('builds a safe inclusive football-data.org v4 window capped at today (UTC+3)', () => {
     const now = Date.parse('2026-12-22T12:00:00Z');
     const win = buildSafeFootballDataWindow(now);
     assert.equal(win.dateFrom, '2026-12-16');
-    assert.equal(win.dateTo, '2026-12-24');
+    assert.equal(win.dateTo, '2026-12-22');
     const spanDays = (Date.parse(win.dateTo) - Date.parse(win.dateFrom)) / (24 * 3_600_000);
-    assert.equal(spanDays, 8);
+    assert.equal(spanDays, 6);
   });
 
   it('deduplicates Post-Mortem lessons and merges permanent memory without losing history', () => {

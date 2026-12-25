@@ -24,17 +24,19 @@ export function cleanSecretToken(raw: string | undefined | null): string | null 
 }
 
 /**
- * Builds a strictly safe inclusive date window (8 days total: today - 6d .. today + 2d)
- * compatible with football-data.org v4 `/matches` limits.
+ * Builds a strictly safe inclusive date window (today - 6d .. today in UTC+3)
+ * compatible with football-data.org v4 `/matches` limits while avoiding next-day fixture burn.
  */
 export function buildSafeFootballDataWindow(nowMs = Date.now()): {
   dateFrom: string;
   dateTo: string;
 } {
   const dayMs = 24 * 3_600_000;
+  const utc3OffsetMs = 3 * 3_600_000;
+  const todayUtc3 = new Date(nowMs + utc3OffsetMs).toISOString().slice(0, 10);
   return {
     dateFrom: new Date(nowMs - 6 * dayMs).toISOString().slice(0, 10),
-    dateTo: new Date(nowMs + 2 * dayMs).toISOString().slice(0, 10),
+    dateTo: todayUtc3,
   };
 }
 
@@ -100,6 +102,23 @@ export function mergePostMortemMemory(
     cloud.lastAnalyzedIso &&
       (!local.lastAnalyzedIso || cloud.lastAnalyzedIso > local.lastAnalyzedIso)
   );
+  const pickNewerStructured = () => {
+    const loc = local.structuredMemory;
+    const cld = cloud.structuredMemory;
+    if (!cld) return loc;
+    if (!loc) return cld;
+    return (cld.updatedAt || '') >= (loc.updatedAt || '') ? cld : loc;
+  };
+  const pickNewerCalibration = () => {
+    const loc = local.calibrationFit;
+    const cld = cloud.calibrationFit;
+    if (!cld) return loc;
+    if (!loc) return cld;
+    return (cld.updatedAt || '') >= (loc.updatedAt || '') ? cld : loc;
+  };
+  const structuredMemory = pickNewerStructured();
+  const calibrationFit = pickNewerCalibration();
+
   return {
     lastAnalyzedIso: cloudNewer
       ? cloud.lastAnalyzedIso ?? local.lastAnalyzedIso
@@ -122,6 +141,8 @@ export function mergePostMortemMemory(
     providerContributions: cloudNewer
       ? cloud.providerContributions ?? local.providerContributions ?? []
       : local.providerContributions ?? cloud.providerContributions ?? [],
+    ...(structuredMemory ? { structuredMemory } : {}),
+    ...(calibrationFit ? { calibrationFit } : {}),
     lastSummary: cloudNewer
       ? cloud.lastSummary ?? local.lastSummary
       : local.lastSummary ?? cloud.lastSummary ?? null,

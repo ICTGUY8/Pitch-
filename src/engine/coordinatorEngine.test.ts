@@ -109,9 +109,12 @@ describe('coordinatorEngine', () => {
   it('buckets fixtures into UTC+3 kickoff windows accurately', () => {
     const today = '2026-12-23';
     assert.equal(classifyKickoffWindow('2026-12-23T06:00:00Z', today), 'EARLY'); // 09:00 UTC+3
+    assert.equal(classifyKickoffWindow('2026-12-23T09:30:00Z', today), 'EARLY'); // 12:30 UTC+3 (<13:00 excluded)
+    assert.equal(classifyKickoffWindow('2026-12-23T10:00:00Z', today), 'MIDDAY'); // 13:00 UTC+3
     assert.equal(classifyKickoffWindow('2026-12-23T11:30:00Z', today), 'MIDDAY'); // 14:30 UTC+3
     assert.equal(classifyKickoffWindow('2026-12-23T16:00:00Z', today), 'PRIME'); // 19:00 UTC+3
     assert.equal(classifyKickoffWindow('2026-12-23T19:30:00Z', today), 'LATE'); // 22:30 UTC+3
+    assert.equal(classifyKickoffWindow('2026-12-23T20:59:00Z', today), 'LATE'); // 23:59 UTC+3
     assert.equal(classifyKickoffWindow('2026-12-23T22:00:00Z', today), 'HORIZON'); // 2026-12-24 01:00 UTC+3
   });
 
@@ -151,12 +154,14 @@ describe('coordinatorEngine', () => {
 
   it('selects balanced 1 & 2 shortlist across kickoff windows and tiers before confidence fill', () => {
     const cands: MatchPrediction[] = [
-      makePred({ id: 'e1', kickoffWindow: 'EARLY', competitionTier: 4, competition: 'J1 League', confidenceScore: 0.65, selectedProbability: 0.56 }),
-      makePred({ id: 'm1', kickoffWindow: 'MIDDAY', competitionTier: 3, competition: 'FA Cup', confidenceScore: 0.67, selectedProbability: 0.57 }),
-      makePred({ id: 'l1', kickoffWindow: 'LATE', competitionTier: 2, competition: 'Primeira Liga', confidenceScore: 0.68, selectedProbability: 0.58 }),
+      makePred({ id: 'e1', fixtureId: 'fx_e1', kickoffWindow: 'EARLY', competitionTier: 4, competition: 'J1 League', confidenceScore: 0.65, selectedProbability: 0.56 }),
+      makePred({ id: 'e1_dup', fixtureId: 'fx_e1', market: 'BTTS_YES', kickoffWindow: 'EARLY', competitionTier: 4, competition: 'J1 League', confidenceScore: 0.55, selectedProbability: 0.52 }),
+      makePred({ id: 'm1', fixtureId: 'fx_m1', kickoffWindow: 'MIDDAY', competitionTier: 3, competition: 'FA Cup', confidenceScore: 0.67, selectedProbability: 0.57 }),
+      makePred({ id: 'l1', fixtureId: 'fx_l1', kickoffWindow: 'LATE', competitionTier: 2, competition: 'Primeira Liga', confidenceScore: 0.68, selectedProbability: 0.58 }),
       ...Array.from({ length: 12 }, (_, i) =>
         makePred({
           id: `p_${i}`,
+          fixtureId: `fx_p_${i}`,
           kickoffWindow: 'PRIME',
           competitionTier: 1,
           competition: 'Premier League',
@@ -169,6 +174,7 @@ describe('coordinatorEngine', () => {
     const ids = new Set(picked.map((x) => x.id));
     assert.equal(picked.length, 10);
     assert.equal(ids.has('e1'), true, 'EARLY window pick guaranteed');
+    assert.equal(ids.has('e1_dup'), false, 'Duplicate fixture market excluded');
     assert.equal(ids.has('m1'), true, 'MIDDAY window pick guaranteed');
     assert.equal(ids.has('l1'), true, 'LATE window pick guaranteed');
     assert.equal(ids.has('p_0'), true, 'Top confidence PRIME pick guaranteed');

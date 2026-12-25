@@ -517,7 +517,7 @@ export async function syncPublicDashboardToFirestore(
         contradictoryEvidence: clampStr(sanitizePublicCopy(p.contradictoryEvidence), 1200),
         supportingClaims,
         contradictingClaims,
-        criticPasses: typeof p.criticPasses === 'number' ? p.criticPasses : 10,
+        criticPasses: typeof p.criticPasses === 'number' ? p.criticPasses : 0,
         criticCount: typeof p.criticCount === 'number' ? p.criticCount : 10,
         verificationStatus: 'VERIFIED',
         settlementStatus: p.settlementStatus,
@@ -531,6 +531,11 @@ export async function syncPublicDashboardToFirestore(
         appliedThreshold: typeof p.appliedThreshold === 'number' ? p.appliedThreshold : 0.52,
         thresholdMargin: typeof p.thresholdMargin === 'number' ? p.thresholdMargin : 0,
         isAboveThreshold: Boolean(p.isAboveThreshold),
+        statsBasis: p.statsBasis ? clampStr(p.statsBasis, 32) : null,
+        competitionTier:
+          typeof p.competitionTier === 'number' && p.competitionTier >= 1 && p.competitionTier <= 5
+            ? Math.round(p.competitionTier)
+            : null,
         ownerUid,
         syncedAt: serverTimestamp(),
         createdAt: clampStr(p.createdAt, 64, nowIso),
@@ -826,7 +831,7 @@ async function fetchPaginatedPublicCollection<T extends { id: string }>(
   const results: T[] = [];
   let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
   for (let page = 0; page < maxPages; page++) {
-    const q = cursor
+    const q: ReturnType<typeof query> = cursor
       ? query(
           collection(db, colName),
           orderBy(orderField, 'desc'),
@@ -840,7 +845,7 @@ async function fetchPaginatedPublicCollection<T extends { id: string }>(
       results.push({ id: d.id, ...(d.data() as Record<string, unknown>) } as T);
     }
     if (snap.docs.length < pageSize) break;
-    cursor = snap.docs[snap.docs.length - 1];
+    cursor = snap.docs[snap.docs.length - 1] as QueryDocumentSnapshot<DocumentData>;
   }
   return results;
 }

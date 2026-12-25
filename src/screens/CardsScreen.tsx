@@ -6,12 +6,15 @@ import type {
   PublicDashboardPayload,
 } from '../types/pitch';
 import {
-  formatLocalDateReadable,
   formatLocalTime,
-  getLocalDateKey,
+  formatUtc3DateReadable,
   sanitizePublicCopy,
 } from '../utils/formatting';
 import { isEligibleVerifiedPlayerPick } from '../engine/performanceEvaluator';
+import {
+  isAllowedKickoffTimeUtc3,
+  resolveActiveSlateDateUtc3,
+} from '../engine/dailyWindowAndCardRules';
 import { PlayerCardIcon, ScoreAssistIcon } from '../components/PitchIcons';
 import { TeamCrestBadge } from '../components/TeamCrestBadge';
 import { PlayerAvatar } from '../components/PlayerAvatar';
@@ -76,7 +79,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
       document.removeEventListener('visibilitychange', refreshClock);
     };
   }, []);
-  const todayLocalStr = getLocalDateKey(nowMs);
+  const activeSlateUtc3 = resolveActiveSlateDateUtc3(data?.metadata?.slateDateUtc3, nowMs);
 
   const handleSwitchSubTab = (next: CardsSubTab) => {
     setSubTab(next);
@@ -89,11 +92,12 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
       .filter((c) => {
         if (!isEligibleVerifiedPlayerPick(c)) return false;
         if (c.settlementStatus !== 'PENDING') return false;
+        if (!isAllowedKickoffTimeUtc3(c.kickoffIso, activeSlateUtc3)) return false;
         const koMs = Date.parse(c.kickoffIso);
         return !Number.isFinite(koMs) || koMs >= minKickoffMs;
       })
       .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
-  }, [data?.cardPredictions, nowMs]);
+  }, [data?.cardPredictions, activeSlateUtc3, nowMs]);
 
   const verifiedScoreAssist = useMemo(() => {
     const minKickoffMs = nowMs - 3 * 3_600_000;
@@ -102,11 +106,12 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
         if (!isEligibleVerifiedPlayerPick(a)) return false;
         if (a.marketType === 'SHOTS_ON_TARGET_2_PLUS') return false;
         if (a.settlementStatus !== 'PENDING') return false;
+        if (!isAllowedKickoffTimeUtc3(a.kickoffIso, activeSlateUtc3)) return false;
         const koMs = Date.parse(a.kickoffIso);
         return !Number.isFinite(koMs) || koMs >= minKickoffMs;
       })
       .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
-  }, [data?.attackerPredictions, nowMs]);
+  }, [data?.attackerPredictions, activeSlateUtc3, nowMs]);
 
   const verifiedShots = useMemo(() => {
     const minKickoffMs = nowMs - 3 * 3_600_000;
@@ -115,11 +120,12 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
         if (!isEligibleVerifiedPlayerPick(a)) return false;
         if (a.marketType !== 'SHOTS_ON_TARGET_2_PLUS') return false;
         if (a.settlementStatus !== 'PENDING') return false;
+        if (!isAllowedKickoffTimeUtc3(a.kickoffIso, activeSlateUtc3)) return false;
         const koMs = Date.parse(a.kickoffIso);
         return !Number.isFinite(koMs) || koMs >= minKickoffMs;
       })
       .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
-  }, [data?.attackerPredictions, nowMs]);
+  }, [data?.attackerPredictions, activeSlateUtc3, nowMs]);
 
   const activeItems = useMemo(() => {
     if (subTab === 'cards') return verifiedCards;
@@ -323,7 +329,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-semibold text-[var(--accent)]">
-              <span className="whitespace-nowrap">{formatLocalDateReadable(todayLocalStr)}</span>
+              <span className="whitespace-nowrap">{formatUtc3DateReadable(activeSlateUtc3)}</span>
               <span aria-hidden="true">·</span>
               <span>Confirmed &amp; Common Lineup Contenders</span>
             </div>

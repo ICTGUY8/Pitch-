@@ -291,7 +291,7 @@ export async function autoSpreadAgentsApi(): Promise<AdminDashboardPayload> {
 
 export async function updateAgentAssignmentApi(
   agentId: string,
-  payload: { assignedModelId?: string; fallbackModelId?: string; enabled?: boolean }
+  payload: { assignedModelId?: string; fallbackModelId?: string; enabled?: boolean; unlock?: boolean }
 ): Promise<AdminDashboardPayload> {
   const resp = await fetch(`/api/admin/agents/${encodeURIComponent(agentId)}`, {
     method: 'POST',
@@ -597,3 +597,59 @@ export async function hydrateAdminAssetsApi(): Promise<
   return data;
 }
 
+export async function saveApiAnythingConfigApi(payload: {
+  enabled: boolean;
+  autoDiscover?: boolean;
+  autoLearn?: boolean;
+  maxCallsPerRun?: number;
+  rules: Array<{
+    id?: string;
+    site: string;
+    operation: string;
+    allowedParams: string[];
+    cacheMinutes: number;
+    label?: string;
+    origin?: 'MANUAL' | 'AUTO_AGENT';
+    purpose?: string;
+    paused?: boolean;
+  }>;
+}): Promise<AdminDashboardPayload> {
+  const resp = await fetch('/api/admin/api-anything/config', {
+    method: 'POST',
+    headers: adminHeaders(true),
+    credentials: 'include',
+    body: JSON.stringify(payload),
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Failed to save api-anything configuration');
+  return data as AdminDashboardPayload;
+}
+
+export async function testApiAnythingCallApi(payload: {
+  site: string;
+  operation: string;
+  params?: Record<string, string | number | boolean>;
+}): Promise<
+  AdminDashboardPayload & {
+    apiAnythingTestResult?: {
+      ok: boolean;
+      latencyMs: number;
+      summary: string;
+      rawPreview?: string;
+      error?: string;
+      cached?: boolean;
+    };
+  }
+> {
+  const resp = await fetch('/api/admin/api-anything/test', {
+    method: 'POST',
+    headers: adminHeaders(true),
+    credentials: 'include',
+    body: JSON.stringify(payload),
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Failed to test api-anything call');
+  return data;
+}

@@ -525,8 +525,12 @@ export function parseFlashscoreLineupsHtml(html: string): FlashscoreLineupsParse
 export interface FlashscoreMatchStatsParsed {
   homeXg: number | null;
   awayXg: number | null;
+  homeShotsTotal: number | null;
+  awayShotsTotal: number | null;
   homeShotsOnTarget: number | null;
   awayShotsOnTarget: number | null;
+  homePossession: number | null;
+  awayPossession: number | null;
   homeYellowCards: number | null;
   awayYellowCards: number | null;
   homeRedCards: number | null;
@@ -534,7 +538,7 @@ export interface FlashscoreMatchStatsParsed {
 }
 
 /**
- * Parses Flashscore.mobi /match/{id}/?s=2&t=stats (Expected goals xG, shots on target, cards).
+ * Parses Flashscore.mobi /match/{id}/?s=2&t=stats (Expected goals xG, shots, possession, cards).
  */
 export function parseFlashscoreStatsHtml(html: string): FlashscoreMatchStatsParsed | null {
   if (!html || typeof html !== 'string') return null;
@@ -553,9 +557,10 @@ export function parseFlashscoreStatsHtml(html: string): FlashscoreMatchStatsPars
   }
 
   if (map.size === 0) return null;
-  const pick = (keys: string[]): [number | null, number | null] => {
+  const pick = (keys: string[], exclude: string[] = []): [number | null, number | null] => {
     for (const k of keys) {
       for (const [label, pair] of map.entries()) {
+        if (exclude.some((ex) => label.includes(ex))) continue;
         if (label.includes(k)) return [pair[0], pair[1]];
       }
     }
@@ -564,12 +569,16 @@ export function parseFlashscoreStatsHtml(html: string): FlashscoreMatchStatsPars
 
   const [homeXg, awayXg] = pick(['expected goals']);
   const [homeShotsOnTarget, awayShotsOnTarget] = pick(['shots on target', 'shots on goal']);
+  const [homeShotsTotal, awayShotsTotal] = pick(['total shots', 'goal attempts', 'shots'], ['on target', 'on goal', 'off target', 'blocked', 'inside', 'outside']);
+  const [homePossession, awayPossession] = pick(['ball possession', 'possession']);
   const [homeYellowCards, awayYellowCards] = pick(['yellow cards']);
   const [homeRedCards, awayRedCards] = pick(['red cards']);
 
   if (
     homeXg == null &&
+    homeShotsTotal == null &&
     homeShotsOnTarget == null &&
+    homePossession == null &&
     homeYellowCards == null &&
     homeRedCards == null
   ) {
@@ -579,8 +588,12 @@ export function parseFlashscoreStatsHtml(html: string): FlashscoreMatchStatsPars
   return {
     homeXg,
     awayXg,
+    homeShotsTotal,
+    awayShotsTotal,
     homeShotsOnTarget,
     awayShotsOnTarget,
+    homePossession,
+    awayPossession,
     homeYellowCards,
     awayYellowCards,
     homeRedCards,
@@ -661,3 +674,64 @@ export function parseFlashscoreSummaryIncidentsHtml(html: string): FlashscoreInc
   return incidents;
 }
 
+export interface FlashscoreLive1x2Odds {
+  homeOdds: number;
+  drawOdds: number;
+  awayOdds: number;
+  bookmakerName: string;
+}
+
+/**
+ * Parses live pre-match / match-page 1X2 bookmaker odds from https://www.flashscore.mobi/match/{id}/
+ * Example HTML:
+ *   <p class="p-set odds-detail ..."><a>2.26</a> | <a>2.96</a> | <a>3.04</a></p>
+ *   <p class="p-set advert-detail ...">Odds provided by 1xBet - <a>Bet now</a>!</p>
+ */
+export function parseFlashscoreMatch1x2Odds(html: string): FlashscoreLive1x2Odds | null {
+  if (!html || typeof html !== 'string') return null;
+  const oddsBlockRegex = /<p[^>]*class="[^"]*\bodds-detail\b[^"]*"[^>]*>([\s\S]*?)<\/p>/gi;
+  let blockMatch: RegExpExecArray | null;
+  let parsedTriple: [number, number, number] | null = null;
+
+  while ((blockMatch = oddsBlockRegex.exec(html)) !== null) {
+    const clean = stripTags(blockMatch[1]);
+    const triple = clean.match(/(\d+(?:\.\d+)?)\s*\|\s*(\d+(?:\.\d+)?)\s*\|\s*(\d+(?:\.\d+)?)/);
+    if (!triple) continue;
+    const h = Number.parseFloat(triple[1]);
+    const d = Number.parseFloat(triple[2]);
+    const a = Number.parseFloat(triple[3]);
+    if (
+      Number.isFinite(h) &&
+      Number.isFinite(d) &&
+      Number.isFinite(a) &&
+      h >= 1.02 &&
+      h <= 60 &&
+      d >= 1.05 &&
+      d <= 40 &&
+      a >= 1.02 &&
+      a <= 60
+    ) {
+      parsedTriple = [h, d, a];
+      break;
+    }
+  }
+
+  if (!parsedTriple) return null;
+
+  let bookmakerName = '1xBet';
+  const advertMatch = html.match(/<p[^>]*class="[^"]*\badvert-detail\b[^"]*"[^>]*>([\s\S]*?)<\/p>/i);
+  if (advertMatch) {
+    const cleanAdv = stripTags(advertMatch[1]);
+    const bmMatch = cleanAdv.match(/Odds provided by\s+([A-Za-z0-9._\s-]{2,32}?)(?:\s*-\s*Bet\b|\s*$)/i);
+    if (bmMatch && bmMatch[1].trim()) {
+      bookmakerName = bmMatch[1].trim();
+    }
+  }
+
+  return {
+    homeOdds: parsedTriple[0],
+    drawOdds: parsedTriple[1],
+    awayOdds: parsedTriple[2],
+    bookmakerName,
+  };
+}

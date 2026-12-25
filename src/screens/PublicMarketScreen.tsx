@@ -1,6 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { MarketType, MatchPrediction, PublicDashboardPayload } from '../types/pitch';
-import { formatLocalDate, getLocalDateKey } from '../utils/formatting';
+import { formatUtc3Date } from '../utils/formatting';
+import {
+  isAllowedKickoffTimeUtc3,
+  resolveActiveSlateDateUtc3,
+} from '../engine/dailyWindowAndCardRules';
 import { MatchCard, MatchCardSkeleton } from '../components/MatchCard';
 import { GoalpostOverIcon, MutualStrikeBttsIcon } from '../components/PitchIcons';
 import over25GoalsBannerUrl from '../assets/images/over25_goals_4k_1797555527600.jpg';
@@ -20,7 +24,7 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
   onSelectPrediction,
 }) => {
   const isOver = market === 'OVER_2_5';
-  const todayLocalStr = getLocalDateKey();
+  const activeSlateUtc3 = resolveActiveSlateDateUtc3(data?.metadata?.slateDateUtc3);
   const [heroImgError, setHeroImgError] = useState(false);
 
   useEffect(() => {
@@ -40,14 +44,13 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
           return false;
         }
         const koMs = Date.parse(p.kickoffIso);
-        const predLocalDate = formatLocalDate(p.kickoffIso);
-        const isLocalToday = predLocalDate
-          ? predLocalDate === todayLocalStr
-          : p.matchDateUtc3 === todayLocalStr;
-        return isLocalToday && (!Number.isFinite(koMs) || koMs >= minKickoffMs);
+        return (
+          isAllowedKickoffTimeUtc3(p.kickoffIso, activeSlateUtc3) &&
+          (!Number.isFinite(koMs) || koMs >= minKickoffMs)
+        );
       })
       .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
-  }, [data, market, todayLocalStr]);
+  }, [data, market, activeSlateUtc3]);
 
   const upcomingMarketPicks = useMemo(() => {
     if (!data) return [];
@@ -60,11 +63,11 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
         ) {
           return false;
         }
-        const predLocalDate = formatLocalDate(p.kickoffIso);
-        return Boolean(predLocalDate && predLocalDate > todayLocalStr);
+        const predUtc3Date = p.matchDateUtc3 || formatUtc3Date(p.kickoffIso);
+        return Boolean(predUtc3Date && predUtc3Date > activeSlateUtc3);
       })
       .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
-  }, [data, market, todayLocalStr]);
+  }, [data, market, activeSlateUtc3]);
 
   const leagueGroups = useMemo(() => {
     const map = new Map<string, MatchPrediction[]>();

@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { MatchPrediction, OddsCombination, PublicDashboardPayload } from '../types/pitch';
 import {
-  formatLocalDate,
-  formatLocalDateReadable,
   formatLocalTime,
-  getLocalDateKey,
+  formatUtc3Date,
+  formatUtc3DateReadable,
 } from '../utils/formatting';
+import {
+  isAllowedKickoffTimeUtc3,
+  resolveActiveSlateDateUtc3,
+} from '../engine/dailyWindowAndCardRules';
 import { SPECIAL_PICK_TIERS, getTierName } from '../utils/tierLabels';
 import { MatchCard, MatchCardSkeleton } from '../components/MatchCard';
 import { SpecialPickIcon } from '../components/PitchIcons';
@@ -46,7 +49,7 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
       document.removeEventListener('visibilitychange', refreshClock);
     };
   }, []);
-  const todayLocalStr = getLocalDateKey(nowMs);
+  const activeSlateUtc3 = resolveActiveSlateDateUtc3(data?.metadata?.slateDateUtc3, nowMs);
 
   const priorityPicks = useMemo(() => {
     if (!data) return [];
@@ -54,6 +57,7 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
     return data.predictions
       .filter((p) => {
         if (p.verificationStatus !== 'VERIFIED' || p.settlementStatus !== 'PENDING') return false;
+        if (!isAllowedKickoffTimeUtc3(p.kickoffIso, activeSlateUtc3)) return false;
         const koMs = Date.parse(p.kickoffIso);
         if (Number.isFinite(koMs) && koMs < minKickoffMs) return false;
         return (
@@ -66,7 +70,7 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
         const marginB = typeof b.thresholdMargin === 'number' ? b.thresholdMargin : 0;
         return marginB - marginA || b.selectedProbability - a.selectedProbability;
       });
-  }, [data, nowMs]);
+  }, [data, activeSlateUtc3, nowMs]);
 
   const predictionById = useMemo(() => {
     const map = new Map<string, MatchPrediction>();
@@ -89,11 +93,12 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
     return data.combinations.filter((c) => {
       if (c.combinationKind !== 'SPECIAL' || c.settlementStatus !== 'PENDING') return false;
       return c.selections.every((s) => {
+        if (!isAllowedKickoffTimeUtc3(s.kickoffIso, activeSlateUtc3)) return false;
         const koMs = Date.parse(s.kickoffIso);
         return !Number.isFinite(koMs) || koMs >= minKickoffMs;
       });
     });
-  }, [data, nowMs]);
+  }, [data, activeSlateUtc3, nowMs]);
 
   const countByTier = useMemo(() => {
     const counts: Record<string, number> = { '2': 0, '3': 0, '5': 0, '10': 0 };
@@ -143,7 +148,7 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
 
               <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--accent)] pt-1">
                 <SpecialPickIcon className="w-4 h-4 shrink-0" />
-                <span>{formatLocalDateReadable(todayLocalStr)} · Standout Selections</span>
+                <span>{formatUtc3DateReadable(activeSlateUtc3)} · Standout Selections</span>
               </div>
 
               <h1 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-[var(--text-primary)] leading-[1.08]">
@@ -468,14 +473,14 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
         {!loading && priorityPicks.length > 0 && (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
             {priorityPicks.map((pred) => {
-              const localDay = formatLocalDate(pred.kickoffIso);
+              const predUtc3Date = pred.matchDateUtc3 || formatUtc3Date(pred.kickoffIso);
               return (
                 <div key={pred.id} className="space-y-1.5">
                   <div className="flex items-center justify-between px-2 text-[10px] font-mono-num font-bold uppercase tracking-wider text-[var(--accent)]">
                     <span>
-                      {localDay === todayLocalStr
+                      {predUtc3Date === activeSlateUtc3
                         ? 'Today'
-                        : formatLocalDateReadable(localDay || todayLocalStr)}
+                        : formatUtc3DateReadable(predUtc3Date || activeSlateUtc3)}
                     </span>
                     <span>Standout</span>
                   </div>

@@ -91,6 +91,8 @@
         "agentVerdictSummary": { "type": "string", "maxLength": 600 },
         "supportingEvidence": { "type": "string", "maxLength": 1200 },
         "contradictoryEvidence": { "type": "string", "maxLength": 1200 },
+        "supportingClaims": { "type": "array" },
+        "contradictingClaims": { "type": "array" },
         "criticPasses": { "type": "number" },
         "criticCount": { "type": "number" },
         "verificationStatus": { "type": "string", "enum": ["PENDING_REVIEW", "VERIFIED", "REJECTED"] },
@@ -102,6 +104,26 @@
         "actualAwayGoals": { "type": "number" },
         "homeCrestUrl": { "type": "string", "maxLength": 512 },
         "awayCrestUrl": { "type": "string", "maxLength": 512 },
+        "publishedBeforeKickoff": { "type": "boolean" },
+        "publishedAtIso": { "type": "string", "maxLength": 64 },
+        "wasRetroactiveReplay": { "type": "boolean" },
+        "appliedThreshold": { "type": "number" },
+        "thresholdMargin": { "type": "number" },
+        "isAboveThreshold": { "type": "boolean" },
+        "statsBasis": {
+          "type": "string",
+          "enum": [
+            "LEAGUE_STANDINGS",
+            "CROSS_COMP_CACHE",
+            "RECENT_FORM",
+            "TEAM_STATS_API",
+            "API_FOOTBALL",
+            "LEAGUE_PRIOR_WITH_NEWS",
+            "NONE",
+            "UNKNOWN"
+          ]
+        },
+        "competitionTier": { "type": "number" },
         "ownerUid": { "type": "string", "maxLength": 128 },
         "syncedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "maxLength": 64 },
@@ -275,6 +297,7 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "targetGroup": { "type": "string", "maxLength": 16 },
+        "combinationKind": { "type": "string", "enum": ["STANDARD", "SPECIAL"] },
         "rangeGroup": { "type": "string", "maxLength": 64 },
         "combinedOdds": { "type": "number" },
         "jointProbability": { "type": "number" },
