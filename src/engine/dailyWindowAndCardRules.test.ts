@@ -22,16 +22,18 @@ import {
   extractAssetUrlFromJson,
 } from './apiAnythingAdapter.js';
 
-test('isAllowedKickoffTimeUtc3 enforces strictly today and 13:00-23:59 UTC+3', () => {
+test('isAllowedKickoffTimeUtc3 enforces strictly today and 14:00-23:59 UTC+3', () => {
   const todayUtc3 = '2026-12-25';
   // 00:00 UTC+3 == 2026-12-24T21:00:00Z -> skipped
   assert.equal(isAllowedKickoffTimeUtc3('2026-12-24T21:00:00Z', todayUtc3), false);
   // 05:30 UTC+3 == 2026-12-25T02:30:00Z -> skipped
   assert.equal(isAllowedKickoffTimeUtc3('2026-12-25T02:30:00Z', todayUtc3), false);
-  // 12:59 UTC+3 == 2026-12-25T09:59:00Z -> skipped
-  assert.equal(isAllowedKickoffTimeUtc3('2026-12-25T09:59:00Z', todayUtc3), false);
-  // 13:00 UTC+3 == 2026-12-25T10:00:00Z -> allowed
-  assert.equal(isAllowedKickoffTimeUtc3('2026-12-25T10:00:00Z', todayUtc3), true);
+  // 13:00 UTC+3 == 2026-12-25T10:00:00Z -> skipped
+  assert.equal(isAllowedKickoffTimeUtc3('2026-12-25T10:00:00Z', todayUtc3), false);
+  // 13:59 UTC+3 == 2026-12-25T10:59:59Z -> skipped
+  assert.equal(isAllowedKickoffTimeUtc3('2026-12-25T10:59:59Z', todayUtc3), false);
+  // 14:00 UTC+3 == 2026-12-25T11:00:00Z -> allowed
+  assert.equal(isAllowedKickoffTimeUtc3('2026-12-25T11:00:00Z', todayUtc3), true);
   // 18:45 UTC+3 == 2026-12-25T15:45:00Z -> allowed
   assert.equal(isAllowedKickoffTimeUtc3('2026-12-25T15:45:00Z', todayUtc3), true);
   // 23:00 UTC+3 == 2026-12-25T20:00:00Z -> allowed
@@ -291,10 +293,10 @@ test('resolveActiveSlateDateUtc3 locks client tabs to UTC+3 slate regardless of 
   assert.equal(resolveActiveSlateDateUtc3('bad-date', dec25MorningUtc3Ms), '2026-12-25');
 
   const activeSlate = resolveActiveSlateDateUtc3('2026-12-25', dec25MorningUtc3Ms);
-  // Early kickoff 12:59 UTC+3 eliminated
-  assert.equal(isAllowedKickoffTimeUtc3('2026-12-25T09:59:59Z', activeSlate), false);
-  // First valid window 13:00 UTC+3 included even if browser is on Dec 24 UTC-8
-  assert.equal(isAllowedKickoffTimeUtc3('2026-12-25T10:00:00Z', activeSlate), true);
+  // Early kickoff 13:59 UTC+3 eliminated
+  assert.equal(isAllowedKickoffTimeUtc3('2026-12-25T10:59:59Z', activeSlate), false);
+  // First valid window 14:00 UTC+3 included even if browser is on Dec 24 UTC-8
+  assert.equal(isAllowedKickoffTimeUtc3('2026-12-25T11:00:00Z', activeSlate), true);
   // Full 23:00-23:59 UTC+3 late kickoff included
   assert.equal(isAllowedKickoffTimeUtc3('2026-12-25T20:59:00Z', activeSlate), true);
 });

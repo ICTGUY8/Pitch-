@@ -154,8 +154,11 @@ export interface FootballFixture {
 export type FotMobBreakerStatus = 'ACTIVE' | 'COOLDOWN' | 'CHALLENGE_SKIPPED' | 'PAUSED';
 export type EvidenceLevel = 'FULL' | 'STANDARD' | 'LIMITED';
 export type IntelligenceSourceTag =
+  | '365Scores'
   | 'FotMob SSR'
   | 'Flashscore.mobi'
+  | 'ESPN Soccer'
+  | 'ScoreBat'
   | 'Tavily Indexed'
   | 'API-Football'
   | 'football-data.org'
@@ -276,6 +279,9 @@ export interface MatchPrediction {
   kickoffWindow?: KickoffWindow;
   statsBasis?: StatsBasis;
   scorelineGrid?: number[][];
+  homeFormation?: string | null;
+  awayFormation?: string | null;
+  tacticalSummary?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -320,6 +326,9 @@ export interface PlayerCardPrediction {
   settledCardType?: CardSettlementType | null;
   publishedBeforeKickoff?: boolean;
   publishedAtIso?: string | null;
+  homeFormation?: string | null;
+  awayFormation?: string | null;
+  tacticalSummary?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -368,6 +377,9 @@ export interface PlayerAttackerPrediction {
   settledOutcomeType?: AttackerSettlementType | null;
   publishedBeforeKickoff?: boolean;
   publishedAtIso?: string | null;
+  homeFormation?: string | null;
+  awayFormation?: string | null;
+  tacticalSummary?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -494,7 +506,14 @@ export interface PostMortemBucketStat {
 
 export interface PostMortemRiskRule {
   id: string;
-  scope: 'COMPETITION' | 'PRICING_SOURCE' | 'STATS_BASIS' | 'ODDS_BAND';
+  scope:
+    | 'COMPETITION'
+    | 'PRICING_SOURCE'
+    | 'STATS_BASIS'
+    | 'ODDS_BAND'
+    | 'XG_BAND'
+    | 'PLAYER_COMPETITION'
+    | 'CRITIC_BAND';
   targetKey: string;
   action: 'PENALIZE' | 'BLOCK';
   hitRate: number;
@@ -510,6 +529,10 @@ export interface PostMortemStructuredMemory {
   byStatsBasis: PostMortemBucketStat[];
   byPricingSource: PostMortemBucketStat[];
   byXgBand: PostMortemBucketStat[];
+  byCriticBand?: PostMortemBucketStat[];
+  byPlayerCompetition?: PostMortemBucketStat[];
+  playerActiveRules?: PostMortemRiskRule[];
+  recommendedMinCriticPasses?: number;
   activeRules: PostMortemRiskRule[];
   updatedAt: string;
 }

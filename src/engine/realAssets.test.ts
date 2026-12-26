@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  build365ScoresPlayerPhotoUrl,
+  build365ScoresTeamCrestUrl,
   buildApiFootballPlayerPhotoUrl,
   buildApiFootballTeamCrestUrl,
   buildFotMobLeagueLogoUrl,
@@ -8,6 +10,8 @@ import {
   buildFotMobTeamCrestUrl,
   buildPlayerPhotoCacheKey,
   safeVerifiedAssetUrl,
+  selectBest365ScoresPlayerPhoto,
+  selectBest365ScoresTeamCrest,
   selectVerifiedApiTeamMatch,
 } from './realAssets';
 import { buildCandidatePredictions } from './poissonEngine';
@@ -27,6 +31,17 @@ test('safeVerifiedAssetUrl only allows trusted official sports image CDNs', () =
   assert.ok(safeVerifiedAssetUrl('https://images.fotmob.com/image_resources/logo/teamlogo/9825.png'));
   assert.ok(safeVerifiedAssetUrl('https://media.api-sports.io/football/teams/42.png'));
   assert.ok(safeVerifiedAssetUrl('https://crests.football-data.org/64.png'));
+  assert.ok(
+    safeVerifiedAssetUrl(
+      'https://imagecache.365scores.com/image/upload/f_png,w_128,h_128,c_limit,q_auto:eco,dpr_2,d_Competitors:default1.png/v6/Competitors/36'
+    )
+  );
+  assert.ok(
+    safeVerifiedAssetUrl(
+      'https://imagecache.365scores.com/image/upload/f_png,w_160,h_160,c_limit,q_auto:eco,dpr_2,d_Athletes:default.png/v91/Athletes/100597'
+    )
+  );
+  assert.equal(safeVerifiedAssetUrl('https://imagecache.365scores.com/evil/script.js'), null);
   assert.equal(safeVerifiedAssetUrl('https://evil.example.com/logo.png'), null);
   assert.equal(safeVerifiedAssetUrl('http://media.api-sports.io/football/teams/42.png'), null);
   assert.equal(safeVerifiedAssetUrl('data:image/svg+xml,<svg/>'), null);
@@ -99,3 +114,42 @@ test('buildCandidatePredictions rejects fabricated LEAGUE_PRIOR_WITH_NEWS fixtur
   };
   assert.ok(buildCandidatePredictions(realFormFixture, 0.5, 0.5, 'v2').length > 0);
 });
+
+test('365scores search matchers select exact football clubs and club-matched players only', () => {
+  const clubPayload = {
+    data: {
+      teams: [
+        { id: 91360, sportId: 1, gender: 2, name: 'Gateshead Rutherford (W)', imageVersion: 1 },
+        { id: 13852, sportId: 9, gender: 1, name: 'Gateshead Rugby', imageVersion: 1 },
+        { id: 6053, sportId: 1, gender: 1, name: 'Gateshead', imageVersion: 2, popularityRank: 40 },
+      ],
+    },
+  };
+  const club = selectBest365ScoresTeamCrest('Gateshead', clubPayload);
+  assert.equal(club?.id, 6053);
+  assert.equal(club?.logo, build365ScoresTeamCrestUrl(6053, 2));
+
+  const playerPayload = {
+    data: {
+      players: [
+        { id: 108358, sportId: 1, name: 'Diego Gomez', clubName: 'Phoenix Rising FC', imageVersion: 11 },
+        { id: 110342, sportId: 1, name: 'Diego Gomez', clubName: 'Brighton', imageVersion: 57 },
+      ],
+    },
+  };
+  const pl = selectBest365ScoresPlayerPhoto('Diego Gomez', 'Brighton', playerPayload);
+  assert.equal(pl?.id, 110342);
+  assert.equal(pl?.photo, build365ScoresPlayerPhotoUrl(110342, 57));
+  assert.equal(selectBest365ScoresPlayerPhoto('Diego Gomez', 'Liverpool', playerPayload), null);
+
+  const warringtonPayload = {
+    data: {
+      teams: [
+        { id: 56912, sportId: 1, gender: 1, name: 'Warrington Rylands', imageVersion: 3, popularityRank: 0 },
+        { id: 22049, sportId: 1, gender: 1, name: 'Warrington Town', imageVersion: 1, popularityRank: 3 },
+      ],
+    },
+  };
+  assert.equal(selectBest365ScoresTeamCrest('Warrington', warringtonPayload)?.id, 22049);
+});
+

@@ -1,6 +1,13 @@
 import type { EvidenceLevel, IntelligenceSourceTag } from '../types/pitch';
 import type { FotMobMatchSsrParsed, FotMobRefereeInfo, FotMobTeamMatchStats } from './fotmobParser';
 import type { FlashscoreMatchStatsParsed } from './flashscoreParser';
+import {
+  buildTacticalContext,
+  type EspnMatchSummaryIntel,
+  type EspnTeamNewsItem,
+  type MatchTacticalContext,
+  type Three65GameTacticalParsed,
+} from './tacticalIntel';
 
 export interface MatchIntelligenceBundle {
   fixtureId: string;
@@ -17,6 +24,7 @@ export interface MatchIntelligenceBundle {
   awayUnavailable: string[];
   h2hSummary: string | null;
   webSnippets: string[];
+  tacticalContext: MatchTacticalContext | null;
   missingFields: string[];
 }
 
@@ -24,6 +32,7 @@ export type AgentIntelligenceRole =
   | 'RESEARCHER'
   | 'OVER_2_5'
   | 'BTTS'
+  | 'PLAYER_MARKET'
   | 'CRITIC'
   | 'JUDGE';
 
@@ -32,10 +41,15 @@ export interface MergeBundleInput {
   homeTeam: string;
   awayTeam: string;
   competition: string;
+  three65Tactical?: Three65GameTacticalParsed | null;
+  has365Data?: boolean;
   fotmobMatch?: FotMobMatchSsrParsed | null;
   flashscoreStats?: FlashscoreMatchStatsParsed | null;
   flashscoreLineups?: { homePlayers: string[]; awayPlayers: string[] } | null;
   flashscoreH2hSummary?: string | null;
+  espnSummary?: EspnMatchSummaryIntel | null;
+  espnNewsItems?: EspnTeamNewsItem[];
+  scorebatPreviewSummary?: string | null;
   tavilySnippet?: string | null;
   hasStandings?: boolean;
   hasApiFootballData?: boolean;
@@ -57,21 +71,43 @@ export function mergeMatchIntelligenceBundle(input: MergeBundleInput): MatchInte
   let h2hSummary: string | null = null;
   const webSnippets: string[] = [];
 
-  if (input.fotmobMatch) {
-    pushSource('FotMob SSR');
-    if (input.fotmobMatch.referee) referee = input.fotmobMatch.referee;
-    if (input.fotmobMatch.teamStats) teamStats = input.fotmobMatch.teamStats;
-    if (input.fotmobMatch.homeStarters.length > 0) {
-      homeStarters = input.fotmobMatch.homeStarters.map((p) => p.name);
+  // 1. Primary: 365Scores (lineups, formations, officials)
+  if (input.three65Tactical || input.has365Data) {
+    pushSource('365Scores');
+    if (input.three65Tactical?.refereeName) {
+      referee = {
+        name: input.three65Tactical.refereeName,
+        matches: null,
+        yellowCardsPerMatch: null,
+        redCardsTotal: null,
+        foulsPerMatch: null,
+      };
     }
-    if (input.fotmobMatch.awayStarters.length > 0) {
-      awayStarters = input.fotmobMatch.awayStarters.map((p) => p.name);
+    if (input.three65Tactical?.homeStarters.length) {
+      homeStarters = [...input.three65Tactical.homeStarters];
     }
-    homeUnavailable = [...input.fotmobMatch.homeUnavailable];
-    awayUnavailable = [...input.fotmobMatch.awayUnavailable];
-    if (input.fotmobMatch.h2hSummary) h2hSummary = input.fotmobMatch.h2hSummary;
+    if (input.three65Tactical?.awayStarters.length) {
+      awayStarters = [...input.three65Tactical.awayStarters];
+    }
   }
 
+  // 2. Full fallback behind 365Scores: FotMob SSR (missing lineups, stats, referee, absences, H2H)
+  if (input.fotmobMatch) {
+    pushSource('FotMob SSR');
+    if (!referee && input.fotmobMatch.referee) referee = input.fotmobMatch.referee;
+    if (!teamStats && input.fotmobMatch.teamStats) teamStats = input.fotmobMatch.teamStats;
+    if (homeStarters.length === 0 && input.fotmobMatch.homeStarters.length > 0) {
+      homeStarters = input.fotmobMatch.homeStarters.map((p) => p.name);
+    }
+    if (awayStarters.length === 0 && input.fotmobMatch.awayStarters.length > 0) {
+      awayStarters = input.fotmobMatch.awayStarters.map((p) => p.name);
+    }
+    if (homeUnavailable.length === 0) homeUnavailable = [...input.fotmobMatch.homeUnavailable];
+    if (awayUnavailable.length === 0) awayUnavailable = [...input.fotmobMatch.awayUnavailable];
+    if (!h2hSummary && input.fotmobMatch.h2hSummary) h2hSummary = input.fotmobMatch.h2hSummary;
+  }
+
+  // 3. Flashscore.mobi fallback
   if (input.flashscoreStats || input.flashscoreLineups || input.flashscoreH2hSummary) {
     pushSource('Flashscore.mobi');
     if (!teamStats && input.flashscoreStats) {
@@ -105,6 +141,30 @@ export function mergeMatchIntelligenceBundle(input: MergeBundleInput): MatchInte
     }
   }
 
+  // 4. ESPN Public Soccer API (formations, live manager/club news, H2H, starters fallback)
+  const mergedEspnNews: EspnTeamNewsItem[] = [
+    ...(input.espnSummary?.newsItems ?? []),
+    ...(input.espnNewsItems ?? []),
+  ];
+  if (input.espnSummary || mergedEspnNews.length > 0) {
+    pushSource('ESPN Soccer');
+    if (homeStarters.length === 0 && input.espnSummary?.homeStarters.length) {
+      homeStarters = [...input.espnSummary.homeStarters];
+    }
+    if (awayStarters.length === 0 && input.espnSummary?.awayStarters.length) {
+      awayStarters = [...input.espnSummary.awayStarters];
+    }
+    if (!h2hSummary && input.espnSummary?.h2hSummary) {
+      h2hSummary = input.espnSummary.h2hSummary;
+    }
+  }
+
+  // 5. ScoreBat public preview (only when unblocked & verified clean)
+  if (input.scorebatPreviewSummary && input.scorebatPreviewSummary.trim().length > 15) {
+    pushSource('ScoreBat');
+    webSnippets.push(input.scorebatPreviewSummary.trim().slice(0, 220));
+  }
+
   if (input.tavilySnippet && input.tavilySnippet.trim().length > 10) {
     pushSource('Tavily Indexed');
     webSnippets.push(input.tavilySnippet.trim().slice(0, 280));
@@ -123,6 +183,15 @@ export function mergeMatchIntelligenceBundle(input: MergeBundleInput): MatchInte
     };
   }
 
+  const tacticalContext = buildTacticalContext({
+    three65HomeFormation: input.three65Tactical?.homeFormation,
+    three65AwayFormation: input.three65Tactical?.awayFormation,
+    espnHomeFormation: input.espnSummary?.homeFormation,
+    espnAwayFormation: input.espnSummary?.awayFormation,
+    newsItems: mergedEspnNews,
+    scorebatPreviewSummary: input.scorebatPreviewSummary,
+  });
+
   const missingFields: string[] = [];
   if (!teamStats || (teamStats.homeXg === null && teamStats.homeShotsOnTarget === null)) {
     missingFields.push('match_xg_shots');
@@ -130,7 +199,12 @@ export function mergeMatchIntelligenceBundle(input: MergeBundleInput): MatchInte
   if (homeStarters.length === 0 || awayStarters.length === 0) missingFields.push('lineups');
   if (!referee) missingFields.push('referee');
   if (!h2hSummary) missingFields.push('h2h');
-  if (homeUnavailable.length === 0 && awayUnavailable.length === 0 && !input.tavilySnippet) {
+  if (
+    homeUnavailable.length === 0 &&
+    awayUnavailable.length === 0 &&
+    !input.tavilySnippet &&
+    !tacticalContext?.managerNews.length
+  ) {
     missingFields.push('injuries');
   }
 
@@ -139,6 +213,7 @@ export function mergeMatchIntelligenceBundle(input: MergeBundleInput): MatchInte
     (homeStarters.length >= 8 && awayStarters.length >= 8 ? 1 : 0) +
     (referee ? 1 : 0) +
     (h2hSummary ? 1 : 0) +
+    (tacticalContext?.homeFormation && tacticalContext?.awayFormation ? 1 : 0) +
     (input.hasStandings ? 1 : 0);
 
   let evidenceLevel: EvidenceLevel = 'LIMITED';
@@ -163,6 +238,7 @@ export function mergeMatchIntelligenceBundle(input: MergeBundleInput): MatchInte
     awayUnavailable,
     h2hSummary,
     webSnippets,
+    tacticalContext,
     missingFields,
   };
 }
@@ -181,6 +257,29 @@ export function formatBundleContextForAgent(
     parts.push(`Evidence: ${bundle.evidenceLevel}`);
   }
 
+  if (bundle.tacticalContext) {
+    const tc = bundle.tacticalContext;
+    if (tc.homeFormation || tc.awayFormation) {
+      parts.push(`Formations: ${tc.homeFormation || '?'} vs ${tc.awayFormation || '?'}`);
+    }
+    if (
+      tc.managerNews.length > 0 &&
+      (role === 'RESEARCHER' ||
+        role === 'OVER_2_5' ||
+        role === 'BTTS' ||
+        role === 'PLAYER_MARKET' ||
+        role === 'CRITIC' ||
+        role === 'JUDGE')
+    ) {
+      parts.push(`Manager/Tactics News: ${tc.managerNews.slice(0, role === 'RESEARCHER' ? 2 : 1).join(' | ')}`);
+    } else if (tc.clubNews.length > 0 && (role === 'RESEARCHER' || role === 'CRITIC')) {
+      parts.push(`Club News: ${tc.clubNews[0]}`);
+    }
+    if (tc.scorebatPreviewSummary && (role === 'RESEARCHER' || role === 'OVER_2_5' || role === 'BTTS')) {
+      parts.push(`Preview: ${tc.scorebatPreviewSummary.slice(0, 140)}`);
+    }
+  }
+
   if (bundle.h2hSummary) {
     parts.push(`H2H: ${bundle.h2hSummary}`);
   }
@@ -194,13 +293,15 @@ export function formatBundleContextForAgent(
       s.homeBigChances !== null && s.awayBigChances !== null
         ? `BigCh ${s.homeBigChances}-${s.awayBigChances}`
         : '',
-      role === 'CRITIC' && s.homeYellowCards !== null && s.awayYellowCards !== null
+      (role === 'CRITIC' || role === 'PLAYER_MARKET') &&
+      s.homeYellowCards !== null &&
+      s.awayYellowCards !== null
         ? `YC ${s.homeYellowCards}-${s.awayYellowCards}`
         : '',
     ].filter(Boolean);
     if (metrics.length > 0) parts.push(`Match metrics: ${metrics.join(', ')}`);
   }
-  if (bundle.referee && (role === 'RESEARCHER' || role === 'CRITIC' || role === 'JUDGE')) {
+  if (bundle.referee && (role === 'RESEARCHER' || role === 'PLAYER_MARKET' || role === 'CRITIC' || role === 'JUDGE')) {
     const refBit =
       bundle.referee.yellowCardsPerMatch !== null
         ? `${bundle.referee.name} (${bundle.referee.yellowCardsPerMatch.toFixed(2)} YC/g)`
@@ -209,7 +310,7 @@ export function formatBundleContextForAgent(
   }
   if (
     (bundle.homeUnavailable.length > 0 || bundle.awayUnavailable.length > 0) &&
-    (role === 'RESEARCHER' || role === 'CRITIC' || role === 'OVER_2_5' || role === 'BTTS')
+    (role === 'RESEARCHER' || role === 'CRITIC' || role === 'OVER_2_5' || role === 'BTTS' || role === 'PLAYER_MARKET')
   ) {
     const miss = [
       bundle.homeUnavailable.length > 0 ? `${bundle.homeTeam}: ${bundle.homeUnavailable.slice(0, 3).join(', ')}` : '',

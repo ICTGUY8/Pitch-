@@ -14,8 +14,8 @@ export function getUtc3Hour(epochMs: number): number {
 }
 
 /**
- * Enforces strictly TODAY (in UTC+3) AND skips the 00:00–12:59 UTC+3 window.
- * Only fixtures kicking off 13:00–23:59 UTC+3 on todayUtc3 are eligible.
+ * Enforces strictly TODAY (in UTC+3) AND skips the 00:00–13:59 UTC+3 window.
+ * Only fixtures kicking off 14:00–23:59 UTC+3 on todayUtc3 are eligible.
  */
 export function isAllowedKickoffTimeUtc3(
   kickoffIso: string | undefined | null,
@@ -27,7 +27,7 @@ export function isAllowedKickoffTimeUtc3(
   const matchDate = getUtc3DateStringStrict(epochMs);
   if (matchDate !== todayUtc3) return false;
   const hour = getUtc3Hour(epochMs);
-  return hour >= 13 && hour <= 23;
+  return hour >= 14 && hour <= 23;
 }
 
 /**

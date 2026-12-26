@@ -224,6 +224,30 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
             </div>
           )}
 
+          {(prediction.homeFormation || prediction.awayFormation || prediction.tacticalSummary) && (
+            <div
+              className="rounded-2xl p-4 space-y-1.5"
+              style={{ background: 'var(--surface-subtle)' }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-[var(--text-primary)]">
+                  <TacticalShieldIcon className="w-4 h-4 text-[var(--accent)]" />
+                  Tactical Setup &amp; Team News
+                </div>
+                {(prediction.homeFormation || prediction.awayFormation) && (
+                  <span className="font-mono-num text-[11px] font-semibold text-[var(--accent)]">
+                    {prediction.homeFormation || '?'} vs {prediction.awayFormation || '?'}
+                  </span>
+                )}
+              </div>
+              {prediction.tacticalSummary && (
+                <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                  {sanitizePublicCopy(prediction.tacticalSummary)}
+                </p>
+              )}
+            </div>
+          )}
+
           <ScorelineHeatmapCard
             homeTeam={prediction.homeTeam}
             awayTeam={prediction.awayTeam}

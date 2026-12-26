@@ -103,6 +103,15 @@ import {
   mergeMatchIntelligenceBundle,
 } from './src/engine/intelligenceHub.ts';
 import {
+  type EspnMatchSummaryIntel,
+  type EspnTeamNewsItem,
+  type Three65GameTacticalParsed,
+  parse365ScoresGameTactical,
+  parseEspnLeagueNews,
+  parseEspnMatchSummary,
+  parseScoreBatPublicPreview,
+} from './src/engine/tacticalIntel.ts';
+import {
   buildApiFootballPlayerPhotoUrl,
   buildApiFootballTeamCrestUrl,
   buildFotMobLeagueLogoUrl,
@@ -110,6 +119,8 @@ import {
   buildFotMobTeamCrestUrl,
   buildPlayerPhotoCacheKey,
   safeVerifiedAssetUrl,
+  selectBest365ScoresPlayerPhoto,
+  selectBest365ScoresTeamCrest,
   selectVerifiedApiTeamMatch,
   type RealAssetCoverageSummary,
 } from './src/engine/realAssets.ts';
@@ -136,9 +147,11 @@ import {
   scorelineMatrix,
 } from './src/engine/poissonEngine.ts';
 import {
+  applyAutoSpreadRespectingLocks,
   buildCompatChatPayload,
   buildProviderAuthHeaders,
   extractDiscoveredModelList,
+  isEligibleChatModelRecord,
   isOfficialAnthropicHost,
   isOpenRouterModelFree,
   normalizeProviderBaseUrl,
@@ -147,9 +160,11 @@ import {
   shouldBootstrapUpdateAgent,
 } from './src/engine/providerHelpers.ts';
 import {
+  buildDiagnosticPostMortemLesson,
   computeBalancedThreshold,
   computePostMortemMemoryStats,
   dedupePendingPredictionsByFixture,
+  evaluatePlayerPostMortemRiskGate,
   evaluatePostMortemRiskGate,
   selectBestGoalsMarketPerFixture,
 } from './src/engine/postMortemEngine.ts';
@@ -163,6 +178,7 @@ import {
   buildSafeOpsArgs,
   buildSafePullArgs,
   buildSafeSearchArgs,
+  ensureDefaultApiAnythingRules,
   extractAssetUrlFromJson,
   parseApiAnythingJsonEnvelope,
   parseApiAnythingOpsOutput,
@@ -313,6 +329,7 @@ interface PermanentLedgerSnapshot {
     enabled: boolean;
     endpoint: string;
     providerOptions?: ProviderOptions;
+    userLockedModels?: boolean;
   }>;
   customProviders?: ProviderConfig[];
   models?: AiModelRecord[];
@@ -1034,12 +1051,18 @@ function loadState(secrets: ServerSecrets): ServerState {
         ...defaultsProviders.filter((dp) => !existingProviders.some((ep) => ep.id === dp.id)),
       ].map((p) => {
         const pref = ledger?.providerPrefs?.find((lp) => lp.id === p.id);
-        if (pref && (!raw || !p.providerOptions)) {
+        if (pref && (!raw || !p.providerOptions || typeof p.userLockedModels !== 'boolean')) {
           return {
             ...p,
             enabled: !raw && typeof pref.enabled === 'boolean' ? pref.enabled : p.enabled,
             endpoint: (!raw && pref.endpoint) ? pref.endpoint : p.endpoint,
             providerOptions: p.providerOptions ?? pref.providerOptions,
+            userLockedModels:
+              typeof p.userLockedModels === 'boolean'
+                ? p.userLockedModels
+                : typeof pref.userLockedModels === 'boolean'
+                  ? pref.userLockedModels
+                  : undefined,
           };
         }
         return p;
@@ -1082,6 +1105,13 @@ function loadState(secrets: ServerSecrets): ServerState {
             }
           : {}),
       };
+      if (mergedSettings.autoTuneThresholdsEnabled !== false) {
+        mergedSettings.over25Threshold = Math.min(0.58, Math.max(0.5, mergedSettings.over25Threshold));
+        mergedSettings.bttsThreshold = Math.min(0.58, Math.max(0.5, mergedSettings.bttsThreshold));
+        mergedSettings.cardsThreshold = Math.min(0.6, Math.max(0.48, mergedSettings.cardsThreshold ?? 0.52));
+        mergedSettings.attackerThreshold = Math.min(0.58, Math.max(0.46, mergedSettings.attackerThreshold ?? 0.5));
+        mergedSettings.shotsThreshold = Math.min(0.58, Math.max(0.45, mergedSettings.shotsThreshold ?? 0.48));
+      }
 
       const combinedRawPreds = [
         ...(Array.isArray(raw?.predictions) ? raw.predictions : []),
@@ -1196,7 +1226,7 @@ function loadState(secrets: ServerSecrets): ServerState {
         postMortem: mergedPostMortem,
         coordinatorSummary: raw?.coordinatorSummary ?? null,
         fotmobEnabled: raw?.fotmobEnabled !== false,
-        apiAnything: sanitizeApiAnythingConfig(raw?.apiAnything),
+        apiAnything: ensureDefaultApiAnythingRules(sanitizeApiAnythingConfig(raw?.apiAnything)).config,
         apiAnythingCache:
           raw?.apiAnythingCache && typeof raw.apiAnythingCache === 'object'
             ? raw.apiAnythingCache
@@ -1205,9 +1235,67 @@ function loadState(secrets: ServerSecrets): ServerState {
       for (const p of state.providers) {
         registerManualModelsForProvider(state, p);
       }
+      // Keep stored tiers and evidence clean against tightened classifiers
+      for (const fx of state.fixtures) {
+        const ti = classifyCompetitionTier(fx.competition);
+        fx.competitionTier = ti.tier;
+      }
+      for (const pr of state.predictions) {
+        pr.competitionTier = classifyCompetitionTier(pr.competition).tier;
+        if (Array.isArray(pr.supportingClaims)) {
+          const cleanClaims = pr.supportingClaims.filter(
+            (c) => !/^\s*[{[]/.test(String(c?.claim || ''))
+          );
+          if (cleanClaims.length !== pr.supportingClaims.length) {
+            pr.supportingClaims = cleanClaims;
+            pr.supportingEvidence = cleanClaims
+              .map((c) => `${c.claim} [${c.source}]`)
+              .join(' ');
+          }
+        }
+      }
+      if (state.apiAnythingCache) {
+        for (const [k, v] of Object.entries(state.apiAnythingCache)) {
+          if (/^\s*[{[]/.test(String(v?.summary || ''))) {
+            delete state.apiAnythingCache[k];
+          }
+        }
+      }
+      let cleanedAgentModel = false;
+      const enabledReadyIdsLoad = new Set(
+        state.providers
+          .filter((p) => p.enabled && (p.hasKey || p.providerType === 'OPENROUTER'))
+          .map((p) => p.id)
+      );
+      const chatPoolLoad = state.models.filter(
+        (m) =>
+          isEligibleChatModelRecord(m) &&
+          enabledReadyIdsLoad.has(m.providerId)
+      );
+      if (chatPoolLoad.length > 0) {
+        state.agents.forEach((agent, idx) => {
+          if (agent.assignmentLockedByOwner === true) return;
+          const primaryMod = agent.assignedModelId
+            ? state.models.find((m) => m.id === agent.assignedModelId)
+            : null;
+          if (primaryMod && !isEligibleChatModelRecord(primaryMod)) {
+            agent.assignedModelId = chatPoolLoad[idx % chatPoolLoad.length].id;
+            agent.updatedAt = new Date().toISOString();
+            cleanedAgentModel = true;
+          }
+          const fbMod = agent.fallbackModelId
+            ? state.models.find((m) => m.id === agent.fallbackModelId)
+            : null;
+          if (fbMod && !isEligibleChatModelRecord(fbMod)) {
+            agent.fallbackModelId = chatPoolLoad[(idx + 1) % chatPoolLoad.length].id;
+            agent.updatedAt = new Date().toISOString();
+            cleanedAgentModel = true;
+          }
+        });
+      }
       refreshQuotaWindows(state);
       const removedOllama = rawProviders.length !== existingProviders.length;
-      if ((!raw && ledger) || !fs.existsSync(LEDGER_FILE) || removedOllama) {
+      if ((!raw && ledger) || !fs.existsSync(LEDGER_FILE) || removedOllama || cleanedAgentModel) {
         saveState(state);
       }
       return state;
@@ -1291,6 +1379,7 @@ function buildSanitizedLedgerSnapshot(state: ServerState): PermanentLedgerSnapsh
       enabled: Boolean(p.enabled),
       endpoint: p.endpoint || '',
       providerOptions: p.providerOptions,
+      userLockedModels: Boolean(p.userLockedModels),
     })),
     customProviders,
     models: state.models.slice(0, 250),
@@ -1823,6 +1912,51 @@ function getApiAnythingExecEnv(): NodeJS.ProcessEnv {
   };
 }
 
+let apiAnythingQueueTail: Promise<unknown> = Promise.resolve();
+const apiAnythingLastCallBySite = new Map<string, number>();
+
+function resolveApiAnythingBinary(): { cmd: string; prefixArgs: string[] } {
+  const localBin = path.join(process.cwd(), 'node_modules', '.bin', 'api-anything');
+  if (fs.existsSync(localBin)) {
+    return { cmd: localBin, prefixArgs: [] };
+  }
+  const localJs = path.join(process.cwd(), 'node_modules', 'api-anything', 'dist', 'cli-main.js');
+  if (fs.existsSync(localJs)) {
+    return { cmd: process.execPath, prefixArgs: [localJs] };
+  }
+  return { cmd: 'npx', prefixArgs: ['-y', 'api-anything'] };
+}
+
+function runApiAnythingCli(
+  args: string[],
+  opts: { timeout: number; maxBuffer: number; env: NodeJS.ProcessEnv; paceSite?: string }
+): Promise<{ stdout: string; stderr: string }> {
+  const execTask = async () => {
+    const siteKey = (opts.paceSite || '').toLowerCase();
+    if (siteKey) {
+      const minIntervalMs = siteKey === '365scores' ? 1500 : 800;
+      const lastMs = apiAnythingLastCallBySite.get(siteKey) ?? 0;
+      const waitMs = minIntervalMs - (Date.now() - lastMs);
+      if (waitMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+      apiAnythingLastCallBySite.set(siteKey, Date.now());
+    }
+    const { cmd, prefixArgs } = resolveApiAnythingBinary();
+    const res = await execFileAsync(cmd, [...prefixArgs, ...args], {
+      shell: false,
+      timeout: opts.timeout,
+      maxBuffer: opts.maxBuffer,
+      windowsHide: true,
+      env: opts.env,
+    });
+    return { stdout: String(res.stdout || ''), stderr: String(res.stderr || '') };
+  };
+  const next = apiAnythingQueueTail.then(execTask, execTask);
+  apiAnythingQueueTail = next.catch(() => {});
+  return next;
+}
+
 async function executeApiAnythingCall(
   state: ServerState,
   req: { site: string; operation: string; params?: Record<string, string | number | boolean> },
@@ -1856,12 +1990,11 @@ async function executeApiAnythingCall(
   }
   const t0 = Date.now();
   try {
-    const { stdout, stderr } = await execFileAsync('npx', ['-y', 'api-anything', ...safe.args], {
-      shell: false,
+    const { stdout, stderr } = await runApiAnythingCli(safe.args, {
       timeout: 15_000,
       maxBuffer: 512 * 1024,
-      windowsHide: true,
       env: getApiAnythingExecEnv(),
+      paceSite: req.site,
     });
     const latencyMs = Date.now() - t0;
     const rawOut = String(stdout || stderr || '').trim();
@@ -2001,11 +2134,9 @@ async function discoverAndFetchWithApiAnything(
     const safeSearch = buildSafeSearchArgs(term);
     if (!safeSearch.ok) continue;
     try {
-      const { stdout } = await execFileAsync('npx', ['-y', 'api-anything', ...safeSearch.args], {
-        shell: false,
+      const { stdout } = await runApiAnythingCli(safeSearch.args, {
         timeout: 12_000,
         maxBuffer: 256 * 1024,
-        windowsHide: true,
         env: execEnv,
       });
       foundSites = parseApiAnythingSearchOutput(String(stdout || ''));
@@ -2036,11 +2167,9 @@ async function discoverAndFetchWithApiAnything(
       : { ok: false as const, error: safeUrlErr };
     if (safeLearn.ok) {
       try {
-        await execFileAsync('npx', ['-y', 'api-anything', ...safeLearn.args], {
-          shell: false,
+        await runApiAnythingCli(safeLearn.args, {
           timeout: 20_000,
           maxBuffer: 256 * 1024,
-          windowsHide: true,
           env: execEnv,
         });
         foundSites = [{ site: safeLearn.hostSlug, installed: true, source: 'learned' }];
@@ -2071,11 +2200,9 @@ async function discoverAndFetchWithApiAnything(
       const safePull = buildSafePullArgs(siteSlug);
       if (safePull.ok) {
         try {
-          const { stdout } = await execFileAsync('npx', ['-y', 'api-anything', ...safePull.args], {
-            shell: false,
+          const { stdout } = await runApiAnythingCli(safePull.args, {
             timeout: 15_000,
             maxBuffer: 256 * 1024,
-            windowsHide: true,
             env: execEnv,
           });
           const pullEnv = parseApiAnythingJsonEnvelope(String(stdout || ''));
@@ -2090,11 +2217,9 @@ async function discoverAndFetchWithApiAnything(
     if (!safeOps.ok) continue;
     let ops: ReturnType<typeof parseApiAnythingOpsOutput> = [];
     try {
-      const { stdout } = await execFileAsync('npx', ['-y', 'api-anything', ...safeOps.args], {
-        shell: false,
+      const { stdout } = await runApiAnythingCli(safeOps.args, {
         timeout: 12_000,
         maxBuffer: 256 * 1024,
-        windowsHide: true,
         env: execEnv,
       });
       ops = parseApiAnythingOpsOutput(String(stdout || ''));
@@ -2625,12 +2750,8 @@ async function invokeModelText(
   }
 }
 
-const NON_CHAT_MODEL_RE =
-  /embedding|whisper|lyria|prompt-guard|guard|tts|audio|orpheus|playai|moderation|safeguard|rerank|vision-preview/i;
-
 function isEligibleChatModel(model: AiModelRecord): boolean {
-  const haystack = `${model.modelIdentifier} ${model.displayName}`;
-  return model.available && !NON_CHAT_MODEL_RE.test(haystack);
+  return isEligibleChatModelRecord(model);
 }
 
 async function runAgentWithFallback(
@@ -2774,6 +2895,7 @@ Hard grounding rules:
 - ONLY pick players whose exact names appear verbatim in the supplied lineup list or verified team-news excerpt.
 - STRICTLY EXCLUDE goalkeepers (GK) and strikers/forwards (CF, ST, SS, Striker, Center Forward, Forward). Only pick midfielders, wingbacks, or defenders (CDM, CM, CAM, DM, CB, RB, LB, RWB, LWB).
 - Every bookingAngle MUST cite concrete player/match facts (actual yellow cards, fouls/game, confirmed starter role, or named referee). NEVER use generic boilerplate like "High defensive duel workload" or "tactical recovery foul risk over 75+ minutes".
+- Use verified tactical formations and manager/club news strictly as advisory matchup context (never invent coach names or treat stale historical lists as current).
 - If no grounded non-striker candidate is supported by real disciplinary or referee evidence, return {"picks": []}.
 - Return strict JSON only: {"picks":[{"playerName":"...","playerTeam":"...","position":"...","bookingProbability":0.58,"bookingAngle":"One concise factual sentence citing actual stats/referee/matchup without mentioning weights, models, agents, odds, or probabilities.","supportingFactors":["Concise grounded factor 1","Concise grounded factor 2"],"riskFactors":["Concise grounded risk 1"]}]}
 `.trim();
@@ -2791,6 +2913,7 @@ Weigh attacking flair & likelihood to score OR assist holistically:
 
 Hard grounding rules:
 - ONLY pick key attacking players whose exact names appear verbatim in the supplied lineup list or verified team-news excerpt.
+- Use verified tactical formations and manager/club news strictly as advisory context for roles, wide spaces, and rotation risk (never invent coach names).
 - Return 1 to 2 grounded picks per fixture when supported, or {"picks": []} if none are supported.
 - Return strict JSON only: {"picks":[{"playerName":"...","playerTeam":"...","position":"...","attackerRole":"Striker|Winger|Attacking Midfielder|Playmaker","goalAssistProbability":0.61,"recentFormSummary":"Short grounded note on recent attacking form/role","flairAngle":"One concise natural sentence explaining how this key attacker can score or assist in this match without mentioning weights, models, agents, odds, or probabilities.","supportingFactors":["Concise grounded attacking factor 1","Concise grounded attacking factor 2"],"riskFactors":["Concise grounded risk 1"]}]}
 `.trim();
@@ -2807,6 +2930,7 @@ Weigh shooting exposure holistically:
 
 Hard grounding rules:
 - ONLY pick players whose exact names appear verbatim in the supplied lineup list or verified team-news excerpt.
+- Use verified tactical formations and manager/club news strictly as advisory context for shooting zones and rotation risk.
 - Target 1 to 2 grounded picks per fixture when supported, or {"picks": []} if none are supported.
 - Return strict JSON only: {"picks":[{"playerName":"...","playerTeam":"...","position":"...","attackerRole":"Striker|Inverted Winger|Attacking Midfielder","shotsOnTargetProbability":0.56,"recentFormSummary":"Short grounded note on recent shot/goal output","shotsAngle":"One concise natural sentence explaining why this starter should test the goalkeeper at least twice without mentioning weights, models, agents, odds, or probabilities.","supportingFactors":["Concise grounded factor 1","Concise grounded factor 2"],"riskFactors":["Concise grounded risk 1"]}]}
 `.trim();
@@ -3909,14 +4033,18 @@ function selectPlayerPipelineFixtures(
   nowMs: number
 ): FootballFixture[] {
   const todayUtc3 = getTodayDateUtc3(nowMs);
-  const eligibleFixtures = fixtures.filter((f) => isAllowedKickoffTimeUtc3(f.kickoffIso, todayUtc3));
+  // Strict law: Cards tab analysis (To Be Carded, Score/Assist, 2+ SoT) runs ONLY on major leagues/competitions
+  const eligibleFixtures = fixtures.filter(
+    (f) => isAllowedKickoffTimeUtc3(f.kickoffIso, todayUtc3) && isMajorCardLeague(f.competition)
+  );
   const shortlistedIds = new Set(
     predictions
       .filter(
         (p) =>
           p.verificationStatus === 'VERIFIED' &&
           p.settlementStatus === 'PENDING' &&
-          isAllowedKickoffTimeUtc3(p.kickoffIso, todayUtc3)
+          isAllowedKickoffTimeUtc3(p.kickoffIso, todayUtc3) &&
+          isMajorCardLeague(p.competition)
       )
       .map((p) => p.fixtureId)
   );
@@ -4092,12 +4220,13 @@ async function runPlayerMarketsPipeline(
     ).length;
 
     const cardLeagueEligible = isMajorCardLeague(fx.competition);
+    if (!cardLeagueEligible) return;
     const needMoreCards =
       cardLeagueEligible && (context.overallStatus === 'CONFIRMED' ? activeConfirmedCards < 3 : true);
     const needMoreScoreAssist =
-      context.overallStatus === 'CONFIRMED' ? activeConfirmedScoreAssist < 2 : true;
+      cardLeagueEligible && (context.overallStatus === 'CONFIRMED' ? activeConfirmedScoreAssist < 2 : true);
     const needMoreShots =
-      context.overallStatus === 'CONFIRMED' ? activeConfirmedShots < 2 : true;
+      cardLeagueEligible && (context.overallStatus === 'CONFIRMED' ? activeConfirmedShots < 2 : true);
 
     const lineupText =
       context.players.length > 0
@@ -4119,19 +4248,28 @@ async function runPlayerMarketsPipeline(
             .join('\n')
         : 'Official API starting XI not yet published. Ground every pick strictly in named real starters/key players in the verified team-news excerpt below.';
 
+    const todayUtc3ForIntel = getTodayDateUtc3(nowMs);
+    const fxIntelBundle = await buildUnifiedMatchIntelligence(fx, state, todayUtc3ForIntel).catch(() => null);
+    const playerTacticalBrief = fxIntelBundle
+      ? `\nVERIFIED TACTICAL & TEAM NEWS BRIEFING:\n${formatBundleContextForAgent(fxIntelBundle, 'PLAYER_MARKET')}`
+      : '';
+    const fxHomeFormation = fxIntelBundle?.tacticalContext?.homeFormation ?? null;
+    const fxAwayFormation = fxIntelBundle?.tacticalContext?.awayFormation ?? null;
+    const fxTacticalSummary = fxIntelBundle?.tacticalContext?.tacticalDigest ?? null;
+
     // ---------------- A) TO BE CARDED (target up to 3 players/match) ----------------
     if (needMoreCards) {
       const cardDraftPrompt = `${BOOKING_RESEARCH_SKILL}
 
 MATCH: ${fx.homeTeam} vs ${fx.awayTeam} (${fx.competition})
 LINEUP STATUS: ${context.overallStatus} (${context.primaryBasis})
-REFEREE: ${context.refereeName || 'To be confirmed closer to kickoff'}
+REFEREE: ${context.refereeName || fxIntelBundle?.referee?.name || 'To be confirmed closer to kickoff'}
 HOME FORM: ${fx.homeForm || 'N/A'} | AWAY FORM: ${fx.awayForm || 'N/A'}
 HOME AVG GOALS SCORED/CONCEDED: ${fx.homeAvgGoalsScored.toFixed(2)} / ${fx.homeAvgGoalsConceded.toFixed(2)}
 AWAY AVG GOALS SCORED/CONCEDED: ${fx.awayAvgGoalsScored.toFixed(2)} / ${fx.awayAvgGoalsConceded.toFixed(2)}
 VERIFIED / COMMON LINEUP:
 ${lineupText}
-${context.snippet ? `\nVERIFIED TEAM-NEWS EXCERPT:\n${context.snippet}` : ''}${cardLessonHint}
+${context.snippet ? `\nVERIFIED TEAM-NEWS EXCERPT:\n${context.snippet}` : ''}${playerTacticalBrief}${cardLessonHint}
 
 Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
 
@@ -4417,9 +4555,21 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
           }
         }
 
+        const cardRiskGate = evaluatePlayerPostMortemRiskGate(
+          fx.competition,
+          bookingProbability,
+          pmState.structuredMemory
+        );
+        if (cardRiskGate.matchedReasons.length > 0) {
+          contradictingClaims.push({
+            claim: cardRiskGate.matchedReasons[0].slice(0, 180),
+            source: 'Post-Mortem Risk Memory',
+          });
+        }
         const liveVeto = liveCriticCalls >= 2 && liveCriticConcerns >= 2;
         const meetsMinCritics = criticPasses >= 6 && !liveVeto;
-        const meetsThreshold = bookingProbability >= cardsThreshold;
+        const meetsThreshold =
+          !cardRiskGate.hardBlocked && cardRiskGate.effectiveProbability >= cardsThreshold;
         const isVerified = Boolean((lineupMatch || verifiedInSnippet) && !isAggressionOnly && meetsMinCritics && meetsThreshold);
 
         if (isVerified) cardVerifiedCount++;
@@ -4487,6 +4637,9 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
                 : `Cleared only ${criticPasses}/${criticTotal} checks.`,
           homeCrestUrl: fx.homeCrestUrl || getCachedTeamCrest(state, fx.homeTeam),
           awayCrestUrl: fx.awayCrestUrl || getCachedTeamCrest(state, fx.awayTeam),
+          homeFormation: fxHomeFormation,
+          awayFormation: fxAwayFormation,
+          tacticalSummary: fxTacticalSummary,
           verificationStatus: isVerified ? 'VERIFIED' : 'REJECTED',
           settlementStatus: 'PENDING',
           settledCardType: null,
@@ -4510,7 +4663,7 @@ HOME AVG GOALS SCORED/CONCEDED: ${fx.homeAvgGoalsScored.toFixed(2)} / ${fx.homeA
 AWAY AVG GOALS SCORED/CONCEDED: ${fx.awayAvgGoalsScored.toFixed(2)} / ${fx.awayAvgGoalsConceded.toFixed(2)}
 VERIFIED / COMMON LINEUP:
 ${lineupText}
-${context.snippet ? `\nVERIFIED TEAM-NEWS EXCERPT:\n${context.snippet}` : ''}${attLessonHint}
+${context.snippet ? `\nVERIFIED TEAM-NEWS EXCERPT:\n${context.snippet}` : ''}${playerTacticalBrief}${attLessonHint}
 
 Return 1 to 2 grounded KEY ATTACKING PLAYERS (home or away) most likely to SCORE OR ASSIST in JSON format.`;
 
@@ -4761,9 +4914,21 @@ Return 1 to 2 grounded KEY ATTACKING PLAYERS (home or away) most likely to SCORE
           }
         }
 
+        const attRiskGate = evaluatePlayerPostMortemRiskGate(
+          fx.competition,
+          goalAssistProbability,
+          pmState.structuredMemory
+        );
+        if (attRiskGate.matchedReasons.length > 0) {
+          contradictingClaims.push({
+            claim: attRiskGate.matchedReasons[0].slice(0, 180),
+            source: 'Post-Mortem Risk Memory',
+          });
+        }
         const liveVeto = liveCriticCalls >= 2 && liveCriticConcerns >= 2;
         const meetsMinCritics = criticPasses >= 6 && !liveVeto;
-        const meetsThreshold = goalAssistProbability >= attackerThreshold;
+        const meetsThreshold =
+          !attRiskGate.hardBlocked && attRiskGate.effectiveProbability >= attackerThreshold;
         const isVerified = Boolean((lineupMatch || verifiedInSnippet) && meetsMinCritics && meetsThreshold);
 
         if (isVerified) attackerVerifiedCount++;
@@ -4832,6 +4997,9 @@ Return 1 to 2 grounded KEY ATTACKING PLAYERS (home or away) most likely to SCORE
               : `Cleared only ${criticPasses}/${criticTotal} checks.`,
           homeCrestUrl: fx.homeCrestUrl || getCachedTeamCrest(state, fx.homeTeam),
           awayCrestUrl: fx.awayCrestUrl || getCachedTeamCrest(state, fx.awayTeam),
+          homeFormation: fxHomeFormation,
+          awayFormation: fxAwayFormation,
+          tacticalSummary: fxTacticalSummary,
           verificationStatus: isVerified ? 'VERIFIED' : 'REJECTED',
           settlementStatus: 'PENDING',
           settledOutcomeType: null,
@@ -4855,7 +5023,7 @@ HOME AVG GOALS SCORED/CONCEDED: ${fx.homeAvgGoalsScored.toFixed(2)} / ${fx.homeA
 AWAY AVG GOALS SCORED/CONCEDED: ${fx.awayAvgGoalsScored.toFixed(2)} / ${fx.awayAvgGoalsConceded.toFixed(2)}
 VERIFIED / COMMON LINEUP:
 ${lineupText}
-${context.snippet ? `\nVERIFIED TEAM-NEWS EXCERPT:\n${context.snippet}` : ''}${shotsLessonHint}
+${context.snippet ? `\nVERIFIED TEAM-NEWS EXCERPT:\n${context.snippet}` : ''}${playerTacticalBrief}${shotsLessonHint}
 
 Return 1 to 2 grounded starters (home or away) most likely to record 2+ SHOTS ON TARGET in JSON format.`;
 
@@ -5110,9 +5278,21 @@ Return 1 to 2 grounded starters (home or away) most likely to record 2+ SHOTS ON
           }
         }
 
+        const sotRiskGate = evaluatePlayerPostMortemRiskGate(
+          fx.competition,
+          sotProbability,
+          pmState.structuredMemory
+        );
+        if (sotRiskGate.matchedReasons.length > 0) {
+          contradictingClaims.push({
+            claim: sotRiskGate.matchedReasons[0].slice(0, 180),
+            source: 'Post-Mortem Risk Memory',
+          });
+        }
         const liveVeto = liveCriticCalls >= 2 && liveCriticConcerns >= 2;
         const meetsMinCritics = criticPasses >= 6 && !liveVeto;
-        const meetsThreshold = sotProbability >= shotsThreshold;
+        const meetsThreshold =
+          !sotRiskGate.hardBlocked && sotRiskGate.effectiveProbability >= shotsThreshold;
         const isVerified = Boolean((lineupMatch || verifiedInSnippet) && meetsMinCritics && meetsThreshold);
 
         if (isVerified) attackerVerifiedCount++;
@@ -5181,6 +5361,9 @@ Return 1 to 2 grounded starters (home or away) most likely to record 2+ SHOTS ON
               : `Cleared only ${criticPasses}/${criticTotal} checks.`,
           homeCrestUrl: fx.homeCrestUrl || getCachedTeamCrest(state, fx.homeTeam),
           awayCrestUrl: fx.awayCrestUrl || getCachedTeamCrest(state, fx.awayTeam),
+          homeFormation: fxHomeFormation,
+          awayFormation: fxAwayFormation,
+          tacticalSummary: fxTacticalSummary,
           verificationStatus: isVerified ? 'VERIFIED' : 'REJECTED',
           settlementStatus: 'PENDING',
           settledOutcomeType: null,
@@ -5788,13 +5971,49 @@ async function buildUnifiedMatchIntelligence(
   const cached = matchIntelligenceBundleCache.get(fixture.id);
   if (cached && cached.dateUtc3 === todayUtc3 && !tavilySnippet) return cached.bundle;
 
+  // 1. Primary: 365Scores via api-anything (formations, officials, starters)
+  const three65Tactical =
+    state.apiAnything?.enabled !== false
+      ? await fetch365ScoresGameTacticalCached(fixture, todayUtc3).catch(() => null)
+      : null;
+
+  // 2. Full fallback behind 365Scores: FotMob SSR (missing lineups, stats, referee, absences, H2H, crests, portraits)
+  const needsFotMobFallback =
+    !three65Tactical ||
+    three65Tactical.homeStarters.length < 8 ||
+    three65Tactical.awayStarters.length < 8 ||
+    !three65Tactical.refereeName ||
+    !fixture.h2hSummary ||
+    !getCachedTeamCrest(state, fixture.homeTeam) ||
+    !getCachedTeamCrest(state, fixture.awayTeam);
   let fmMatch: FotMobMatchSsrParsed | null = null;
-  const fmId = fixture.fotmobMatchId || (await resolveFotMobMatchIdForFixture(fixture, todayUtc3));
-  if (fmId && fotmobCircuitBreaker.canAttempt()) {
-    fixture.fotmobMatchId = fmId;
-    fmMatch = await fetchFotMobMatchCached(fmId, todayUtc3);
+  if (needsFotMobFallback && fotmobCircuitBreaker.canAttempt()) {
+    const fmId = fixture.fotmobMatchId || (await resolveFotMobMatchIdForFixture(fixture, todayUtc3));
+    if (fmId) {
+      fixture.fotmobMatchId = fmId;
+      fmMatch = await fetchFotMobMatchCached(fmId, todayUtc3);
+      if (fmMatch) {
+        const fmH = buildFotMobTeamCrestUrl(fmMatch.homeTeamId);
+        const fmA = buildFotMobTeamCrestUrl(fmMatch.awayTeamId);
+        if (fmH && !getCachedTeamCrest(state, fixture.homeTeam)) cacheTeamCrest(state, fixture.homeTeam, fmH);
+        if (fmA && !getCachedTeamCrest(state, fixture.awayTeam)) cacheTeamCrest(state, fixture.awayTeam, fmA);
+        for (const sp of fmMatch.homeStarters) {
+          const pp = buildFotMobPlayerPhotoUrl(sp.id);
+          if (pp && !getCachedPlayerPhoto(state, sp.name, fmMatch.homeTeam)) {
+            cachePlayerPhoto(state, sp.name, fmMatch.homeTeam, pp);
+          }
+        }
+        for (const sp of fmMatch.awayStarters) {
+          const pp = buildFotMobPlayerPhotoUrl(sp.id);
+          if (pp && !getCachedPlayerPhoto(state, sp.name, fmMatch.awayTeam)) {
+            cachePlayerPhoto(state, sp.name, fmMatch.awayTeam, pp);
+          }
+        }
+      }
+    }
   }
 
+  // 3. Flashscore.mobi fallback when stats or lineups are still absent
   let fsStats: FlashscoreMatchStatsParsed | null = null;
   let fsLineups: { homePlayers: string[]; awayPlayers: string[] } | null = null;
   if (!fmMatch && fixture.flashscoreMatchId) {
@@ -5809,15 +6028,48 @@ async function buildUnifiedMatchIntelligence(
     }
   }
 
+  // 4. ESPN Public Soccer API (formations, live club/manager/tactical news, H2H — ignores stale roster.coach)
+  const espnSlugs = mapCompetitionToEspnSlugs([fixture.competition]);
+  let espnSummary: EspnMatchSummaryIntel | null = null;
+  let espnNewsItems: EspnTeamNewsItem[] = [];
+  if (espnSlugs.length > 0) {
+    const slug = espnSlugs[0];
+    espnNewsItems = await fetchEspnLeagueNewsCached(slug, fixture.homeTeam, fixture.awayTeam).catch(() => []);
+    const board = await fetchEspnScoreboardCached(slug, todayUtc3).catch(() => [] as EspnParsedMatchOdds[]);
+    const matchedEv = board.find(
+      (ev) =>
+        teamsEquivalent(ev.homeTeam, fixture.homeTeam) && teamsEquivalent(ev.awayTeam, fixture.awayTeam)
+    );
+    if (matchedEv?.espnEventId) {
+      espnSummary = await fetchEspnMatchSummaryCached(
+        slug,
+        matchedEv.espnEventId,
+        fixture.homeTeam,
+        fixture.awayTeam
+      ).catch(() => null);
+    }
+  }
+
+  // 5. ScoreBat public preview via api-anything (quiet 6h skip if anti-bot Security check triggers)
+  const sbPreview =
+    state.apiAnything?.enabled !== false && (fixture.competitionTier ?? 4) <= 2
+      ? await probeScoreBatPublicViaApiAnything(state, fixture.homeTeam, fixture.awayTeam).catch(() => null)
+      : null;
+
   const bundle = mergeMatchIntelligenceBundle({
     fixtureId: fixture.id,
     homeTeam: fixture.homeTeam,
     awayTeam: fixture.awayTeam,
     competition: fixture.competition,
+    three65Tactical,
+    has365Data: Boolean(three65Tactical),
     fotmobMatch: fmMatch,
     flashscoreStats: fsStats,
     flashscoreLineups: fsLineups,
     flashscoreH2hSummary: fixture.h2hSummary || null,
+    espnSummary,
+    espnNewsItems,
+    scorebatPreviewSummary: sbPreview,
     tavilySnippet: tavilySnippet || state.tavilyCache[fixture.id]?.contextSnippet || null,
     hasStandings: fixture.statsBasis === 'LEAGUE_STANDINGS',
     hasApiFootballData: Boolean(fixture.apiFootballFixtureId),
@@ -5969,12 +6221,11 @@ async function call365ScoresAdapterRaw(
     args.push(`${k}=${String(v)}`);
   }
   try {
-    const { stdout } = await execFileAsync('npx', ['-y', 'api-anything', ...args], {
-      shell: false,
-      timeout: 10_000,
+    const { stdout } = await runApiAnythingCli(args, {
+      timeout: 12_000,
       maxBuffer: 512 * 1024,
-      windowsHide: true,
       env: getApiAnythingExecEnv(),
+      paceSite: '365scores',
     });
     return String(stdout || '').trim() || null;
   } catch {
@@ -6055,6 +6306,151 @@ async function fetchEspnScoreboardCached(
   } catch {
     return [];
   }
+}
+
+const espnLeagueNewsCache = new Map<string, { ts: number; raw: unknown }>();
+const espnMatchSummaryCache = new Map<string, { ts: number; data: EspnMatchSummaryIntel | null }>();
+const three65TacticalCache = new Map<string, { ts: number; data: Three65GameTacticalParsed | null }>();
+let scoreBatChallengeBackoffUntilMs = 0;
+
+async function fetchEspnLeagueNewsCached(
+  slug: string,
+  homeTeam: string,
+  awayTeam: string
+): Promise<EspnTeamNewsItem[]> {
+  const ttlMs = 60 * 60_000;
+  let hit = espnLeagueNewsCache.get(slug);
+  if (!hit || Date.now() - hit.ts > ttlMs) {
+    try {
+      const resp = await fetch(
+        `https://site.api.espn.com/apis/site/v2/sports/soccer/${encodeURIComponent(slug)}/news?limit=25`,
+        { redirect: 'error', signal: AbortSignal.timeout(8_000) }
+      );
+      if (!resp.ok) return [];
+      const json = safeJsonParse<unknown>(await resp.text());
+      hit = { ts: Date.now(), raw: json };
+      espnLeagueNewsCache.set(slug, hit);
+    } catch {
+      return [];
+    }
+  }
+  return parseEspnLeagueNews(hit.raw, homeTeam, awayTeam, 5);
+}
+
+async function fetchEspnMatchSummaryCached(
+  slug: string,
+  espnEventId: string,
+  homeTeam: string,
+  awayTeam: string
+): Promise<EspnMatchSummaryIntel | null> {
+  const key = `${slug}:${espnEventId}`;
+  const hit = espnMatchSummaryCache.get(key);
+  if (hit && Date.now() - hit.ts < 30 * 60_000) return hit.data;
+  try {
+    const resp = await fetch(
+      `https://site.api.espn.com/apis/site/v2/sports/soccer/${encodeURIComponent(slug)}/summary?event=${encodeURIComponent(espnEventId)}`,
+      { redirect: 'error', signal: AbortSignal.timeout(9_000) }
+    );
+    if (!resp.ok) return null;
+    const json = safeJsonParse<unknown>(await resp.text());
+    const parsed = parseEspnMatchSummary(json, homeTeam, awayTeam, espnEventId);
+    espnMatchSummaryCache.set(key, { ts: Date.now(), data: parsed });
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function fetch365ScoresGameTacticalCached(
+  fixture: FootballFixture,
+  todayUtc3: string
+): Promise<Three65GameTacticalParsed | null> {
+  const hit = three65TacticalCache.get(fixture.id);
+  if (hit && Date.now() - hit.ts < 30 * 60_000) return hit.data;
+  const games = await fetch365ScoresGamesCached(todayUtc3).catch(() => [] as Parsed365ScoresFixture[]);
+  const matched = games.find(
+    (g) =>
+      teamsEquivalent(g.homeTeam, fixture.homeTeam) && teamsEquivalent(g.awayTeam, fixture.awayTeam)
+  );
+  if (!matched?.gameId) {
+    three65TacticalCache.set(fixture.id, { ts: Date.now(), data: null });
+    return null;
+  }
+  const raw = await call365ScoresAdapterRaw('getGame', {
+    gameId: matched.gameId,
+    timezone: 'Africa/Kampala',
+  });
+  const parsed = raw ? parse365ScoresGameTactical(raw) : null;
+  three65TacticalCache.set(fixture.id, { ts: Date.now(), data: parsed });
+  return parsed;
+}
+
+async function probeScoreBatPublicViaApiAnything(
+  state: ServerState,
+  homeTeam: string,
+  awayTeam: string
+): Promise<string | null> {
+  if (Date.now() < scoreBatChallengeBackoffUntilMs) return null;
+  const cacheMap = (state.apiAnythingCache = state.apiAnythingCache ?? {});
+  const slugify = (s: string) =>
+    normalizeTeamName(s)
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+  const pairKey = `scorebat:${slugify(homeTeam)}-vs-${slugify(awayTeam)}`;
+  const cached = cacheMap[pairKey];
+  if (cached && Date.now() - cached.ts < 6 * 60 * 60_000) {
+    return cached.summary && cached.summary !== 'BLOCKED' ? cached.summary : null;
+  }
+
+  // Prefer registered scorebat api-anything rule if available; otherwise read-only HTTPS check
+  const cfg = state.apiAnything;
+  const sbRule = cfg?.rules?.find((r) => !r.paused && /scorebat/i.test(r.site));
+  let rawOut = '';
+  try {
+    if (sbRule) {
+      const { stdout } = await runApiAnythingCli(
+        ['call', sbRule.site, sbRule.operation, `q=${homeTeam} ${awayTeam}`],
+        { timeout: 10_000, maxBuffer: 256 * 1024, env: getApiAnythingExecEnv(), paceSite: sbRule.site }
+      );
+      rawOut = String(stdout || '');
+    } else {
+      const probeUrl = `https://www.scorebat.com/${slugify(homeTeam)}-vs-${slugify(awayTeam)}-match-preview/`;
+      const resp = await fetch(probeUrl, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; PitchIQ/1.0)' },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(6_000),
+      });
+      rawOut = await resp.text();
+    }
+  } catch {
+    cacheMap[pairKey] = { ts: Date.now(), summary: 'BLOCKED', rawPreview: '' };
+    return null;
+  }
+
+  const parsed = parseScoreBatPublicPreview(rawOut, homeTeam, awayTeam);
+  if (parsed.blocked) {
+    scoreBatChallengeBackoffUntilMs = Date.now() + 6 * 60 * 60_000;
+    cacheMap[pairKey] = { ts: Date.now(), summary: 'BLOCKED', rawPreview: '' };
+    recordApiAnythingActivity(state, {
+      action: 'CALL',
+      target: 'scorebat/public',
+      ok: false,
+      note: `Skipped cleanly (${parsed.reason || 'challenge'}). 6h backoff active.`,
+    });
+    return null;
+  }
+  if (!parsed.ok || !parsed.previewSummary) {
+    cacheMap[pairKey] = { ts: Date.now(), summary: '', rawPreview: '' };
+    return null;
+  }
+  cacheMap[pairKey] = { ts: Date.now(), summary: parsed.previewSummary, rawPreview: '' };
+  recordApiAnythingActivity(state, {
+    action: 'CALL',
+    target: 'scorebat/public',
+    ok: true,
+    note: `Preview matched: ${homeTeam} vs ${awayTeam}`,
+  });
+  return parsed.previewSummary;
 }
 
 async function harvestFreePublicOddsForFixtures(
@@ -6752,8 +7148,8 @@ async function fetchFromFootballDataOrg(
       `football-data.org HTTP ${resp.status} (${sourceLabel}): ${safeErrBody.slice(0, 140) || 'Request failed'}`
     );
     if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
-      // Back off 30 min on invalid auth so scheduled ticks do not churn error state
-      providerAuthBackoffUntil.set(provider.id, Date.now() + 30 * 60_000);
+      // Back off 6h on invalid auth so scheduled ticks stay quiet until key is updated
+      providerAuthBackoffUntil.set(provider.id, Date.now() + 6 * 60 * 60_000);
     }
     return [];
   }
@@ -7770,28 +8166,13 @@ async function hydrateCrestsWithApiFootball(
       }
     }
 
-    // Tier 4 (Autonomous api-anything fallback): let agents hunt missing club crests if enabled
-    if (state.apiAnything?.enabled && state.apiAnything.autoDiscover !== false) {
-      const todayIso = getTodayDateUtc3();
-      const [y, m, d] = todayIso.split('-');
-      const dateDdMmYyyy = y && m && d ? `${d}/${m}/${y}` : undefined;
-      const stillMissing = missingTeams.filter((t) => !getCachedTeamCrest(state, t)).slice(0, 3);
-      for (const team of stillMissing) {
-        const aaCrest = await discoverAndFetchWithApiAnything(state, {
-          query: team,
-          teamName: team,
-          dateIso: todayIso,
-          dateDdMmYyyy,
-          purpose: 'football team crest scores',
-        }).catch(() => null);
-        if (aaCrest?.assetUrl) {
-          const safeUrl = safeVerifiedAssetUrl(aaCrest.assetUrl);
-          if (safeUrl) {
-            cacheTeamCrest(state, team, safeUrl);
-            fetched++;
-          }
-        }
-      }
+    // Tier 4 (Zero-Quota api-anything 365scores/search): fetch exact verified club crests & player portraits
+    if (state.apiAnything?.enabled) {
+      const aaHydrated = await hydrateAssetsWithApiAnything365Scores(state, {
+        maxTeams: Math.max(8, Math.min(35, missingTeams.length)),
+        maxPlayers: 16,
+      }).catch(() => 0);
+      fetched += aaHydrated;
     }
 
     // Propagate real verified crests & player portraits across ALL 5 markets + fixtures
@@ -7849,6 +8230,286 @@ async function hydrateCrestsWithApiFootball(
     return fetched;
   } finally {
     crestHydrationRunning = false;
+  }
+}
+
+let aaAssetHydrationRunning = false;
+
+/**
+ * Uses local serialized api-anything (`365scores/search`) to hydrate real verified club crests
+ * and player headshots across pending Goals, Cards, Score/Assist, and 2+ SoT picks.
+ * Caches misses in apiAnythingCache for 24h so no team/player is re-queried excessively.
+ */
+async function hydrateAssetsWithApiAnything365Scores(
+  state: ServerState,
+  opts?: { maxTeams?: number; maxPlayers?: number }
+): Promise<number> {
+  if (aaAssetHydrationRunning) return 0;
+  if (!state.apiAnything?.enabled) return 0;
+  aaAssetHydrationRunning = true;
+  let hydrated = 0;
+  const maxTeams = opts?.maxTeams ?? 35;
+  const maxPlayers = opts?.maxPlayers ?? 20;
+  const cacheMap = (state.apiAnythingCache = state.apiAnythingCache ?? {});
+  const execEnv = getApiAnythingExecEnv();
+  const missTtlMs = 24 * 60 * 60_000;
+
+  const query365Search = async (query: string): Promise<Record<string, unknown> | null> => {
+    const cleanQ = String(query || '').replace(/[|;$`<>]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (cleanQ.length < 2) return null;
+    const cacheKey = `365search:${cleanQ.toLowerCase()}`;
+    const hit = cacheMap[cacheKey];
+    if (hit && Date.now() - hit.ts < missTtlMs) {
+      if (!hit.rawPreview || hit.rawPreview === 'MISS') return null;
+      return safeJsonParse<Record<string, unknown>>(hit.rawPreview) ?? null;
+    }
+    try {
+      const { stdout, stderr } = await runApiAnythingCli(
+        ['call', '365scores', 'search', `q=${cleanQ}`],
+        {
+          timeout: 15_000,
+          maxBuffer: 512 * 1024,
+          env: execEnv,
+          paceSite: '365scores',
+        }
+      );
+      const rawOut = String(stdout || stderr || '').trim();
+      const env = parseApiAnythingJsonEnvelope(rawOut);
+      if (!env.ok || !env.parsed || typeof env.parsed !== 'object' || Array.isArray(env.parsed)) {
+        cacheMap[cacheKey] = { ts: Date.now(), summary: '', rawPreview: 'MISS' };
+        return null;
+      }
+      // Trim payload to compact teams/players subset before storing in cache
+      const dataObj = ((env.parsed as Record<string, unknown>).data ?? {}) as Record<string, unknown>;
+      const compact = {
+        data: {
+          teams: Array.isArray(dataObj.teams)
+            ? dataObj.teams.slice(0, 8).map((t: Record<string, unknown>) => ({
+                id: t.id,
+                sportId: t.sportId,
+                gender: t.gender,
+                name: t.name,
+                shortName: t.shortName,
+                longName: t.longName,
+                imageVersion: t.imageVersion,
+                popularityRank: t.popularityRank,
+              }))
+            : [],
+          players: Array.isArray(dataObj.players)
+            ? dataObj.players.slice(0, 8).map((p: Record<string, unknown>) => ({
+                id: p.id,
+                sportId: p.sportId,
+                name: p.name,
+                shortName: p.shortName,
+                clubName: p.clubName,
+                imageVersion: p.imageVersion,
+              }))
+            : [],
+        },
+      };
+      cacheMap[cacheKey] = {
+        ts: Date.now(),
+        summary: '',
+        rawPreview: JSON.stringify(compact),
+      };
+      return compact as unknown as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  };
+
+  try {
+    // 1. Collect missing clubs prioritizing active pending verified picks (Cards/Att -> Goals)
+    const missingClubs: string[] = [];
+    const seenClubNorm = new Set<string>();
+    const pushClub = (team: string | undefined | null) => {
+      const nm = String(team || '').trim();
+      const norm = normalizeTeamName(nm);
+      if (!norm || seenClubNorm.has(norm)) return;
+      seenClubNorm.add(norm);
+      if (!getCachedTeamCrest(state, nm)) missingClubs.push(nm);
+    };
+
+    for (const c of state.cardPredictions ?? []) {
+      if (c.verificationStatus === 'VERIFIED' && c.settlementStatus === 'PENDING' && c.lineupStatus !== 'SUPERSEDED') {
+        pushClub(c.homeTeam);
+        pushClub(c.awayTeam);
+      }
+    }
+    for (const a of state.attackerPredictions ?? []) {
+      if (a.verificationStatus === 'VERIFIED' && a.settlementStatus === 'PENDING' && a.lineupStatus !== 'SUPERSEDED' && isMajorCardLeague(a.competition)) {
+        pushClub(a.homeTeam);
+        pushClub(a.awayTeam);
+      }
+    }
+    for (const p of state.predictions) {
+      if (p.verificationStatus === 'VERIFIED' && p.settlementStatus === 'PENDING') {
+        pushClub(p.homeTeam);
+        pushClub(p.awayTeam);
+      }
+    }
+
+    for (const team of missingClubs.slice(0, maxTeams)) {
+      let payload = await query365Search(team);
+      let match = payload ? selectBest365ScoresTeamCrest(team, payload) : null;
+      if (!match) {
+        const stripped = team
+          .replace(/\b(fc|afc|sc|cf|utd|united|town|city|rovers|athletic|county)\b/gi, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (stripped.length >= 4 && stripped.toLowerCase() !== team.toLowerCase()) {
+          payload = await query365Search(stripped);
+          match = payload ? selectBest365ScoresTeamCrest(team, payload) : null;
+        }
+      }
+      if (match && safeVerifiedAssetUrl(match.logo)) {
+        cacheTeamCrest(state, team, match.logo);
+        hydrated++;
+        recordApiAnythingActivity(state, {
+          action: 'CALL',
+          target: '365scores/search',
+          ok: true,
+          note: `Crest matched: ${team} -> ${match.name}`,
+        });
+      }
+    }
+
+    // 2. Collect missing player headshots across pending verified major-league player markets
+    const missingPlayers: Array<{ name: string; team: string }> = [];
+    const seenPlKey = new Set<string>();
+    const pushPlayer = (name: string | undefined | null, team: string | undefined | null) => {
+      const nm = String(name || '').trim();
+      const tm = String(team || '').trim();
+      if (!nm) return;
+      const key = buildPlayerPhotoCacheKey(nm, tm);
+      if (!key || seenPlKey.has(key)) return;
+      seenPlKey.add(key);
+      if (!getCachedPlayerPhoto(state, nm, tm)) {
+        missingPlayers.push({ name: nm, team: tm });
+      }
+    };
+
+    for (const c of state.cardPredictions ?? []) {
+      if (c.verificationStatus === 'VERIFIED' && c.settlementStatus === 'PENDING' && c.lineupStatus !== 'SUPERSEDED' && !c.playerPhotoUrl && isMajorCardLeague(c.competition)) {
+        pushPlayer(c.playerName, c.playerTeam);
+      }
+    }
+    for (const a of state.attackerPredictions ?? []) {
+      if (a.verificationStatus === 'VERIFIED' && a.settlementStatus === 'PENDING' && a.lineupStatus !== 'SUPERSEDED' && !a.playerPhotoUrl && isMajorCardLeague(a.competition)) {
+        pushPlayer(a.playerName, a.playerTeam);
+      }
+    }
+
+    for (const pl of missingPlayers.slice(0, maxPlayers)) {
+      const payload = await query365Search(pl.name);
+      if (!payload) continue;
+      const match = selectBest365ScoresPlayerPhoto(pl.name, pl.team, payload);
+      if (match && safeVerifiedAssetUrl(match.photo)) {
+        cachePlayerPhoto(state, pl.name, pl.team, match.photo);
+        hydrated++;
+        recordApiAnythingActivity(state, {
+          action: 'CALL',
+          target: '365scores/search',
+          ok: true,
+          note: `Portrait matched: ${pl.name} (${match.clubName || pl.team})`,
+        });
+      }
+    }
+
+    // 2b. Full FotMob fallback for any crests or player photos still missing after 365Scores
+    for (const cachedLeague of fotmobLeagueCache.values()) {
+      for (const m of cachedLeague.data.matches) {
+        const hc = buildFotMobTeamCrestUrl(m.homeTeamId);
+        const ac = buildFotMobTeamCrestUrl(m.awayTeamId);
+        if (hc && !getCachedTeamCrest(state, m.homeTeam)) {
+          cacheTeamCrest(state, m.homeTeam, hc);
+          hydrated++;
+        }
+        if (ac && !getCachedTeamCrest(state, m.awayTeam)) {
+          cacheTeamCrest(state, m.awayTeam, ac);
+          hydrated++;
+        }
+      }
+      for (const ldr of cachedLeague.data.playerLeaders) {
+        const pp = buildFotMobPlayerPhotoUrl(ldr.playerId);
+        if (pp && !getCachedPlayerPhoto(state, ldr.playerName, ldr.teamName)) {
+          cachePlayerPhoto(state, ldr.playerName, ldr.teamName, pp);
+          hydrated++;
+        }
+      }
+    }
+    for (const cachedMatch of fotmobMatchCache.values()) {
+      const hc = buildFotMobTeamCrestUrl(cachedMatch.data.homeTeamId);
+      const ac = buildFotMobTeamCrestUrl(cachedMatch.data.awayTeamId);
+      if (hc && !getCachedTeamCrest(state, cachedMatch.data.homeTeam)) {
+        cacheTeamCrest(state, cachedMatch.data.homeTeam, hc);
+        hydrated++;
+      }
+      if (ac && !getCachedTeamCrest(state, cachedMatch.data.awayTeam)) {
+        cacheTeamCrest(state, cachedMatch.data.awayTeam, ac);
+        hydrated++;
+      }
+      for (const sp of [...cachedMatch.data.homeStarters, ...cachedMatch.data.awayStarters]) {
+        const pp = buildFotMobPlayerPhotoUrl(sp.id);
+        const teamNm = cachedMatch.data.homeStarters.includes(sp)
+          ? cachedMatch.data.homeTeam
+          : cachedMatch.data.awayTeam;
+        if (pp && !getCachedPlayerPhoto(state, sp.name, teamNm)) {
+          cachePlayerPhoto(state, sp.name, teamNm, pp);
+          hydrated++;
+        }
+      }
+    }
+
+    // 3. Propagate newly hydrated crests & photos across state records immediately
+    let propagated = 0;
+    for (const fx of state.fixtures) {
+      const h = fx.homeCrestUrl || getCachedTeamCrest(state, fx.homeTeam);
+      const a = fx.awayCrestUrl || getCachedTeamCrest(state, fx.awayTeam);
+      if (h !== fx.homeCrestUrl || a !== fx.awayCrestUrl) {
+        fx.homeCrestUrl = h;
+        fx.awayCrestUrl = a;
+        propagated++;
+      }
+    }
+    for (const p of state.predictions) {
+      const h = p.homeCrestUrl || getCachedTeamCrest(state, p.homeTeam);
+      const a = p.awayCrestUrl || getCachedTeamCrest(state, p.awayTeam);
+      if (h !== p.homeCrestUrl || a !== p.awayCrestUrl) {
+        p.homeCrestUrl = h;
+        p.awayCrestUrl = a;
+        propagated++;
+      }
+    }
+    for (const c of state.cardPredictions ?? []) {
+      const h = c.homeCrestUrl || getCachedTeamCrest(state, c.homeTeam);
+      const a = c.awayCrestUrl || getCachedTeamCrest(state, c.awayTeam);
+      const ph = c.playerPhotoUrl || getCachedPlayerPhoto(state, c.playerName, c.playerTeam);
+      if (h !== c.homeCrestUrl || a !== c.awayCrestUrl || ph !== c.playerPhotoUrl) {
+        c.homeCrestUrl = h;
+        c.awayCrestUrl = a;
+        c.playerPhotoUrl = ph;
+        propagated++;
+      }
+    }
+    for (const aPick of state.attackerPredictions ?? []) {
+      const h = aPick.homeCrestUrl || getCachedTeamCrest(state, aPick.homeTeam);
+      const a = aPick.awayCrestUrl || getCachedTeamCrest(state, aPick.awayTeam);
+      const ph = aPick.playerPhotoUrl || getCachedPlayerPhoto(state, aPick.playerName, aPick.playerTeam);
+      if (h !== aPick.homeCrestUrl || a !== aPick.awayCrestUrl || ph !== aPick.playerPhotoUrl) {
+        aPick.homeCrestUrl = h;
+        aPick.awayCrestUrl = a;
+        aPick.playerPhotoUrl = ph;
+        propagated++;
+      }
+    }
+
+    if (hydrated > 0 || propagated > 0) {
+      saveState(state);
+    }
+    return hydrated;
+  } finally {
+    aaAssetHydrationRunning = false;
   }
 }
 
@@ -8005,14 +8666,35 @@ async function autoBootstrapModelsFromSecrets(state: ServerState, secrets: Serve
     );
     if (pool.length > 0) {
       state.agents.forEach((agent, idx) => {
-        // Strictly respect owner-locked agents & existing valid assignments (never silently overwrite!)
-        if (!shouldBootstrapUpdateAgent(agent, state.models, enabledReadyIds, isEligibleChatModel)) {
+        // Strictly respect owner-locked agents (never overwrite primary OR fallback)
+        if (agent.assignmentLockedByOwner === true) {
+          return;
+        }
+        const needsPrimary = shouldBootstrapUpdateAgent(
+          agent,
+          state.models,
+          enabledReadyIds,
+          isEligibleChatModel
+        );
+        const currentFallback = agent.fallbackModelId
+          ? state.models.find((m) => m.id === agent.fallbackModelId)
+          : null;
+        const needsFallback =
+          !agent.fallbackModelId ||
+          !currentFallback ||
+          !isEligibleChatModel(currentFallback) ||
+          !enabledReadyIds.has(currentFallback.providerId);
+        if (!needsPrimary && !needsFallback) {
           return;
         }
         const primary = pool[idx % pool.length];
         const fallback = pool[(idx + 1) % pool.length];
-        if (agent.assignedModelId !== primary.id || agent.fallbackModelId !== fallback.id) {
+        if (needsPrimary && agent.assignedModelId !== primary.id) {
           agent.assignedModelId = primary.id;
+          agent.updatedAt = new Date().toISOString();
+          changed = true;
+        }
+        if (needsFallback && agent.fallbackModelId !== fallback.id) {
           agent.fallbackModelId = fallback.id;
           agent.updatedAt = new Date().toISOString();
           changed = true;
@@ -8056,7 +8738,8 @@ function computeWinningOnlyThreshold(
     }));
   const cal = computeBalancedThreshold(samples, fallbackThreshold, {
     minFloor: 0.5,
-    autoCeiling: 0.7,
+    autoCeiling: 0.58,
+    clampToAutoCeiling: true,
   });
   return {
     nextThreshold: cal.nextThreshold,
@@ -8100,7 +8783,8 @@ function computeWinningOnlyCardsThreshold(
     }));
   const cal = computeBalancedThreshold(samples, fallbackThreshold, {
     minFloor: 0.48,
-    autoCeiling: 0.72,
+    autoCeiling: 0.6,
+    clampToAutoCeiling: true,
   });
   return {
     nextThreshold: cal.nextThreshold,
@@ -8149,7 +8833,8 @@ function computeWinningOnlyAttackersThreshold(
   const minFloor = targetMarket === 'SHOTS_ON_TARGET_2_PLUS' ? 0.45 : 0.46;
   const cal = computeBalancedThreshold(samples, fallbackThreshold, {
     minFloor,
-    autoCeiling: 0.72,
+    autoCeiling: 0.58,
+    clampToAutoCeiling: true,
   });
   return {
     nextThreshold: cal.nextThreshold,
@@ -8386,7 +9071,21 @@ async function runPostMortemAnalysis(
         const res = await runPostMortemAgentCall(state, secrets, lossAgent, prompt, contributionMap);
         const lessonText =
           res.text.slice(0, 300) ||
-          `Tighten scrutiny on ${marketLabel} setups resembling ${pred.competition} (${scoreLabel}) where projected xG ${pred.expectedTotalGoals.toFixed(2)} failed to convert.`;
+          buildDiagnosticPostMortemLesson({
+            marketLabel,
+            competition: pred.competition,
+            won: false,
+            modelProb: pred.selectedProbability,
+            decimalOdds: pred.decimalOdds,
+            expectedTotalGoals: pred.expectedTotalGoals,
+            actualTotalGoals:
+              typeof pred.actualHomeGoals === 'number' && typeof pred.actualAwayGoals === 'number'
+                ? pred.actualHomeGoals + pred.actualAwayGoals
+                : null,
+            criticPasses: pred.criticPasses,
+            criticCount: pred.criticCount ?? 10,
+            statsBasis: pred.statsBasis,
+          });
         newLessons.push({
           id: `pm_loss_${pred.id}_${Date.now().toString(36).slice(-4)}`,
           market: pred.market,
@@ -8403,7 +9102,21 @@ async function runPostMortemAnalysis(
         const res = await runPostMortemAgentCall(state, secrets, winAgent, prompt, contributionMap);
         const lessonText =
           res.text.slice(0, 300) ||
-          `Reward ${marketLabel} setups matching ${(pred.selectedProbability * 100).toFixed(1)}% prob and xG ${pred.expectedTotalGoals.toFixed(2)} (${scoreLabel}).`;
+          buildDiagnosticPostMortemLesson({
+            marketLabel,
+            competition: pred.competition,
+            won: true,
+            modelProb: pred.selectedProbability,
+            decimalOdds: pred.decimalOdds,
+            expectedTotalGoals: pred.expectedTotalGoals,
+            actualTotalGoals:
+              typeof pred.actualHomeGoals === 'number' && typeof pred.actualAwayGoals === 'number'
+                ? pred.actualHomeGoals + pred.actualAwayGoals
+                : null,
+            criticPasses: pred.criticPasses,
+            criticCount: pred.criticCount ?? 10,
+            statsBasis: pred.statsBasis,
+          });
         newLessons.push({
           id: `pm_win_${pred.id}_${Date.now().toString(36).slice(-4)}`,
           market: pred.market,
@@ -8446,7 +9159,17 @@ async function runPostMortemAnalysis(
           outcomeType: 'LOSS_WARNING',
           summary:
             res.text.slice(0, 300) ||
-            `Re-check referee tolerance and defensive workload before selecting ${card.position} profiles in ${card.competition}.`,
+            buildDiagnosticPostMortemLesson({
+              marketLabel: 'Player Card',
+              competition: card.competition,
+              won: false,
+              modelProb: card.bookingProbability,
+              criticPasses: card.criticPasses,
+              criticCount: card.criticCount ?? 10,
+              playerName: card.playerName,
+              position: card.position,
+              actualStat: card.settledCardType || 'NO_CARD',
+            }),
           sourcePredictionId: card.id,
           modelUsed: res.modelUsed,
           createdAt: nowIso,
@@ -8461,7 +9184,17 @@ async function runPostMortemAnalysis(
           outcomeType: 'WIN_SIGNAL',
           summary:
             res.text.slice(0, 300) ||
-            `Prioritize verified ${card.position} starters with confirmed officiating context matching ${card.competition} (${card.settledCardType || 'CARD'}).`,
+            buildDiagnosticPostMortemLesson({
+              marketLabel: 'Player Card',
+              competition: card.competition,
+              won: true,
+              modelProb: card.bookingProbability,
+              criticPasses: card.criticPasses,
+              criticCount: card.criticCount ?? 10,
+              playerName: card.playerName,
+              position: card.position,
+              actualStat: card.settledCardType || 'CARD',
+            }),
           sourcePredictionId: card.id,
           modelUsed: res.modelUsed,
           createdAt: nowIso,
@@ -8503,9 +9236,17 @@ async function runPostMortemAnalysis(
           outcomeType: 'LOSS_WARNING',
           summary:
             res.text.slice(0, 300) ||
-            (isShotsMarket
-              ? `Tighten shot-volume requirements before backing ${att.position} profiles against compact defenses in ${att.competition}.`
-              : `Re-check recent shot volume and opponent defensive shape before backing ${att.position} profiles in ${att.competition}.`),
+            buildDiagnosticPostMortemLesson({
+              marketLabel: isShotsMarket ? '2+ SoT' : 'Score/Assist',
+              competition: att.competition,
+              won: false,
+              modelProb: att.goalAssistProbability,
+              criticPasses: att.criticPasses,
+              criticCount: att.criticCount ?? 10,
+              playerName: att.playerName,
+              position: att.position,
+              actualStat: att.settledOutcomeType || `SoT=${att.actualShotsOnTarget ?? '?'}`,
+            }),
           sourcePredictionId: att.id,
           modelUsed: res.modelUsed,
           createdAt: nowIso,
@@ -8521,9 +9262,17 @@ async function runPostMortemAnalysis(
           outcomeType: 'WIN_SIGNAL',
           summary:
             res.text.slice(0, 300) ||
-            (isShotsMarket
-              ? `Prioritize ${att.position} starters averaging strong SoT accuracy in open tempo matches (${att.competition}).`
-              : `Reward verified ${att.position} starters with active goal-involvement form in ${att.competition} (${att.settledOutcomeType || 'G/A'}).`),
+            buildDiagnosticPostMortemLesson({
+              marketLabel: isShotsMarket ? '2+ SoT' : 'Score/Assist',
+              competition: att.competition,
+              won: true,
+              modelProb: att.goalAssistProbability,
+              criticPasses: att.criticPasses,
+              criticCount: att.criticCount ?? 10,
+              playerName: att.playerName,
+              position: att.position,
+              actualStat: att.settledOutcomeType || `SoT=${att.actualShotsOnTarget ?? '?'}`,
+            }),
           sourcePredictionId: att.id,
           modelUsed: res.modelUsed,
           createdAt: nowIso,
@@ -8711,6 +9460,30 @@ async function runPostMortemAnalysis(
       .map((p) => ({ rawProb: p.selectedProbability, won: p.settlementStatus === 'WON' }));
     const fittedCal = fitCalibrationLogitScale(calibrationSamples);
 
+    // Always record a calibration audit snapshot when Brier shifts, history is empty, or new picks were reviewed
+    const prevBrier = pm.calibrationFit?.brierAfter;
+    const brierChanged =
+      typeof prevBrier !== 'number' || Math.abs(fittedCal.brierAfter - prevBrier) >= 0.002;
+    if (
+      newCalEvents.length === 0 &&
+      (totalReviewed > 0 || (pm.calibrationHistory || []).length === 0 || brierChanged)
+    ) {
+      newCalEvents.push({
+        id: `cal_fit_${Date.now().toString(36)}`,
+        market: 'OVER_2_5',
+        previousThreshold: state.settings.over25Threshold,
+        newThreshold: state.settings.over25Threshold,
+        winningSampleCount: overCal.winningCount + bttsCal.winningCount,
+        losingSampleCount: overCal.losingCount + bttsCal.losingCount,
+        winningAvgProb: fittedCal.meanPredictedAfter,
+        rationale:
+          `Calibration check (${fittedCal.sampleSize} settled): Brier ${fittedCal.brierBefore.toFixed(4)} -> ${fittedCal.brierAfter.toFixed(4)}, ` +
+          `logitScale=${fittedCal.logitScale.toFixed(3)}, criticBar=${structuredMemory.recommendedMinCriticPasses ?? 7}/10, ` +
+          `rules=${structuredMemory.activeRules.length} goals + ${(structuredMemory.playerActiveRules ?? []).length} player.`,
+        createdAt: nowIso,
+      });
+    }
+
     state.postMortem = {
       lastAnalyzedIso: nowIso,
       analyzedPredictionIds: Array.from(seen).slice(-4000),
@@ -8794,6 +9567,7 @@ function exportEncryptedVaultEnvelope(
       enabled: p.enabled,
       endpoint: p.endpoint,
       providerOptions: p.providerOptions,
+      userLockedModels: Boolean(p.userLockedModels),
     })),
     models: state.models.slice(0, 250),
     agents: state.agents,
@@ -8859,6 +9633,7 @@ function restoreEncryptedVaultEnvelope(
       enabled: boolean;
       endpoint: string;
       providerOptions?: ProviderOptions;
+      userLockedModels?: boolean;
     }>;
     models?: AiModelRecord[];
     agents?: AiAgentConfig[];
@@ -8905,6 +9680,7 @@ function restoreEncryptedVaultEnvelope(
         }
       }
       if (pref.providerOptions) target.providerOptions = sanitizeProviderOptions(pref.providerOptions);
+      if (typeof pref.userLockedModels === 'boolean') target.userLockedModels = pref.userLockedModels;
     }
   }
 
@@ -9513,11 +10289,16 @@ async function runDailyFunnel(
           purpose: 'football match stats lineups scores',
           budgetRef: aaBudgetRef,
         }).catch(() => null);
-        if (aaRes?.ok && aaRes.summary) {
-          supportingClaims.push({
-            claim: aaRes.summary.slice(0, 180),
-            source: aaRes.sourceLabel,
-          });
+        if (aaRes?.ok && aaRes.summary && !/^\s*[{[]/.test(aaRes.summary)) {
+          const sumLower = aaRes.summary.toLowerCase();
+          const homeTok = cand.homeTeam.toLowerCase().split(/\s+/).find((w) => w.length >= 4) || cand.homeTeam.toLowerCase();
+          const awayTok = cand.awayTeam.toLowerCase().split(/\s+/).find((w) => w.length >= 4) || cand.awayTeam.toLowerCase();
+          if (sumLower.includes(homeTok) || sumLower.includes(awayTok)) {
+            supportingClaims.push({
+              claim: aaRes.summary.slice(0, 180),
+              source: aaRes.sourceLabel,
+            });
+          }
         }
         if (aaRes?.assetUrl && fx && !fx.homeCrestUrl) {
           const safeUrl = safeVerifiedAssetUrl(aaRes.assetUrl);
@@ -9533,13 +10314,18 @@ async function runDailyFunnel(
 
       // 5. Specialist trust & value evaluation (with active post-mortem lessons + structured risk gate)
       const pmState = state.postMortem ?? buildDefaultPostMortemState();
+      const settledNewerThanMem =
+        !pmState.structuredMemory?.updatedAt ||
+        (state.settings.lastSettlementIso &&
+          state.settings.lastSettlementIso > pmState.structuredMemory.updatedAt);
       const pmStructured =
-        pmState.structuredMemory ??
-        computePostMortemMemoryStats(
-          state.predictions,
-          state.cardPredictions ?? [],
-          state.attackerPredictions ?? []
-        );
+        !settledNewerThanMem && pmState.structuredMemory
+          ? pmState.structuredMemory
+          : computePostMortemMemoryStats(
+              state.predictions,
+              state.cardPredictions ?? [],
+              state.attackerPredictions ?? []
+            );
       const riskGate = evaluatePostMortemRiskGate(cand, pmStructured);
       if (riskGate.matchedReasons.length > 0) {
         for (const reason of riskGate.matchedReasons.slice(0, 3)) {
@@ -9663,7 +10449,8 @@ async function runDailyFunnel(
 
       // 7 & 8. Statistical Judge & Risk Compliance Judge Consensus
       // Strictly enforces live bookmaker odds, EV >= +1%, Post-Mortem BLOCK rules, and >= 7/10 distinct critic checks
-      const meetsMinCritics = criticPasses >= 7;
+      const minCriticBar = Math.max(7, Math.min(8, pmStructured.recommendedMinCriticPasses ?? 7));
+      const meetsMinCritics = criticPasses >= minCriticBar;
       const passesEdgeCheck = hasRealBookmakerLine && cand.edgeValue >= minEdge;
       const passesPoissonValue =
         !riskGate.hardBlocked &&
@@ -9705,6 +10492,9 @@ async function runDailyFunnel(
         contradictoryEvidence: contradictingClaims.map((c) => `${c.claim} [${c.source}]`).join(' '),
         criticPasses,
         criticCount: criticTotal,
+        homeFormation: intelBundle?.tacticalContext?.homeFormation ?? null,
+        awayFormation: intelBundle?.tacticalContext?.awayFormation ?? null,
+        tacticalSummary: intelBundle?.tacticalContext?.tacticalDigest ?? null,
         verificationStatus: isVerified ? 'VERIFIED' : 'REJECTED',
         rejectionReason: isVerified ? null : verdictText,
         publishedBeforeKickoff: parseIsoEpochOrZero(cand.kickoffIso) === 0 || parseIsoEpochOrZero(cand.kickoffIso) > Date.parse(nowIso),
@@ -9717,7 +10507,7 @@ async function runDailyFunnel(
       });
     }
 
-    // Merge today's predictions while preserving historical settled predictions, pruning out-of-band or invalid <13:00 UTC+3 today pending picks
+    // Merge today's predictions while preserving historical settled predictions, pruning out-of-band or invalid <14:00 UTC+3 today pending picks
     const byId = new Map<string, MatchPrediction>(
       state.predictions
         .filter((p) => {
@@ -9741,9 +10531,9 @@ async function runDailyFunnel(
     );
 
     // Enrich verified predictions & fixtures with official API-Football club crests without touching player reserve
-    await hydrateCrestsWithApiFootball(state, secrets, 6, quotaLedger);
+    await hydrateCrestsWithApiFootball(state, secrets, 2, quotaLedger);
 
-    // 9. Build Special 2/3/5/10 combinations strictly from TODAY's 13:00–23:59 UTC+3 elite picks
+    // 9. Build Special 2/3/5/10 combinations strictly from TODAY's 14:00–23:59 UTC+3 elite picks
     const verifiedPendingToday = state.predictions.filter(
       (p) =>
         p.verificationStatus === 'VERIFIED' &&
@@ -9774,17 +10564,18 @@ async function runDailyFunnel(
         errorNote: err instanceof Error ? err.message.slice(0, 140) : 'Player pipeline failed.',
       })
     );
-    const keepPendingIfTodayWindowValid = <
-      T extends { settlementStatus: string; kickoffIso: string }
+    const keepPendingIfTodayWindowAndMajorValid = <
+      T extends { settlementStatus: string; kickoffIso: string; competition: string }
     >(
       item: T
     ): boolean => {
       if (item.settlementStatus !== 'PENDING') return true;
+      if (!isMajorCardLeague(item.competition)) return false;
       return formatUtc3Date(item.kickoffIso) !== todayUtc3 || isAllowedKickoffTimeUtc3(item.kickoffIso, todayUtc3);
     };
 
     const cardMap = new Map<string, PlayerCardPrediction>(
-      (state.cardPredictions ?? []).filter(keepPendingIfTodayWindowValid).map((c) => [c.id, c])
+      (state.cardPredictions ?? []).filter(keepPendingIfTodayWindowAndMajorValid).map((c) => [c.id, c])
     );
     for (const cp of playerPipelineRes.cardRecords) {
       const existingCard = cardMap.get(cp.id);
@@ -9796,7 +10587,7 @@ async function runDailyFunnel(
       .slice(0, 400);
 
     const attMap = new Map<string, PlayerAttackerPrediction>(
-      (state.attackerPredictions ?? []).filter(keepPendingIfTodayWindowValid).map((a) => [a.id, a])
+      (state.attackerPredictions ?? []).filter(keepPendingIfTodayWindowAndMajorValid).map((a) => [a.id, a])
     );
     for (const ap of playerPipelineRes.attackerRecords) {
       const existingAtt = attMap.get(ap.id);
@@ -9877,6 +10668,7 @@ async function runDailyFunnel(
     state.settings.nextScheduledRunIso = computeNextMidnightUtc3Iso();
     state.lastScheduledRunDateUtc3 = todayUtc3;
     saveState(state);
+    void hydrateAssetsWithApiAnything365Scores(state, { maxTeams: 30, maxPlayers: 45 }).catch(() => {});
 
     return {
       fetchedFixtures: incomingFixtures.length,
@@ -10042,6 +10834,7 @@ async function runPlayerMarketsRefresh(
       ].slice(0, 200);
     }
     saveState(state);
+    void hydrateAssetsWithApiAnything365Scores(state, { maxTeams: 25, maxPlayers: 45 }).catch(() => {});
   } finally {
     pipelineRunning = false;
   }
@@ -10365,7 +11158,7 @@ async function startServer() {
       Date.now() - lastCrestHydrationMs > 30 * 60_000
     ) {
       lastCrestHydrationMs = Date.now();
-      void hydrateCrestsWithApiFootball(state, secrets, 6).catch(() => {});
+      void hydrateCrestsWithApiFootball(state, secrets, 2).catch(() => {});
     }
 
     const todayUtc3Public = getTodayDateUtc3();
@@ -10441,6 +11234,17 @@ async function startServer() {
           createdAt: p.createdAt,
           updatedAt: p.updatedAt,
         };
+      })
+      .sort((a, b) => {
+        const aPend = a.settlementStatus === 'PENDING' ? 0 : 1;
+        const bPend = b.settlementStatus === 'PENDING' ? 0 : 1;
+        if (aPend !== bPend) return aPend - bPend;
+        const tierA = a.competitionTier ?? classifyCompetitionTier(a.competition).tier;
+        const tierB = b.competitionTier ?? classifyCompetitionTier(b.competition).tier;
+        if (tierA !== tierB) return tierA - tierB;
+        return aPend === 0
+          ? a.kickoffIso.localeCompare(b.kickoffIso)
+          : b.kickoffIso.localeCompare(a.kickoffIso);
       });
 
     const publicCardPredictions: PlayerCardPrediction[] = (state.cardPredictions ?? [])
@@ -10518,7 +11322,8 @@ async function startServer() {
           (a.confirmedStarter === true || a.lineupStatus === 'PROJECTED' || a.lineupStatus === 'CONFIRMED') &&
           Boolean(a.playerName) &&
           (a.settlementStatus !== 'PENDING' ||
-            isAllowedKickoffTimeUtc3(a.kickoffIso, todayUtc3Public))
+            (isAllowedKickoffTimeUtc3(a.kickoffIso, todayUtc3Public) &&
+              isMajorCardLeague(a.competition)))
       )
       .map((a) => ({
         id: a.id,
@@ -11137,6 +11942,13 @@ async function startServer() {
     if (typeof body.autoTuneThresholdsEnabled === 'boolean') {
       state.settings.autoTuneThresholdsEnabled = body.autoTuneThresholdsEnabled;
     }
+    if (state.settings.autoTuneThresholdsEnabled !== false) {
+      state.settings.over25Threshold = Math.min(0.58, Math.max(0.5, state.settings.over25Threshold));
+      state.settings.bttsThreshold = Math.min(0.58, Math.max(0.5, state.settings.bttsThreshold));
+      state.settings.cardsThreshold = Math.min(0.6, Math.max(0.48, state.settings.cardsThreshold ?? 0.52));
+      state.settings.attackerThreshold = Math.min(0.58, Math.max(0.46, state.settings.attackerThreshold ?? 0.5));
+      state.settings.shotsThreshold = Math.min(0.58, Math.max(0.45, state.settings.shotsThreshold ?? 0.48));
+    }
     saveState(state);
     res.json(buildAdminPayload());
   });
@@ -11208,7 +12020,7 @@ async function startServer() {
 
   app.post('/api/admin/providers/:id/key', requireAdmin, async (req, res) => {
     const providerId = req.params.id;
-    const { apiKey, endpoint, enabled, providerOptions, testAfterSave = true } = req.body ?? {};
+    const { apiKey, endpoint, enabled, providerOptions, userLockedModels, testAfterSave = true } = req.body ?? {};
     const provider = state.providers.find((p) => p.id === providerId);
     if (!provider) return res.status(404).json({ error: 'Provider not found.' });
 
@@ -11228,6 +12040,9 @@ async function startServer() {
     }
     if (typeof enabled === 'boolean') {
       provider.enabled = enabled;
+    }
+    if (typeof userLockedModels === 'boolean') {
+      provider.userLockedModels = userLockedModels;
     }
     const cleanedKey = cleanSecretStr(typeof apiKey === 'string' ? apiKey : undefined);
     if (cleanedKey) {
@@ -11411,26 +12226,26 @@ async function startServer() {
   });
 
   app.post('/api/admin/agents/auto-spread', requireAdmin, (_req, res) => {
-    const pool = state.models.filter((m) => m.selectedForPool && m.available);
-    const activePool = pool.length > 0 ? pool : state.models.filter((m) => m.available);
-    if (activePool.length > 0) {
-      state.agents.forEach((agent, idx) => {
-        const primary = activePool[idx % activePool.length];
-        const fallback = activePool[(idx + 1) % activePool.length];
-        agent.assignedModelId = primary.id;
-        agent.fallbackModelId = fallback.id;
-        agent.assignmentLockedByOwner = false;
-        agent.updatedAt = new Date().toISOString();
-      });
+    const pool = state.models.filter((m) => m.selectedForPool && isEligibleChatModel(m));
+    const activePool = pool.length > 0 ? pool : state.models.filter((m) => isEligibleChatModel(m));
+    const result = applyAutoSpreadRespectingLocks(
+      state.agents,
+      activePool,
+      new Date().toISOString()
+    );
+    if (result.updatedCount > 0) {
       saveState(state);
     }
-    return res.json(buildAdminPayload());
+    return res.json({
+      ...buildAdminPayload(),
+      autoSpreadResult: result,
+    });
   });
 
   app.post('/api/admin/agents/:id', requireAdmin, (req, res) => {
     const agent = state.agents.find((a) => a.id === req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found.' });
-    const { assignedModelId, fallbackModelId, enabled, unlock } = req.body ?? {};
+    const { assignedModelId, fallbackModelId, enabled, lock, unlock } = req.body ?? {};
     if (typeof assignedModelId === 'string') {
       agent.assignedModelId = assignedModelId;
       agent.assignmentLockedByOwner = unlock === true ? false : true;
@@ -11439,7 +12254,9 @@ async function startServer() {
       agent.fallbackModelId = fallbackModelId;
       agent.assignmentLockedByOwner = unlock === true ? false : true;
     }
-    if (unlock === true && assignedModelId === undefined && fallbackModelId === undefined) {
+    if (lock === true) {
+      agent.assignmentLockedByOwner = true;
+    } else if (unlock === true && assignedModelId === undefined && fallbackModelId === undefined) {
       agent.assignmentLockedByOwner = false;
     }
     if (typeof enabled === 'boolean') agent.enabled = enabled;
@@ -11953,10 +12770,13 @@ async function startServer() {
           predictions: state.predictions,
           analyzedIds: state.postMortem?.analyzedPredictionIds ?? [],
           hasStructuredMemory: Boolean(state.postMortem?.structuredMemory),
-        })
+        }) ||
+        (state.postMortem?.calibrationHistory ?? []).length === 0
       ) {
         void runPostMortemAnalysis(state, secrets, 'STARTUP_CATCHUP_POST_MORTEM').catch(() => {});
       }
+      // Hydrate missing team crests & player headshots across pending picks via local api-anything (365scores/search)
+      void hydrateAssetsWithApiAnything365Scores(state, { maxTeams: 45, maxPlayers: 50 }).catch(() => {});
     }, 500);
   });
 }

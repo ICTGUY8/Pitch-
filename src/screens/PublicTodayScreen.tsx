@@ -19,8 +19,10 @@ import {
 import { isEligibleVerifiedPlayerPick } from '../engine/performanceEvaluator';
 import {
   isAllowedKickoffTimeUtc3,
+  isMajorCardLeague,
   resolveActiveSlateDateUtc3,
 } from '../engine/dailyWindowAndCardRules';
+import { classifyCompetitionTier } from '../engine/coordinatorEngine';
 const ThreeCompetitionOrbitHero = lazy(() => import('../components/ThreeCompetitionOrbitHero').then((module) => ({ default: module.ThreeCompetitionOrbitHero }))); 
 import {
   matchesCompetitionFilter,
@@ -56,7 +58,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
     };
   }, []);
 
-  // Show active UTC+3 daily slate immediately from 00:00 UTC+3 onward (13:00-23:59 UTC+3 kickoffs), formatted in each visitor's local clock
+  // Show active UTC+3 daily slate immediately from 00:00 UTC+3 onward (14:00-23:59 UTC+3 kickoffs), ordered major leagues first
   const todayPredictions = useMemo(() => {
     if (!data) return [];
     const minKickoffMs = nowMs - 3 * 3_600_000;
@@ -67,7 +69,12 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
         const koMs = Date.parse(p.kickoffIso);
         return Number.isFinite(koMs) ? koMs >= minKickoffMs : true;
       })
-      .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
+      .sort((a, b) => {
+        const tierA = a.competitionTier ?? classifyCompetitionTier(a.competition).tier;
+        const tierB = b.competitionTier ?? classifyCompetitionTier(b.competition).tier;
+        if (tierA !== tierB) return tierA - tierB;
+        return a.kickoffIso.localeCompare(b.kickoffIso);
+      });
   }, [data, activeSlateUtc3, nowMs]);
 
   const upcomingPredictions = useMemo(() => {
@@ -88,6 +95,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
         if (!isEligibleVerifiedPlayerPick(c)) return false;
         if (c.settlementStatus !== 'PENDING') return false;
         if (!isAllowedKickoffTimeUtc3(c.kickoffIso, activeSlateUtc3)) return false;
+        if (!isMajorCardLeague(c.competition)) return false;
         const koMs = Date.parse(c.kickoffIso);
         return !Number.isFinite(koMs) || koMs >= minKickoffMs;
       })
@@ -131,7 +139,12 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
       arr.push(pred);
       map.set(comp, arr);
     }
-    return Array.from(map.entries());
+    return Array.from(map.entries()).sort(([compA], [compB]) => {
+      const tierA = classifyCompetitionTier(compA).tier;
+      const tierB = classifyCompetitionTier(compB).tier;
+      if (tierA !== tierB) return tierA - tierB;
+      return compA.localeCompare(compB);
+    });
   }, [visiblePredictions]);
 
   return (

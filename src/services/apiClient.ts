@@ -179,6 +179,7 @@ export async function saveProviderConfigApi(
     endpoint?: string;
     enabled?: boolean;
     providerOptions?: ProviderOptions;
+    userLockedModels?: boolean;
     testAfterSave?: boolean;
   }
 ): Promise<AdminDashboardPayload & { testResult?: ProviderTestResult }> {
@@ -286,12 +287,14 @@ export async function autoSpreadAgentsApi(): Promise<AdminDashboardPayload> {
   });
   if (resp.status === 401) storeSessionBearer(null);
   if (!resp.ok) throw new Error('Failed to auto-spread agents');
-  return (await resp.json()) as AdminDashboardPayload;
+  return (await resp.json()) as AdminDashboardPayload & {
+    autoSpreadResult?: { updatedCount: number; skippedLockedCount: number };
+  };
 }
 
 export async function updateAgentAssignmentApi(
   agentId: string,
-  payload: { assignedModelId?: string; fallbackModelId?: string; enabled?: boolean; unlock?: boolean }
+  payload: { assignedModelId?: string; fallbackModelId?: string; enabled?: boolean; lock?: boolean; unlock?: boolean }
 ): Promise<AdminDashboardPayload> {
   const resp = await fetch(`/api/admin/agents/${encodeURIComponent(agentId)}`, {
     method: 'POST',

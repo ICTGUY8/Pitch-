@@ -366,6 +366,30 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
           </div>
         )}
 
+        {/* Tactical Setup & Team News */}
+        {(active.homeFormation || active.awayFormation || active.tacticalSummary) && (
+          <div
+            className="rounded-2xl p-4 space-y-1.5"
+            style={{ background: 'var(--surface-subtle)' }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[11px] font-bold tracking-wider text-[var(--text-muted)]">
+                Tactical Setup &amp; Team News
+              </div>
+              {(active.homeFormation || active.awayFormation) && (
+                <span className="font-mono-num text-[11px] font-semibold text-[var(--accent)]">
+                  {active.homeFormation || '?'} vs {active.awayFormation || '?'}
+                </span>
+              )}
+            </div>
+            {active.tacticalSummary && (
+              <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                {sanitizePublicCopy(active.tacticalSummary)}
+              </p>
+            )}
+          </div>
+        )}
+
         {/* Screening Consensus Proof */}
         {hasScreeningSummary && (
           <div

@@ -221,3 +221,48 @@ export function shouldBootstrapRediscoverProvider(
   if (selectedEligibleCount >= 1 && provider.status === 'CONNECTED') return false;
   return true;
 }
+
+/**
+ * Excludes non-chat/non-completion models (transcription, speech/STT/TTS, audio,
+ * embeddings, FIM/code-fill, OCR, rerankers, moderation, vision-only preview, image gen).
+ */
+export const NON_CHAT_MODEL_RE =
+  /embedding|whisper|lyria|prompt-guard|\bguard\b|tts|audio|orpheus|playai|moderation|safeguard|rerank|vision-preview|transcribe|\bfim\b|-fim-|code-fim|\bstt\b|\basr\b|\bocr\b|speech|realtime|image-gen|imagen|dall-e|sora|veo/i;
+
+export function isEligibleChatModelRecord(
+  model: Pick<AiModelRecord, 'available' | 'modelIdentifier' | 'displayName'>
+): boolean {
+  const haystack = `${model.modelIdentifier} ${model.displayName}`;
+  return Boolean(model.available) && !NON_CHAT_MODEL_RE.test(haystack);
+}
+
+/**
+ * Distributes eligible pool models across agents while strictly skipping any
+ * agent whose assignmentLockedByOwner === true.
+ */
+export function applyAutoSpreadRespectingLocks(
+  agents: AiAgentConfig[],
+  activePool: AiModelRecord[],
+  nowIso: string
+): { updatedCount: number; skippedLockedCount: number } {
+  let updatedCount = 0;
+  let skippedLockedCount = 0;
+  if (activePool.length === 0) {
+    return { updatedCount, skippedLockedCount };
+  }
+  let poolIdx = 0;
+  for (const agent of agents) {
+    if (agent.assignmentLockedByOwner === true) {
+      skippedLockedCount++;
+      continue;
+    }
+    const primary = activePool[poolIdx % activePool.length];
+    const fallback = activePool[(poolIdx + 1) % activePool.length];
+    agent.assignedModelId = primary.id;
+    agent.fallbackModelId = fallback.id;
+    agent.updatedAt = nowIso;
+    poolIdx++;
+    updatedCount++;
+  }
+  return { updatedCount, skippedLockedCount };
+}

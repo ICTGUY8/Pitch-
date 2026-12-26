@@ -13,6 +13,7 @@ import {
 import { isEligibleVerifiedPlayerPick } from '../engine/performanceEvaluator';
 import {
   isAllowedKickoffTimeUtc3,
+  isMajorCardLeague,
   resolveActiveSlateDateUtc3,
 } from '../engine/dailyWindowAndCardRules';
 import { PlayerCardIcon, ScoreAssistIcon } from '../components/PitchIcons';
@@ -93,6 +94,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
         if (!isEligibleVerifiedPlayerPick(c)) return false;
         if (c.settlementStatus !== 'PENDING') return false;
         if (!isAllowedKickoffTimeUtc3(c.kickoffIso, activeSlateUtc3)) return false;
+        if (!isMajorCardLeague(c.competition)) return false;
         const koMs = Date.parse(c.kickoffIso);
         return !Number.isFinite(koMs) || koMs >= minKickoffMs;
       })
@@ -107,6 +109,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
         if (a.marketType === 'SHOTS_ON_TARGET_2_PLUS') return false;
         if (a.settlementStatus !== 'PENDING') return false;
         if (!isAllowedKickoffTimeUtc3(a.kickoffIso, activeSlateUtc3)) return false;
+        if (!isMajorCardLeague(a.competition)) return false;
         const koMs = Date.parse(a.kickoffIso);
         return !Number.isFinite(koMs) || koMs >= minKickoffMs;
       })
@@ -121,6 +124,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
         if (a.marketType !== 'SHOTS_ON_TARGET_2_PLUS') return false;
         if (a.settlementStatus !== 'PENDING') return false;
         if (!isAllowedKickoffTimeUtc3(a.kickoffIso, activeSlateUtc3)) return false;
+        if (!isMajorCardLeague(a.competition)) return false;
         const koMs = Date.parse(a.kickoffIso);
         return !Number.isFinite(koMs) || koMs >= minKickoffMs;
       })

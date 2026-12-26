@@ -24,8 +24,10 @@ import {
   Sparkles,
   Trash2,
   TrendingUp,
+  Unlock,
   Upload,
 } from 'lucide-react';
+import { isEligibleChatModelRecord } from '../engine/providerHelpers';
 import type { User } from 'firebase/auth';
 import type {
   AdminDashboardPayload,
@@ -2659,15 +2661,47 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                           {prov.providerOptions.conversationIdHeaderName || 'UUID Header'}
                         </span>
                       )}
-                      {prov.userLockedModels && (
-                        <span
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold text-amber-400"
-                          title="Auto-bootstrap will not overwrite your selected models for this provider."
-                        >
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={async () => {
+                          const nextLocked = !prov.userLockedModels;
+                          setBusyAction(`lock_${prov.id}`);
+                          try {
+                            const res = await saveProviderConfigApi(prov.id, {
+                              userLockedModels: nextLocked,
+                              testAfterSave: false,
+                            });
+                            syncFromPayload(res);
+                            void autoBackupEncryptedVault();
+                            setBanner(
+                              nextLocked
+                                ? `${prov.name}: locked selected models (auto-bootstrap will not overwrite them).`
+                                : `${prov.name}: unlocked model pool for auto-discovery.`
+                            );
+                          } catch (err: unknown) {
+                            showError(err, `Failed to update lock for ${prov.name}`);
+                          } finally {
+                            setBusyAction(null);
+                          }
+                        }}
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold cursor-pointer disabled:opacity-50 ${
+                          prov.userLockedModels ? 'text-amber-400' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
+                        style={{ background: 'var(--card-bg)' }}
+                        title={
+                          prov.userLockedModels
+                            ? 'Models locked by owner (click to unlock)'
+                            : 'Click to lock selected models against auto-discovery changes'
+                        }
+                      >
+                        {prov.userLockedModels ? (
                           <Lock className="w-2.5 h-2.5" />
-                          Owner Locked
-                        </span>
-                      )}
+                        ) : (
+                          <Unlock className="w-2.5 h-2.5" />
+                        )}
+                        {prov.userLockedModels ? 'Owner Locked' : 'Lock Pool'}
+                      </button>
                       {prov.providerOptions?.enableThinking === false && (
                         <span className="px-1.5 py-0.5 rounded-md text-[10px] font-mono-num text-[var(--text-muted)]">
                           Thinking Off
@@ -3203,7 +3237,12 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                 const res = await autoSpreadAgentsApi();
                 syncFromPayload(res);
                 void autoBackupEncryptedVault();
-                setBanner('Distributed selected pool models and fallbacks across all 15 roles.');
+                const sr = res.autoSpreadResult;
+                setBanner(
+                  sr
+                    ? `Updated ${sr.updatedCount} unlocked role(s); preserved ${sr.skippedLockedCount} owner-locked role(s).`
+                    : 'Distributed selected eligible chat models across unlocked roles.'
+                );
               } catch (err: unknown) {
                 showError(err, 'Failed to distribute pool models');
               } finally {
@@ -3234,23 +3273,43 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                   <td className="py-2.5 pr-3 font-bold text-[var(--text-primary)] whitespace-nowrap">
                     <div className="flex items-center gap-1.5">
                       <span>{agent.name}</span>
-                      {agent.assignmentLockedByOwner && (
-                        <button
-                          type="button"
-                          title="Locked by owner (click to allow auto-assign again)"
-                          onClick={async () => {
-                            try {
-                              const res = await updateAgentAssignmentApi(agent.id, { unlock: true });
-                              syncFromPayload(res);
-                            } catch (err: unknown) {
-                              showError(err, `Failed to unlock ${agent.name}`);
-                            }
-                          }}
-                          className="inline-flex items-center gap-0.5 text-[10px] font-bold text-amber-400 cursor-pointer"
-                        >
-                          <Lock className="w-2.5 h-2.5" />
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        title={
+                          agent.assignmentLockedByOwner
+                            ? 'Locked by owner (click to allow auto-assign again)'
+                            : 'Click to lock this agent assignment'
+                        }
+                        onClick={async () => {
+                          try {
+                            const nextLock = !agent.assignmentLockedByOwner;
+                            const res = await updateAgentAssignmentApi(
+                              agent.id,
+                              nextLock ? { lock: true } : { unlock: true }
+                            );
+                            syncFromPayload(res);
+                            void autoBackupEncryptedVault();
+                            setBanner(
+                              nextLock
+                                ? `${agent.name}: locked assignment.`
+                                : `${agent.name}: unlocked assignment.`
+                            );
+                          } catch (err: unknown) {
+                            showError(err, `Failed to update lock for ${agent.name}`);
+                          }
+                        }}
+                        className={`inline-flex items-center gap-0.5 text-[10px] font-bold cursor-pointer ${
+                          agent.assignmentLockedByOwner
+                            ? 'text-amber-400'
+                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {agent.assignmentLockedByOwner ? (
+                          <Lock className="w-3 h-3" />
+                        ) : (
+                          <Unlock className="w-3 h-3" />
+                        )}
+                      </button>
                     </div>
                   </td>
                   <td className="py-2.5 pr-3 text-[var(--text-muted)] max-w-xs">
@@ -3273,11 +3332,14 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                       className="px-2.5 py-1.5 rounded-lg text-xs text-[var(--text-primary)] max-w-[200px]"
                       style={{ background: 'var(--surface-subtle)' }}
                     >
-                      {(adminData?.models ?? []).map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.providerName}: {m.displayName}
-                        </option>
-                      ))}
+                      {(adminData?.models ?? [])
+                        .filter((m) => isEligibleChatModelRecord(m) || m.id === agent.assignedModelId)
+                        .map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.providerName}: {m.displayName}
+                            {!isEligibleChatModelRecord(m) ? ' (non-chat)' : ''}
+                          </option>
+                        ))}
                     </select>
                   </td>
                   <td className="py-2.5 pr-3">
@@ -3297,11 +3359,14 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                       className="px-2.5 py-1.5 rounded-lg text-xs text-[var(--text-primary)] max-w-[200px]"
                       style={{ background: 'var(--surface-subtle)' }}
                     >
-                      {(adminData?.models ?? []).map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.providerName}: {m.displayName}
-                        </option>
-                      ))}
+                      {(adminData?.models ?? [])
+                        .filter((m) => isEligibleChatModelRecord(m) || m.id === agent.fallbackModelId)
+                        .map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.providerName}: {m.displayName}
+                            {!isEligibleChatModelRecord(m) ? ' (non-chat)' : ''}
+                          </option>
+                        ))}
                     </select>
                   </td>
                   <td className="py-2.5 text-right">

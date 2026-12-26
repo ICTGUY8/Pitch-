@@ -61,13 +61,147 @@ const OP_SLUG_RE = /^[a-z0-9][a-z0-9_.-]{0,63}$/i;
 const PARAM_KEY_RE = /^[a-zA-Z0-9_.-]{1,48}$/;
 const UNSAFE_PARAM_VAL_RE = /[\r\n\0`$;|&<>]/;
 
+export const DEFAULT_API_ANYTHING_RULES: ApiAnythingRule[] = [
+  {
+    id: '365scores_gamesByDay',
+    site: '365scores',
+    operation: 'gamesByDay',
+    allowedParams: ['sport', 'from', 'to', 'majorOnly', 'timezone'],
+    cacheMinutes: 30,
+    label: '365Scores Daily Fixtures',
+    origin: 'AUTO_AGENT',
+    purpose: 'football fixtures scores schedule',
+    paused: false,
+    hitCount: 0,
+    lastUsedAt: null,
+  },
+  {
+    id: '365scores_standings',
+    site: '365scores',
+    operation: 'standings',
+    allowedParams: ['competitionId'],
+    cacheMinutes: 180,
+    label: '365Scores League Standings',
+    origin: 'AUTO_AGENT',
+    purpose: 'football league standings table stats',
+    paused: false,
+    hitCount: 0,
+    lastUsedAt: null,
+  },
+  {
+    id: '365scores_getGame',
+    site: '365scores',
+    operation: 'getGame',
+    allowedParams: ['gameId', 'timezone'],
+    cacheMinutes: 20,
+    label: '365Scores Match Center',
+    origin: 'AUTO_AGENT',
+    purpose: 'football match lineups referee details',
+    paused: false,
+    hitCount: 0,
+    lastUsedAt: null,
+  },
+  {
+    id: '365scores_gameStats',
+    site: '365scores',
+    operation: 'gameStats',
+    allowedParams: ['gameId'],
+    cacheMinutes: 30,
+    label: '365Scores Match Stats',
+    origin: 'AUTO_AGENT',
+    purpose: 'football match stats shots cards',
+    paused: false,
+    hitCount: 0,
+    lastUsedAt: null,
+  },
+  {
+    id: '365scores_headToHead',
+    site: '365scores',
+    operation: 'headToHead',
+    allowedParams: ['gameId', 'timezone'],
+    cacheMinutes: 240,
+    label: '365Scores Head-to-Head',
+    origin: 'AUTO_AGENT',
+    purpose: 'football head to head h2h history',
+    paused: false,
+    hitCount: 0,
+    lastUsedAt: null,
+  },
+  {
+    id: '365scores_teamResults',
+    site: '365scores',
+    operation: 'teamResults',
+    allowedParams: ['teamId', 'timezone'],
+    cacheMinutes: 120,
+    label: '365Scores Team Recent Results',
+    origin: 'AUTO_AGENT',
+    purpose: 'football team form recent results',
+    paused: false,
+    hitCount: 0,
+    lastUsedAt: null,
+  },
+  {
+    id: '365scores_teamFixtures',
+    site: '365scores',
+    operation: 'teamFixtures',
+    allowedParams: ['teamId', 'timezone'],
+    cacheMinutes: 120,
+    label: '365Scores Team Fixtures',
+    origin: 'AUTO_AGENT',
+    purpose: 'football team upcoming fixtures schedule',
+    paused: false,
+    hitCount: 0,
+    lastUsedAt: null,
+  },
+  {
+    id: '365scores_search',
+    site: '365scores',
+    operation: 'search',
+    allowedParams: ['q'],
+    cacheMinutes: 240,
+    label: '365Scores Entity Search',
+    origin: 'AUTO_AGENT',
+    purpose: 'football team crest player search',
+    paused: false,
+    hitCount: 0,
+    lastUsedAt: null,
+  },
+];
+
+export function ensureDefaultApiAnythingRules(config: ApiAnythingConfig): {
+  config: ApiAnythingConfig;
+  addedCount: number;
+} {
+  const existingKeys = new Set(
+    config.rules.map((r) => `${r.site.toLowerCase()}:${r.operation.toLowerCase()}`)
+  );
+  const additions: ApiAnythingRule[] = [];
+  for (const defRule of DEFAULT_API_ANYTHING_RULES) {
+    const key = `${defRule.site.toLowerCase()}:${defRule.operation.toLowerCase()}`;
+    if (!existingKeys.has(key)) {
+      additions.push({ ...defRule, allowedParams: [...defRule.allowedParams] });
+      existingKeys.add(key);
+    }
+  }
+  if (additions.length === 0) {
+    return { config, addedCount: 0 };
+  }
+  return {
+    config: {
+      ...config,
+      rules: [...config.rules, ...additions].slice(0, 40),
+    },
+    addedCount: additions.length,
+  };
+}
+
 export function buildDefaultApiAnythingConfig(): ApiAnythingConfig {
   return {
     enabled: true,
     autoDiscover: true,
     autoLearn: false,
     maxCallsPerRun: 12,
-    rules: [],
+    rules: DEFAULT_API_ANYTHING_RULES.map((r) => ({ ...r, allowedParams: [...r.allowedParams] })),
     recentActivity: [],
     lastStatus: 'IDLE',
     lastMessage: null,
@@ -684,15 +818,45 @@ export function summarizeApiAnythingOutput(rawText: string, maxChars = 260): str
   const trimmed = String(rawText || '').trim();
   if (!trimmed) return '';
   const env = parseApiAnythingJsonEnvelope(trimmed);
-  if (env.parsed) {
-    if (Array.isArray(env.parsed)) {
-      return env.parsed
-        .slice(0, 3)
-        .map((item) => (typeof item === 'string' ? item : JSON.stringify(item)))
-        .join(' | ')
-        .slice(0, maxChars);
+  if (env.parsed && typeof env.parsed === 'object' && !Array.isArray(env.parsed)) {
+    const obj = env.parsed as Record<string, unknown>;
+    const payload = obj.data;
+    if (Array.isArray(payload)) {
+      if (payload.length === 0) return '';
+      const lines = payload.slice(0, 3).map((item) => {
+        if (typeof item === 'string') return item;
+        if (!item || typeof item !== 'object') return String(item ?? '');
+        const r = item as Record<string, unknown>;
+        const home = typeof r.homeTeam === 'string' ? r.homeTeam : (r.homeTeam as Record<string, unknown> | undefined)?.name;
+        const away = typeof r.awayTeam === 'string' ? r.awayTeam : (r.awayTeam as Record<string, unknown> | undefined)?.name;
+        const comp = typeof r.competition === 'string' ? r.competition : '';
+        if (home && away) {
+          return `${String(home)} vs ${String(away)}${comp ? ` (${comp})` : ''}`;
+        }
+        const name = r.name ?? r.title ?? r.playerName ?? '';
+        return name ? String(name) : '';
+      }).filter(Boolean);
+      return lines.join(' · ').slice(0, maxChars);
     }
-    return JSON.stringify(env.parsed).slice(0, maxChars);
+    if (payload && typeof payload === 'object') {
+      const p = payload as Record<string, unknown>;
+      const home = typeof p.homeTeam === 'string' ? p.homeTeam : (p.homeTeam as Record<string, unknown> | undefined)?.name;
+      const away = typeof p.awayTeam === 'string' ? p.awayTeam : (p.awayTeam as Record<string, unknown> | undefined)?.name;
+      if (home && away) {
+        const comp = typeof p.competition === 'string' ? ` (${p.competition})` : '';
+        return `${String(home)} vs ${String(away)}${comp}`.slice(0, maxChars);
+      }
+    }
+    return '';
   }
+  if (Array.isArray(env.parsed)) {
+    return env.parsed
+      .slice(0, 3)
+      .map((item) => (typeof item === 'string' ? item : ''))
+      .filter(Boolean)
+      .join(' · ')
+      .slice(0, maxChars);
+  }
+  if (/^\s*[{[]/.test(trimmed)) return '';
   return trimmed.replace(/\s+/g, ' ').slice(0, maxChars);
 }

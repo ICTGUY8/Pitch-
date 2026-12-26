@@ -126,10 +126,11 @@ export interface BalancedCalibrationResult {
 export function computeBalancedThreshold(
   samples: Array<{ won: boolean; prob: number; kickoffIso: string }>,
   currentThreshold: number,
-  options?: { minFloor?: number; autoCeiling?: number }
+  options?: { minFloor?: number; autoCeiling?: number; clampToAutoCeiling?: boolean }
 ): BalancedCalibrationResult {
   const minFloor = options?.minFloor ?? 0.50;
-  const autoCeiling = options?.autoCeiling ?? 0.70;
+  const autoCeiling = options?.autoCeiling ?? 0.58;
+  const clampToAutoCeiling = options?.clampToAutoCeiling === true;
   const valid = samples
     .filter((s) => Number.isFinite(s.prob) && s.prob > 0)
     .sort((a, b) => (b.kickoffIso || '').localeCompare(a.kickoffIso || ''))
@@ -151,20 +152,28 @@ export function computeBalancedThreshold(
   }
 
   if (total < 4) {
+    const clampedShort = clampToAutoCeiling
+      ? Math.min(autoCeiling, Math.max(minFloor, currentThreshold))
+      : currentThreshold;
     return {
-      nextThreshold: currentThreshold,
+      nextThreshold: clampedShort,
       winningCount: wins.length,
       losingCount: losses.length,
       hitRate: Number(hitRate.toFixed(4)),
       winningAvgProb,
       recentLosingStreak,
-      changed: false,
-      rationale: `Insufficient sample (${total}/4 settled picks) for auto-calibration.`,
+      changed: Math.abs(clampedShort - currentThreshold) >= 0.01,
+      rationale:
+        clampedShort < currentThreshold
+          ? `Clamped threshold back to ${(clampedShort * 100).toFixed(0)}% auto-tune ceiling (${total}/4 settled picks).`
+          : `Insufficient sample (${total}/4 settled picks) for auto-calibration.`,
     };
   }
 
   // Empirical baseline from recent settled outcomes (recency weighted)
-  let baseTarget = currentThreshold;
+  let baseTarget = clampToAutoCeiling
+    ? Math.min(autoCeiling, Math.max(minFloor, currentThreshold))
+    : currentThreshold;
   let rationale = '';
 
   const recentSlice = valid.slice(0, 12);
@@ -172,26 +181,27 @@ export function computeBalancedThreshold(
   const recentRate = recentWins / recentSlice.length;
 
   if (recentLosingStreak >= 3) {
-    const bump = Math.min(0.08, 0.02 + (recentLosingStreak - 2) * 0.015);
-    baseTarget = currentThreshold + bump;
-    rationale = `Raised +${Math.round(bump * 100)}% after ${recentLosingStreak} straight losses (${Math.round(hitRate * 100)}% hit rate).`;
+    const bump = Math.min(0.06, 0.02 + (recentLosingStreak - 2) * 0.01);
+    baseTarget = baseTarget + bump;
+    rationale = `Raised +${Math.round(bump * 100)}% after ${recentLosingStreak} straight losses (${Math.round(hitRate * 100)}% hit rate), capped at ${Math.round(autoCeiling * 100)}%.`;
   } else if (recentRate < 0.50 || hitRate < 0.50) {
     const severity = Math.max(0.50 - Math.min(recentRate, hitRate), 0.02);
-    const bump = Math.min(0.07, Math.max(0.02, severity * 0.25));
-    baseTarget = currentThreshold + bump;
-    rationale = `Raised +${Math.round(bump * 100)}% due to weak ${Math.round(hitRate * 100)}% hit rate (${wins.length}W-${losses.length}L).`;
+    const bump = Math.min(0.05, Math.max(0.02, severity * 0.25));
+    baseTarget = baseTarget + bump;
+    rationale = `Raised +${Math.round(bump * 100)}% due to weak ${Math.round(hitRate * 100)}% hit rate (${wins.length}W-${losses.length}L), capped at ${Math.round(autoCeiling * 100)}%.`;
   } else if (hitRate < 0.58) {
-    baseTarget = Math.max(currentThreshold, winningAvgProb + 0.015);
-    rationale = `Tightened toward ${(baseTarget * 100).toFixed(0)}% on mixed ${Math.round(hitRate * 100)}% hit rate (${wins.length}W-${losses.length}L).`;
+    baseTarget = Math.max(baseTarget, winningAvgProb + 0.01);
+    rationale = `Tightened toward ${(Math.min(autoCeiling, baseTarget) * 100).toFixed(0)}% on mixed ${Math.round(hitRate * 100)}% hit rate (${wins.length}W-${losses.length}L).`;
   } else if (hitRate >= 0.65 && wins.length >= 6) {
     // Allow gradual relaxation toward winning mean, never below safe floor
-    baseTarget = Math.max(minFloor, (currentThreshold * 0.65) + (winningAvgProb * 0.35));
+    baseTarget = Math.max(minFloor, (baseTarget * 0.65) + (winningAvgProb * 0.35));
     rationale = `Calibrated from strong ${Math.round(hitRate * 100)}% hit rate (${wins.length}W-${losses.length}L, winning avg ${(winningAvgProb * 100).toFixed(1)}%).`;
   } else {
-    rationale = `Held steady at ${(currentThreshold * 100).toFixed(0)}% (${wins.length}W-${losses.length}L, ${Math.round(hitRate * 100)}% hit rate).`;
+    rationale = `Held steady at ${(baseTarget * 100).toFixed(0)}% (${wins.length}W-${losses.length}L, ${Math.round(hitRate * 100)}% hit rate).`;
   }
 
-  const effectiveCeiling = currentThreshold > autoCeiling ? currentThreshold : autoCeiling;
+  const effectiveCeiling =
+    !clampToAutoCeiling && currentThreshold > autoCeiling ? currentThreshold : autoCeiling;
   const rounded = Math.round(baseTarget * 100) / 100;
   const nextThreshold = Math.min(effectiveCeiling, Math.max(minFloor, rounded));
   const changed = Math.abs(nextThreshold - currentThreshold) >= 0.01;
@@ -224,6 +234,16 @@ function xgBandLabel(xg: number): string {
   return '4.0+';
 }
 
+function criticBandLabel(passes: number | undefined, total = 10): string {
+  const p = Number(passes);
+  if (!Number.isFinite(p) || p <= 0) return 'UNKNOWN';
+  const ratio = total > 0 ? p / total : p / 10;
+  if (ratio >= 0.9) return '9-10/10';
+  if (ratio >= 0.8) return '8/10';
+  if (ratio >= 0.7) return '7/10';
+  return '<7/10';
+}
+
 function tallyBuckets(
   rows: Array<{ key: string; won: boolean }>
 ): PostMortemBucketStat[] {
@@ -251,8 +271,69 @@ function tallyBuckets(
 }
 
 /**
+ * Generates crisp, quantitative diagnostic lessons from settled telemetry when an LLM
+ * is rate-limited or unavailable — avoiding generic boilerplate strings.
+ */
+export function buildDiagnosticPostMortemLesson(input: {
+  marketLabel: string;
+  competition: string;
+  won: boolean;
+  modelProb?: number;
+  decimalOdds?: number;
+  expectedTotalGoals?: number;
+  actualTotalGoals?: number | null;
+  criticPasses?: number;
+  criticCount?: number;
+  statsBasis?: string;
+  playerName?: string;
+  position?: string;
+  actualStat?: string;
+}): string {
+  const probPct = Number.isFinite(input.modelProb) ? `${((input.modelProb as number) * 100).toFixed(1)}%` : null;
+  const impliedPct =
+    Number.isFinite(input.decimalOdds) && (input.decimalOdds as number) > 1
+      ? `${((1 / (input.decimalOdds as number)) * 100).toFixed(1)}%`
+      : null;
+  const critics =
+    Number.isFinite(input.criticPasses) && Number.isFinite(input.criticCount)
+      ? `${input.criticPasses}/${input.criticCount} critics`
+      : null;
+  const basisTag = input.statsBasis && input.statsBasis !== 'UNKNOWN' ? `basis=${input.statsBasis}` : null;
+
+  if (input.playerName) {
+    const parts = [
+      input.position || null,
+      probPct ? `prob ${probPct}` : null,
+      critics,
+      input.actualStat || null,
+    ].filter(Boolean);
+    return input.won
+      ? `Validated ${input.marketLabel} WIN profile in ${input.competition} (${parts.join(', ')}): repeat verified starter + matchup alignment.`
+      : `Flagged ${input.marketLabel} LOSS miss in ${input.competition} (${parts.join(', ')}): tighten role/matchup check before republishing similar profiles.`;
+  }
+
+  const xgGap =
+    Number.isFinite(input.expectedTotalGoals) && typeof input.actualTotalGoals === 'number'
+      ? `xG ${(input.expectedTotalGoals as number).toFixed(2)} vs FT ${input.actualTotalGoals}`
+      : Number.isFinite(input.expectedTotalGoals)
+        ? `xG ${(input.expectedTotalGoals as number).toFixed(2)}`
+        : null;
+  const oddsTag =
+    probPct && impliedPct
+      ? `model ${probPct} vs implied ${impliedPct} @ ${(input.decimalOdds as number).toFixed(2)}`
+      : probPct
+        ? `model ${probPct}`
+        : null;
+  const diag = [xgGap, oddsTag, critics, basisTag].filter(Boolean).join(', ');
+  return input.won
+    ? `Repeat ${input.marketLabel} WIN structure in ${input.competition} (${diag}).`
+    : `Audit ${input.marketLabel} LOSS gap in ${input.competition} (${diag}): penalize similar odds/basis variance.`;
+}
+
+/**
  * Builds structured win/loss memory across competitions, markets, odds bands,
- * stats bases, pricing sources, and xG bands — plus enforceable blocking/penalty rules.
+ * stats bases, pricing sources, xG bands, critic bands, and player competitions —
+ * plus enforceable blocking/penalty rules and dynamic critic minimum upgrade.
  */
 export function computePostMortemMemoryStats(
   predictions: MatchPrediction[],
@@ -266,6 +347,20 @@ export function computePostMortemMemoryStats(
       p.publishedBeforeKickoff !== false &&
       (p.settlementStatus === 'WON' || p.settlementStatus === 'LOST')
   );
+  const settledCards = cardPredictions.filter(
+    (c) =>
+      c.verificationStatus === 'VERIFIED' &&
+      c.publishedBeforeKickoff !== false &&
+      c.lineupStatus !== 'SUPERSEDED' &&
+      (c.settlementStatus === 'WON' || c.settlementStatus === 'LOST')
+  );
+  const settledAttackers = attackerPredictions.filter(
+    (a) =>
+      a.verificationStatus === 'VERIFIED' &&
+      a.publishedBeforeKickoff !== false &&
+      a.lineupStatus !== 'SUPERSEDED' &&
+      (a.settlementStatus === 'WON' || a.settlementStatus === 'LOST')
+  );
 
   const byCompetition = tallyBuckets(
     settledGoals.map((p) => ({ key: p.competition || 'Unknown', won: p.settlementStatus === 'WON' }))
@@ -273,30 +368,14 @@ export function computePostMortemMemoryStats(
 
   const marketRows: Array<{ key: string; won: boolean }> = [
     ...settledGoals.map((p) => ({ key: p.market, won: p.settlementStatus === 'WON' })),
-    ...cardPredictions
-      .filter(
-        (c) =>
-          c.verificationStatus === 'VERIFIED' &&
-          c.publishedBeforeKickoff !== false &&
-          c.lineupStatus !== 'SUPERSEDED' &&
-          (c.settlementStatus === 'WON' || c.settlementStatus === 'LOST')
-      )
-      .map((c) => ({ key: 'PLAYER_CARD', won: c.settlementStatus === 'WON' })),
-    ...attackerPredictions
-      .filter(
-        (a) =>
-          a.verificationStatus === 'VERIFIED' &&
-          a.publishedBeforeKickoff !== false &&
-          a.lineupStatus !== 'SUPERSEDED' &&
-          (a.settlementStatus === 'WON' || a.settlementStatus === 'LOST')
-      )
-      .map((a) => ({
-        key:
-          a.marketType === 'SHOTS_ON_TARGET_2_PLUS'
-            ? 'SHOTS_ON_TARGET_2_PLUS'
-            : 'SCORE_OR_ASSIST',
-        won: a.settlementStatus === 'WON',
-      })),
+    ...settledCards.map((c) => ({ key: 'PLAYER_CARD', won: c.settlementStatus === 'WON' })),
+    ...settledAttackers.map((a) => ({
+      key:
+        a.marketType === 'SHOTS_ON_TARGET_2_PLUS'
+          ? 'SHOTS_ON_TARGET_2_PLUS'
+          : 'SCORE_OR_ASSIST',
+      won: a.settlementStatus === 'WON',
+    })),
   ];
 
   const byMarket = tallyBuckets(marketRows);
@@ -315,6 +394,16 @@ export function computePostMortemMemoryStats(
   const byXgBand = tallyBuckets(
     settledGoals.map((p) => ({ key: xgBandLabel(p.expectedTotalGoals), won: p.settlementStatus === 'WON' }))
   );
+  const byCriticBand = tallyBuckets(
+    settledGoals.map((p) => ({
+      key: criticBandLabel(p.criticPasses, p.criticCount ?? 10),
+      won: p.settlementStatus === 'WON',
+    }))
+  );
+  const byPlayerCompetition = tallyBuckets([
+    ...settledCards.map((c) => ({ key: c.competition || 'Unknown', won: c.settlementStatus === 'WON' })),
+    ...settledAttackers.map((a) => ({ key: a.competition || 'Unknown', won: a.settlementStatus === 'WON' })),
+  ]).slice(0, 30);
 
   // Derive enforceable penalty & hard-block rules from real historical losses
   const activeRules: PostMortemRiskRule[] = [];
@@ -389,6 +478,60 @@ export function computePostMortemMemoryStats(
     }
   }
 
+  for (const b of byXgBand) {
+    if (b.total >= 5 && b.hitRate < 0.45 && b.key !== 'UNKNOWN') {
+      activeRules.push({
+        id: `rule_pen_xg_${b.key.replace(/[^a-z0-9]+/gi, '_')}`,
+        scope: 'XG_BAND',
+        targetKey: b.key,
+        action: 'PENALIZE',
+        hitRate: b.hitRate,
+        sampleSize: b.total,
+        probPenalty: 0.035,
+        reason: `xG band ${b.key} trailing (${b.wins}W-${b.losses}L, ${Math.round(b.hitRate * 100)}%).`,
+      });
+    }
+  }
+
+  const playerActiveRules: PostMortemRiskRule[] = [];
+  for (const b of byPlayerCompetition) {
+    if (b.total >= 6 && b.hitRate <= 0.35) {
+      playerActiveRules.push({
+        id: `rule_player_block_${b.key.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`,
+        scope: 'PLAYER_COMPETITION',
+        targetKey: b.key,
+        action: 'BLOCK',
+        hitRate: b.hitRate,
+        sampleSize: b.total,
+        probPenalty: 0.1,
+        reason: `Blocked player market in ${b.key}: ${b.wins}W-${b.losses}L (${Math.round(b.hitRate * 100)}%).`,
+      });
+    } else if (b.total >= 4 && b.hitRate < 0.45) {
+      playerActiveRules.push({
+        id: `rule_player_pen_${b.key.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`,
+        scope: 'PLAYER_COMPETITION',
+        targetKey: b.key,
+        action: 'PENALIZE',
+        hitRate: b.hitRate,
+        sampleSize: b.total,
+        probPenalty: 0.045,
+        reason: `Penalized player market in ${b.key}: ${b.wins}W-${b.losses}L (${Math.round(b.hitRate * 100)}%).`,
+      });
+    }
+  }
+
+  // Self-upgrade minimum critic bar from 7/10 to 8/10 when 7/10 picks clearly underperform higher-conviction picks
+  const c7 = byCriticBand.find((b) => b.key === '7/10');
+  const c8 = byCriticBand.find((b) => b.key === '8/10');
+  const c9 = byCriticBand.find((b) => b.key === '9-10/10');
+  const highWins = (c8?.wins ?? 0) + (c9?.wins ?? 0);
+  const highTotal = (c8?.total ?? 0) + (c9?.total ?? 0);
+  const highRate = highTotal > 0 ? highWins / highTotal : 0;
+  const recommendedMinCriticPasses =
+    c7 && c7.total >= 6 && c7.hitRate < 0.45 && highTotal >= 6 && highRate > c7.hitRate + 0.08
+      ? 8
+      : 7;
+
   return {
     byCompetition,
     byMarket,
@@ -396,6 +539,10 @@ export function computePostMortemMemoryStats(
     byStatsBasis,
     byPricingSource,
     byXgBand,
+    byCriticBand,
+    byPlayerCompetition,
+    playerActiveRules: playerActiveRules.slice(0, 15),
+    recommendedMinCriticPasses,
     activeRules: activeRules.slice(0, 25),
     updatedAt: new Date().toISOString(),
   };
@@ -424,6 +571,7 @@ export function evaluatePostMortemRiskGate(
   const pricingKey = cand.hasLiveBookmakerOdds ? 'LIVE_BOOKMAKER' : 'FAIR_MODEL_ONLY';
   const oddsKey = oddsBandLabel(cand.decimalOdds);
   const basisKey = cand.statsBasis || 'UNKNOWN';
+  const xgKey = xgBandLabel(cand.expectedTotalGoals);
 
   // Baseline quality guard on model-only minor-league extreme-xG outliers
   if (!cand.hasLiveBookmakerOdds && tier >= 4) {
@@ -441,7 +589,8 @@ export function evaluatePostMortemRiskGate(
       (r.scope === 'COMPETITION' && r.targetKey.toLowerCase() === (cand.competition || '').toLowerCase()) ||
       (r.scope === 'PRICING_SOURCE' && r.targetKey === pricingKey) ||
       (r.scope === 'STATS_BASIS' && r.targetKey === basisKey) ||
-      (r.scope === 'ODDS_BAND' && r.targetKey === oddsKey);
+      (r.scope === 'ODDS_BAND' && r.targetKey === oddsKey) ||
+      (r.scope === 'XG_BAND' && r.targetKey === xgKey);
     if (!matched) continue;
     matchedReasons.push(r.reason);
     if (r.action === 'BLOCK') {
@@ -454,6 +603,37 @@ export function evaluatePostMortemRiskGate(
   // Cap cumulative soft penalty so signals stay sane while genuinely filtering weak plays
   totalPenalty = Math.min(0.18, totalPenalty);
   const effectiveProbability = Math.max(0, Number((cand.selectedProbability - totalPenalty).toFixed(4)));
+  return {
+    hardBlocked,
+    totalPenalty: Number(totalPenalty.toFixed(4)),
+    effectiveProbability,
+    matchedReasons,
+  };
+}
+
+/**
+ * Deterministic Post-Mortem risk gate for Player Markets (Cards, Score/Assist, 2+ SoT).
+ */
+export function evaluatePlayerPostMortemRiskGate(
+  competition: string,
+  baseProbability: number,
+  memory: PostMortemStructuredMemory | undefined | null
+): RiskGateEvaluation {
+  const matchedReasons: string[] = [];
+  let totalPenalty = 0;
+  let hardBlocked = false;
+  const compLower = String(competition || '').toLowerCase();
+
+  for (const r of memory?.playerActiveRules ?? []) {
+    if (r.scope === 'PLAYER_COMPETITION' && r.targetKey.toLowerCase() === compLower) {
+      matchedReasons.push(r.reason);
+      if (r.action === 'BLOCK') hardBlocked = true;
+      else totalPenalty += r.probPenalty;
+    }
+  }
+
+  totalPenalty = Math.min(0.14, totalPenalty);
+  const effectiveProbability = Math.max(0, Number((baseProbability - totalPenalty).toFixed(4)));
   return {
     hardBlocked,
     totalPenalty: Number(totalPenalty.toFixed(4)),

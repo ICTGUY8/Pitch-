@@ -95,6 +95,14 @@ describe('coordinatorEngine', () => {
     assert.equal(classifyCompetitionTier('UEFA Champions League').tier, 1);
     assert.equal(classifyCompetitionTier('La Liga').tier, 1);
     assert.equal(classifyCompetitionTier('Premier League Egypt').tier, 4);
+    assert.equal(classifyCompetitionTier('ALGERIA: Ligue 1').tier, 4);
+    assert.equal(classifyCompetitionTier('MAURITANIA: Ligue 1').tier, 4);
+    assert.equal(classifyCompetitionTier('DR CONGO: Ligue 1').tier, 4);
+    assert.equal(classifyCompetitionTier('BENIN: Ligue 1').tier, 4);
+    assert.equal(classifyCompetitionTier('SENEGAL: Ligue 1').tier, 4);
+    assert.equal(classifyCompetitionTier('SIERRA LEONE: Premier League').tier, 4);
+    assert.equal(classifyCompetitionTier('ENGLAND: Premier League').tier, 1);
+    assert.equal(classifyCompetitionTier('FRANCE: Ligue 1').tier, 1);
     assert.equal(classifyCompetitionTier('Eredivisie').tier, 2);
     assert.equal(classifyCompetitionTier('2. Bundesliga').tier, 2);
     assert.equal(classifyCompetitionTier('FA Cup', 'Cup').tier, 3);
@@ -109,8 +117,9 @@ describe('coordinatorEngine', () => {
   it('buckets fixtures into UTC+3 kickoff windows accurately', () => {
     const today = '2026-12-23';
     assert.equal(classifyKickoffWindow('2026-12-23T06:00:00Z', today), 'EARLY'); // 09:00 UTC+3
-    assert.equal(classifyKickoffWindow('2026-12-23T09:30:00Z', today), 'EARLY'); // 12:30 UTC+3 (<13:00 excluded)
-    assert.equal(classifyKickoffWindow('2026-12-23T10:00:00Z', today), 'MIDDAY'); // 13:00 UTC+3
+    assert.equal(classifyKickoffWindow('2026-12-23T09:30:00Z', today), 'EARLY'); // 12:30 UTC+3 (<14:00 excluded)
+    assert.equal(classifyKickoffWindow('2026-12-23T10:00:00Z', today), 'EARLY'); // 13:00 UTC+3 (<14:00 excluded)
+    assert.equal(classifyKickoffWindow('2026-12-23T11:00:00Z', today), 'MIDDAY'); // 14:00 UTC+3
     assert.equal(classifyKickoffWindow('2026-12-23T11:30:00Z', today), 'MIDDAY'); // 14:30 UTC+3
     assert.equal(classifyKickoffWindow('2026-12-23T16:00:00Z', today), 'PRIME'); // 19:00 UTC+3
     assert.equal(classifyKickoffWindow('2026-12-23T19:30:00Z', today), 'LATE'); // 22:30 UTC+3
@@ -120,8 +129,9 @@ describe('coordinatorEngine', () => {
 
   it('protects reserved player-market quota floors on the 100/day free tier', () => {
     const ledger = createApiFootballQuotaLedger(99);
-    assert.ok(ledger.standingsBudget > 0 && ledger.standingsBudget <= 20);
-    assert.ok(ledger.formFallbackBudget > 0 && ledger.formFallbackBudget <= 14);
+    assert.ok(ledger.standingsBudget > 0 && ledger.standingsBudget <= 3);
+    assert.ok(ledger.formFallbackBudget > 0 && ledger.formFallbackBudget <= 2);
+    assert.ok(ledger.crestBudget <= 1);
     assert.equal(ledger.playerLineupsFloor, 28);
     assert.equal(canSpendStandings(ledger, 28), false);
     assert.equal(canSpendFormFallback(ledger, 28), false);

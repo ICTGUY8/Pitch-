@@ -11,6 +11,7 @@ import {
   parseApiAnythingSearchOutput,
   sanitizeApiAnythingConfig,
   selectBestApiAnythingOperation,
+  summarizeApiAnythingOutput,
 } from './apiAnythingAdapter';
 
 test('parseApiAnythingSearchOutput parses v0.12.0 matches payload and ranks installed/bundled live sites first', () => {
@@ -165,11 +166,38 @@ test('buildSafePullArgs, buildSafeLearnArgs, and autoRegisterApiAnythingRule enf
   const privLearn = buildSafeLearnArgs('http://127.0.0.1:8080/internal');
   assert.equal(privLearn.ok, false);
 
-  const reg = autoRegisterApiAnythingRule(sanitizeApiAnythingConfig(undefined), {
+  const cfg = sanitizeApiAnythingConfig(undefined);
+  const existing = autoRegisterApiAnythingRule(cfg, {
     site: '365scores',
     operation: 'search',
     allowedParams: ['q:string (Search query)'],
   });
+  assert.equal(existing.added, false);
+  assert.deepEqual(existing.rule?.allowedParams, ['q']);
+
+  const reg = autoRegisterApiAnythingRule(cfg, {
+    site: 'fotmob',
+    operation: 'matchDetails',
+    allowedParams: ['matchId:string (Match identifier)'],
+  });
   assert.equal(reg.added, true);
-  assert.deepEqual(reg.rule?.allowedParams, ['q']);
+  assert.deepEqual(reg.rule?.allowedParams, ['matchId']);
 });
+
+test('summarizeApiAnythingOutput formats structured JSON payloads into readable text without raw JSON', () => {
+  const rawGames = JSON.stringify({
+    ok: true,
+    class: 'ok',
+    tier: 1,
+    data: [
+      { id: 4925256, competition: 'Premier League', homeTeam: 'Arsenal', awayTeam: 'Chelsea' },
+    ],
+  });
+  const out = summarizeApiAnythingOutput(rawGames);
+  assert.equal(out, 'Arsenal vs Chelsea (Premier League)');
+  assert.ok(!out.startsWith('{'));
+
+  const opaqueJson = JSON.stringify({ ok: true, class: 'ok', meta: { count: 0 } });
+  assert.equal(summarizeApiAnythingOutput(opaqueJson), '');
+});
+

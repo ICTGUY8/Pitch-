@@ -71,23 +71,35 @@ export function classifyCompetitionTier(
   }
 
   // Tier 1: Global Flagship Domestic & Top UEFA / FIFA Finals
+  const prefixMatch = n.match(/^([a-z\s]+):/);
+  const hasNonTop5Prefix = Boolean(
+    prefixMatch &&
+      !new Set(['england', 'spain', 'germany', 'italy', 'france', 'europe', 'uefa']).has(
+        prefixMatch[1].trim()
+      )
+  );
   const isNonFlagshipPremierLeague =
     /premier league/.test(n) &&
-    /(?:^|[\s:])(egypt|russia|ukraine|kazakhstan|azerbaijan|bosnia|armenia|kenya|uganda|ethiopia|nigeria|ghana|rwanda|tanzania|india|singapore|bahrain|jordan|kuwait|oman|lebanon|israel|malta|faroe|wales|northern ireland|scotland|south africa|burkina faso|bangladesh|zambia|zimbabwe|malawi|botswana|namibia|mozambique|algeria|tunisia|morocco|antigua|jamaica|ghana|libya|sudan|iraq|syria|yemen|pakistan|nepal|maldives|cambodia|myanmar|thailand|taiwan|canada|barbad|belize|bermuda|dominic|fiji|haiti|trinidad)\b/.test(
+    /(?:^|[\s:])(egypt|russia|ukraine|kazakhstan|azerbaijan|bosnia|armenia|kenya|uganda|ethiopia|nigeria|ghana|rwanda|tanzania|india|singapore|bahrain|jordan|kuwait|oman|lebanon|israel|malta|faroe|wales|northern ireland|scotland|south africa|burkina faso|bangladesh|zambia|zimbabwe|malawi|botswana|namibia|mozambique|algeria|tunisia|morocco|antigua|jamaica|libya|sudan|iraq|syria|yemen|pakistan|nepal|maldives|cambodia|myanmar|thailand|taiwan|canada|barbad|belize|bermuda|dominic|fiji|haiti|trinidad|iran|belarus|iceland|hong kong|sierra leone)\b/.test(
       n
     );
   const isLowerOrRegionalVariant =
-    /(2\. bundesliga|bundesliga 2|serie a brazil|brasileir|serie a women|premier league 2|premier league cup|austria.*bundesliga|bundesliga.*austria|serie a\s+ecuador|ligue 1\s+(?:algeria|tunisia|senegal|ivory|cameroon|congo|guinea|mali|morocco))/.test(
+    /(2\. bundesliga|bundesliga 2|serie a brazil|brasileir|serie a women|premier league 2|premier league cup|austria.*bundesliga|bundesliga.*austria|serie a\s+ecuador|ligue 1\s+(?:algeria|tunisia|senegal|ivory|cameroon|congo|guinea|mali|morocco|mauritania|benin))/.test(
       n
     );
 
-  if (
+  const isGlobalFlagshipCup =
+    /(uefa champions league|\bchampions league\b|uefa europa league|\beuropa league\b|world cup|european championship|\beuro\b|copa america|nations league)/.test(
+      n
+    ) && !/(afc|caf|concacaf|ofc|asia|africa|women|youth)/.test(n);
+
+  const isTop5DomesticLeague =
+    !hasNonTop5Prefix &&
     !isNonFlagshipPremierLeague &&
     !isLowerOrRegionalVariant &&
-    /(uefa champions league|\bchampions league\b|uefa europa league|\beuropa league\b|world cup|european championship|\beuro\b|copa america|nations league|\bpremier league\b|\bla liga\b|\blaliga\b|\bbundesliga\b|\bserie a\b|\bligue 1\b)/.test(
-      n
-    )
-  ) {
+    /(\bpremier league\b|\bla liga\b|\blaliga\b|\bbundesliga\b|\bserie a\b|\bligue 1\b)/.test(n);
+
+  if (isGlobalFlagshipCup || isTop5DomesticLeague) {
     return { tier: 1, priorityScore: 100, label: 'Tier 1 · Flagship' };
   }
 
@@ -127,30 +139,31 @@ export function classifyKickoffWindow(
   if (matchDate > todayUtc3) return 'HORIZON';
   const shifted = new Date(epochMs + UTC3_OFFSET_MS);
   const hour = shifted.getUTCHours();
-  if (hour < 13) return 'EARLY';
+  if (hour < 14) return 'EARLY';
   if (hour < 16) return 'MIDDAY';
   if (hour < 21) return 'PRIME';
   return 'LATE';
 }
 
 /**
- * Creates a strict 100/day Free-Tier API-Football quota ledger so standings,
- * form fallbacks, and crests NEVER starve official lineups, squads, or player markets.
+ * Creates a conservative API-Football quota ledger for silent low-cap trickle mode:
+ * api-anything and free public feeds do the heavy lifting while API-Football only
+ * fills small high-value gaps and never drains its daily cap.
  */
 export function createApiFootballQuotaLedger(remaining: number): ApiFootballQuotaLedger {
   const safeRem = Math.max(0, Math.floor(remaining));
-  const emergencyReserve = Math.min(6, safeRem);
-  // Protect dedicated floors for official XIs, referees, squads, and league leaders
+  // Always keep a generous emergency reserve (>= 20% of 100/day = 20 calls)
+  const emergencyReserve = Math.min(safeRem, Math.max(10, Math.min(24, Math.floor(safeRem * 0.25))));
   const playerLineupsFloor = Math.min(safeRem, Math.max(emergencyReserve, 28));
-  const squadLeadersFloor = Math.min(safeRem, Math.max(emergencyReserve, 12));
+  const squadLeadersFloor = Math.min(safeRem, Math.max(emergencyReserve, 18));
 
-  // Standings & form only spend ABOVE the protected player reserve floor
+  // Silent trickle caps per run: tiny spend above protected reserve floors
   const nonPlayerHeadroom = Math.max(0, safeRem - playerLineupsFloor);
-  const standingsBudget = Math.min(20, Math.floor(nonPlayerHeadroom * 0.6));
-  const formFallbackBudget = Math.min(14, Math.max(0, nonPlayerHeadroom - standingsBudget));
+  const standingsBudget = nonPlayerHeadroom >= 2 ? Math.min(3, Math.floor(nonPlayerHeadroom * 0.5)) : 0;
+  const formFallbackBudget = nonPlayerHeadroom >= 4 ? Math.min(2, nonPlayerHeadroom - standingsBudget) : 0;
 
-  // Crests only run if plenty of quota remains outside player reserves
-  const crestBudget = safeRem >= 46 ? Math.min(6, Math.max(0, safeRem - 40)) : 0;
+  // Crests only trickle 0-1 per run if ample quota remains
+  const crestBudget = safeRem >= 46 ? Math.min(1, Math.max(0, safeRem - 45)) : 0;
 
   return {
     startingRemaining: safeRem,
@@ -401,19 +414,7 @@ export function selectBalancedShortlist(
     return true;
   };
 
-  // Pass 1: Guarantee top picks inside each active Kickoff Window (13:00-23:59 UTC+3 first)
-  const windowOrder: KickoffWindow[] = ['MIDDAY', 'PRIME', 'LATE', 'EARLY', 'HORIZON'];
-  for (const win of windowOrder) {
-    let added = 0;
-    for (const c of ranked) {
-      if (added >= perWindowGuarantee) break;
-      const cw = c.kickoffWindow ?? 'PRIME';
-      if (cw !== win) continue;
-      if (trySelect(c, true)) added++;
-    }
-  }
-
-  // Pass 2: Ensure representation across active Competition Tiers (T1–T4)
+  // Pass 1: Prioritize major leagues (Tier 1 -> Tier 2 -> Tier 3 -> Tier 4) inside active 14:00-23:59 UTC+3 windows
   const tierOrder: CompetitionTier[] = [1, 2, 3, 4];
   for (const tier of tierOrder) {
     let added = 0;
@@ -421,6 +422,18 @@ export function selectBalancedShortlist(
       if (added >= perTierGuarantee) break;
       const ct = c.competitionTier ?? classifyCompetitionTier(c.competition).tier;
       if (ct !== tier) continue;
+      if (trySelect(c, true)) added++;
+    }
+  }
+
+  // Pass 2: Guarantee coverage across active Kickoff Windows (14:00-23:59 UTC+3 first)
+  const windowOrder: KickoffWindow[] = ['MIDDAY', 'PRIME', 'LATE', 'EARLY', 'HORIZON'];
+  for (const win of windowOrder) {
+    let added = 0;
+    for (const c of ranked) {
+      if (added >= perWindowGuarantee) break;
+      const cw = c.kickoffWindow ?? 'PRIME';
+      if (cw !== win) continue;
       if (trySelect(c, true)) added++;
     }
   }
@@ -483,7 +496,7 @@ export function selectBalancedPlayerFixtures(
     result.push(fx);
   }
 
-  // Spread non-shortlisted slots across active 13:00–23:59 UTC+3 kickoff windows first
+  // Spread non-shortlisted slots major-first across active 14:00–23:59 UTC+3 kickoff windows
   const windows: KickoffWindow[] = ['MIDDAY', 'PRIME', 'LATE', 'EARLY', 'HORIZON'];
   for (const win of windows) {
     let winAdded = 0;

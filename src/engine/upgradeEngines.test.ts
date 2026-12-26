@@ -2,16 +2,20 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { AiAgentConfig, AiModelRecord, MatchPrediction, ProviderConfig } from '../types/pitch';
 import {
+  buildDiagnosticPostMortemLesson,
   computeBalancedThreshold,
   computePostMortemMemoryStats,
   dedupePendingPredictionsByFixture,
+  evaluatePlayerPostMortemRiskGate,
   evaluatePostMortemRiskGate,
   selectBestGoalsMarketPerFixture,
 } from './postMortemEngine';
 import {
+  applyAutoSpreadRespectingLocks,
   buildCompatChatPayload,
   buildProviderAuthHeaders,
   extractDiscoveredModelList,
+  isEligibleChatModelRecord,
   isOpenRouterModelFree,
   normalizeProviderBaseUrl,
   resolveEffectiveBaseUrl,
@@ -140,6 +144,21 @@ describe('Balanced Win/Loss Post-Mortem Calibration & Risk Gates', () => {
     assert.ok(cal.nextThreshold <= 0.75 && cal.nextThreshold >= 0.5);
   });
 
+  it('clamps stuck legacy thresholds down to 58% when clampToAutoCeiling is enabled', () => {
+    const losses = Array.from({ length: 6 }, (_, i) => ({
+      won: false,
+      prob: 0.57,
+      kickoffIso: `2026-12-${String(24 - i).padStart(2, '0')}T12:00:00Z`,
+    }));
+    const cal = computeBalancedThreshold(losses, 0.7, {
+      minFloor: 0.5,
+      autoCeiling: 0.58,
+      clampToAutoCeiling: true,
+    });
+    assert.equal(cal.nextThreshold, 0.58);
+    assert.equal(cal.changed, true);
+  });
+
   it('creates BLOCK rules for repeat losing leagues and enforces penalty on minor fair-model picks', () => {
     const history: MatchPrediction[] = [
       ...Array.from({ length: 5 }, (_, i) =>
@@ -188,6 +207,67 @@ describe('Balanced Win/Loss Post-Mortem Calibration & Risk Gates', () => {
     assert.equal(minorFairEval.hardBlocked, false);
     assert.ok(minorFairEval.totalPenalty >= 0.07);
     assert.ok(minorFairEval.effectiveProbability < 0.78);
+  });
+
+  it('upgrades critic bar from 7 to 8 when 7/10 picks trail, enforces XG_BAND & player rules, and formats quantitative fallback lessons', () => {
+    const goals: MatchPrediction[] = [
+      ...Array.from({ length: 6 }, (_, i) =>
+        makePred({
+          id: `c7_${i}`,
+          fixtureId: `c7_fx_${i}`,
+          criticPasses: 7,
+          criticCount: 10,
+          expectedTotalGoals: 4.4,
+          settlementStatus: i === 0 ? 'WON' : 'LOST',
+        })
+      ),
+      ...Array.from({ length: 6 }, (_, i) =>
+        makePred({
+          id: `c9_${i}`,
+          fixtureId: `c9_fx_${i}`,
+          criticPasses: 9,
+          criticCount: 10,
+          expectedTotalGoals: 3.1,
+          settlementStatus: i < 5 ? 'WON' : 'LOST',
+        })
+      ),
+    ];
+    const cards = Array.from({ length: 6 }, (_, i) => ({
+      id: `pc_${i}`,
+      competition: 'Cold Booking League',
+      verificationStatus: 'VERIFIED' as const,
+      publishedBeforeKickoff: true,
+      lineupStatus: 'CONFIRMED' as const,
+      settlementStatus: i === 0 ? ('WON' as const) : ('LOST' as const),
+    })) as unknown as Parameters<typeof computePostMortemMemoryStats>[1];
+
+    const mem = computePostMortemMemoryStats(goals, cards, []);
+    assert.equal(mem.recommendedMinCriticPasses, 8);
+    assert.ok(mem.activeRules.some((r) => r.scope === 'XG_BAND' && r.targetKey === '4.0+'));
+    assert.ok(
+      mem.playerActiveRules?.some(
+        (r) => r.scope === 'PLAYER_COMPETITION' && r.targetKey === 'Cold Booking League' && r.action === 'BLOCK'
+      )
+    );
+
+    const playerGate = evaluatePlayerPostMortemRiskGate('Cold Booking League', 0.62, mem);
+    assert.equal(playerGate.hardBlocked, true);
+
+    const diag = buildDiagnosticPostMortemLesson({
+      marketLabel: 'Over 2.5 Goals',
+      competition: 'Premier League',
+      won: false,
+      modelProb: 0.64,
+      decimalOdds: 1.85,
+      expectedTotalGoals: 3.4,
+      actualTotalGoals: 1,
+      criticPasses: 7,
+      criticCount: 10,
+      statsBasis: 'LEAGUE_STANDINGS',
+    });
+    assert.match(diag, /xG 3\.40 vs FT 1/);
+    assert.match(diag, /7\/10 critics/);
+    assert.match(diag, /LEAGUE_STANDINGS/);
   });
 });
 
@@ -303,6 +383,87 @@ describe('Provider Helpers & Owner Lock Preservation', () => {
     assert.equal(shouldBootstrapRediscoverProvider({ ...lockedProvider, userLockedModels: false }, 1), false);
     assert.equal(shouldBootstrapRediscoverProvider({ ...lockedProvider, status: 'UNTESTED', userLockedModels: false }, 0), true);
   });
+
+  it('excludes transcription/FIM/OCR models and skips owner-locked agents during auto-spread', () => {
+    assert.equal(
+      isEligibleChatModelRecord({
+        available: true,
+        modelIdentifier: 'cohere-transcribe-03-2026',
+        displayName: 'cohere-transcribe-03-2026',
+      }),
+      false
+    );
+    assert.equal(
+      isEligibleChatModelRecord({
+        available: true,
+        modelIdentifier: 'mistral-code-fim-latest',
+        displayName: 'mistral-code-fim-latest',
+      }),
+      false
+    );
+    assert.equal(
+      isEligibleChatModelRecord({
+        available: true,
+        modelIdentifier: 'openai/gpt-oss-120b',
+        displayName: 'openai/gpt-oss-120b',
+      }),
+      true
+    );
+
+    const aLocked: AiAgentConfig = {
+      id: 'a1',
+      agentCode: 'AGENT_01',
+      name: 'Coordinator',
+      roleGroup: 'COORDINATOR',
+      roleDescription: 'Test',
+      assignedModelId: 'keep_me',
+      fallbackModelId: 'keep_fb',
+      assignmentLockedByOwner: true,
+      enabled: true,
+      createdAt: '',
+      updatedAt: '',
+    };
+    const aFree: AiAgentConfig = {
+      ...aLocked,
+      id: 'a2',
+      agentCode: 'AGENT_02',
+      name: 'Researcher',
+      assignmentLockedByOwner: false,
+    };
+    const pool: AiModelRecord[] = [
+      {
+        id: 'm1',
+        providerId: 'p1',
+        providerName: 'Groq',
+        modelIdentifier: 'llama-3.3-70b',
+        displayName: 'Llama 3.3',
+        available: true,
+        selectedForPool: true,
+        latencyMs: 100,
+        createdAt: '',
+        updatedAt: '',
+      },
+      {
+        id: 'm2',
+        providerId: 'p1',
+        providerName: 'Groq',
+        modelIdentifier: 'qwen-3',
+        displayName: 'Qwen 3',
+        available: true,
+        selectedForPool: true,
+        latencyMs: 120,
+        createdAt: '',
+        updatedAt: '',
+      },
+    ];
+    const spread = applyAutoSpreadRespectingLocks([aLocked, aFree], pool, '2026-12-26T00:00:00Z');
+    assert.equal(spread.updatedCount, 1);
+    assert.equal(spread.skippedLockedCount, 1);
+    assert.equal(aLocked.assignedModelId, 'keep_me');
+    assert.equal(aLocked.fallbackModelId, 'keep_fb');
+    assert.equal(aFree.assignedModelId, 'm1');
+    assert.equal(aFree.fallbackModelId, 'm2');
+  });
 });
 
 describe('api-anything Allowlisted Safe Adapter', () => {
@@ -347,6 +508,15 @@ describe('api-anything Allowlisted Safe Adapter', () => {
       assert.deepEqual(allowed.args, ['call', 'espn', 'scores', 'query=Arsenal Chelsea']);
     }
 
-    assert.equal(summarizeApiAnythingOutput('[{"a":1},{"b":2}]'), '{"a":1} | {"b":2}');
+    assert.equal(summarizeApiAnythingOutput('[{"a":1},{"b":2}]'), '');
+    assert.equal(
+      summarizeApiAnythingOutput(
+        JSON.stringify({
+          ok: true,
+          data: [{ homeTeam: 'Arsenal', awayTeam: 'Chelsea', competition: 'Premier League' }],
+        })
+      ),
+      'Arsenal vs Chelsea (Premier League)'
+    );
   });
 });
