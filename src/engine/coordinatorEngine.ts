@@ -103,11 +103,37 @@ export function classifyCompetitionTier(
     return { tier: 1, priorityScore: 100, label: 'Tier 1 · Flagship' };
   }
 
-  // Tier 2: Top Secondary & Strong Domestic Divisions
+  // Tier 2: UEFA Conference League + Genuine Top Secondary & Strong European Domestic Divisions
   if (
-    /(eredivisie|primeira liga|liga portugal|championship|efl league one|league one|pro league|jupiler|premiership|super lig|süper lig|super league|ekstraklasa|eliteserien|allsvenskan|superliga|bundesliga 2|2\. bundesliga|segunda|laliga 2|la liga 2|serie b|ligue 2|austrian bundesliga|swiss super|hnl|liga i|nb i|fortuna liga|first division a|erste division)/.test(
+    /(uefa (?:europa )?conference league|\bconference league\b)/.test(n) &&
+    !/(women|youth|u19|u21)/.test(n)
+  ) {
+    return { tier: 2, priorityScore: 86, label: 'Tier 2 · Major European' };
+  }
+
+  const isTier2ExcludedMinor =
+    /(liga portugal\s*(?:2|ii|b|sabseg|meu super)|primeira liga\s*2|eredivisie\s*(?:2|vrouwen)|eerste divisie|challenger pro league|league one|league two|national league|malaysia|zambia|indonesia|sri lanka|india|china|chinese|uzbek|kazakh|azerbaijan|iran|iraq|thai|vietnam|kenya|uganda|rwanda|tanzania|nigeria|ghana|egypt|algeria|tunisia|morocco|cameroon|congo|benin|senegal|mauritania|ivory|sierra leone|jamaica|antigua|trinidad|bahrain|jordan|kuwait|oman|lebanon|israel|northern ireland|nifl|wales|welsh|scotland.*championship|scottish.*championship|usl|south africa|rugby)/.test(
       n
-    )
+    );
+
+  const isGenuineChampionship =
+    /^championship$/i.test(n) ||
+    /\befl championship\b/.test(n) ||
+    (/\bchampionship\b/.test(n) && /^(england|english)\b/.test(n));
+
+  const isGenuineSuperLeague =
+    /\b(greece|greek|switzerland|swiss)\b.*\bsuper league\b/.test(n) ||
+    /\bsuper league\b.*\b(greece|greek|switzerland|swiss)\b/.test(n) ||
+    /\bs[uü]per lig\b/.test(n) ||
+    /\bsuperliga\b/.test(n);
+
+  if (
+    !isTier2ExcludedMinor &&
+    (isGenuineChampionship ||
+      isGenuineSuperLeague ||
+      /(eredivisie|primeira liga|\bliga portugal\b|\bjupiler\b|belgium.*pro league|pro league.*belgium|scotland.*premiership|scottish.*premiership|ekstraklasa|eliteserien|allsvenskan|bundesliga 2|2\. bundesliga|segunda|laliga 2|la liga 2|serie b|ligue 2|austrian bundesliga|\bhnl\b|\bliga i\b|\bnb i\b|fortuna liga|first division a|erste division)/.test(
+        n
+      ))
   ) {
     return { tier: 2, priorityScore: 80, label: 'Tier 2 · Major Domestic' };
   }

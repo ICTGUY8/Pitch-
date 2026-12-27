@@ -12,10 +12,9 @@ import {
 } from '../utils/formatting';
 import { isEligibleVerifiedPlayerPick } from '../engine/performanceEvaluator';
 import {
-  isAllowedKickoffTimeUtc3,
-  isMajorCardLeague,
   resolveActiveSlateDateUtc3,
 } from '../engine/dailyWindowAndCardRules';
+import { selectStrongestCardTabContenders } from '../engine/cardContenderScreener';
 import { PlayerCardIcon, ScoreAssistIcon } from '../components/PitchIcons';
 import { TeamCrestBadge } from '../components/TeamCrestBadge';
 import { PlayerAvatar } from '../components/PlayerAvatar';
@@ -87,49 +86,25 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
     setSelectedLeague('ALL');
   };
 
-  const verifiedCards = useMemo(() => {
+  const screenedTab = useMemo(() => {
     const minKickoffMs = nowMs - 3 * 3_600_000;
-    return (data?.cardPredictions ?? [])
-      .filter((c) => {
-        if (!isEligibleVerifiedPlayerPick(c)) return false;
-        if (c.settlementStatus !== 'PENDING') return false;
-        if (!isAllowedKickoffTimeUtc3(c.kickoffIso, activeSlateUtc3)) return false;
-        if (!isMajorCardLeague(c.competition)) return false;
-        const koMs = Date.parse(c.kickoffIso);
-        return !Number.isFinite(koMs) || koMs >= minKickoffMs;
-      })
-      .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
-  }, [data?.cardPredictions, activeSlateUtc3, nowMs]);
+    const eligibleCards = (data?.cardPredictions ?? []).filter((c) =>
+      isEligibleVerifiedPlayerPick(c)
+    );
+    const eligibleAttackers = (data?.attackerPredictions ?? []).filter((a) =>
+      isEligibleVerifiedPlayerPick(a)
+    );
+    return selectStrongestCardTabContenders(eligibleCards, eligibleAttackers, {
+      todayUtc3: activeSlateUtc3,
+      minKickoffMs,
+      maxPerTeamPerMatchday: 1,
+      requireStrictStats: false,
+    });
+  }, [data?.cardPredictions, data?.attackerPredictions, activeSlateUtc3, nowMs]);
 
-  const verifiedScoreAssist = useMemo(() => {
-    const minKickoffMs = nowMs - 3 * 3_600_000;
-    return (data?.attackerPredictions ?? [])
-      .filter((a) => {
-        if (!isEligibleVerifiedPlayerPick(a)) return false;
-        if (a.marketType === 'SHOTS_ON_TARGET_2_PLUS') return false;
-        if (a.settlementStatus !== 'PENDING') return false;
-        if (!isAllowedKickoffTimeUtc3(a.kickoffIso, activeSlateUtc3)) return false;
-        if (!isMajorCardLeague(a.competition)) return false;
-        const koMs = Date.parse(a.kickoffIso);
-        return !Number.isFinite(koMs) || koMs >= minKickoffMs;
-      })
-      .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
-  }, [data?.attackerPredictions, activeSlateUtc3, nowMs]);
-
-  const verifiedShots = useMemo(() => {
-    const minKickoffMs = nowMs - 3 * 3_600_000;
-    return (data?.attackerPredictions ?? [])
-      .filter((a) => {
-        if (!isEligibleVerifiedPlayerPick(a)) return false;
-        if (a.marketType !== 'SHOTS_ON_TARGET_2_PLUS') return false;
-        if (a.settlementStatus !== 'PENDING') return false;
-        if (!isAllowedKickoffTimeUtc3(a.kickoffIso, activeSlateUtc3)) return false;
-        if (!isMajorCardLeague(a.competition)) return false;
-        const koMs = Date.parse(a.kickoffIso);
-        return !Number.isFinite(koMs) || koMs >= minKickoffMs;
-      })
-      .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
-  }, [data?.attackerPredictions, activeSlateUtc3, nowMs]);
+  const verifiedCards = screenedTab.cards;
+  const verifiedScoreAssist = screenedTab.scoreAssist;
+  const verifiedShots = screenedTab.shots;
 
   const activeItems = useMemo(() => {
     if (subTab === 'cards') return verifiedCards;
@@ -347,9 +322,10 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                     : 'Player Cards, Scorers & 2+ Shots'}
             </h1>
             <p className="text-sm sm:text-[15px] text-[var(--text-secondary)] leading-relaxed">
-              Shortlisted and major fixtures screened from projected matchday squads and
-              auto-updated once official starting XIs drop: up to 3 booking candidates, 1–2
-              goal/assist attackers, and 1–2 attackers for 2+ shots on target per match.
+              Screened strictly from major competitions in today&apos;s match window and
+              auto-updated once official starting XIs drop. Only the strongest player
+              contender per team is published each matchday across bookings, goal/assist,
+              and 2+ shots on target markets.
             </p>
           </div>
         </div>
@@ -549,7 +525,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                 02. Score or Assist
               </h2>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                1–2 primary forwards or creators per match · Goal, assist, or both count equally
+                Strongest qualifying forward or creator per team · Goal, assist, or both count equally
               </p>
             </div>
             <span className="font-mono-num text-xs font-bold text-[var(--accent)]">
@@ -670,8 +646,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                 03. 2+ Shots on Target
               </h2>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                1–2 high-volume strikers or inside forwards per match projecting 2 or more shots on
-                target
+                Strongest high-volume attacker per team projecting 2 or more shots on target
               </p>
             </div>
             <span className="font-mono-num text-xs font-bold text-[var(--accent)]">

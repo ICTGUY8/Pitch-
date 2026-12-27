@@ -29,6 +29,7 @@ import type {
   EncryptedVaultEnvelope,
   FootballFixture,
   MatchPrediction,
+  ModelLocksSnapshot,
   OddsCombination,
   PlayerAttackerPrediction,
   PlayerCardPrediction,
@@ -1152,6 +1153,68 @@ export async function loadPostMortemMemoryFromFirestore(): Promise<{
     };
   } catch (error) {
     console.warn('Post-mortem memory read skipped:', error instanceof Error ? error.message : error);
+    return null;
+  }
+}
+
+export async function saveModelLocksToFirestore(snapshot: ModelLocksSnapshot): Promise<string> {
+  if (!db || !auth) throw new Error('Firebase is not initialized.');
+  const user = auth.currentUser;
+  if (!isVerifiedOwnerUser(user)) {
+    throw new Error(`Sign in with ${OWNER_EMAIL} to sync model locks to cloud.`);
+  }
+  const nowIso = new Date().toISOString();
+  let boundedSnapshot: ModelLocksSnapshot = {
+    version: 1,
+    updatedAt: snapshot.updatedAt || nowIso,
+    providerPrefs: (snapshot.providerPrefs || []).slice(0, 60),
+    agentLocks: (snapshot.agentLocks || []).slice(0, 60),
+    selectedModels: (snapshot.selectedModels || []).slice(0, 200),
+  };
+  let payloadJson = JSON.stringify(boundedSnapshot);
+  if (payloadJson.length > 190_000) {
+    boundedSnapshot = {
+      ...boundedSnapshot,
+      selectedModels: boundedSnapshot.selectedModels.slice(0, 120),
+    };
+    payloadJson = JSON.stringify(boundedSnapshot);
+  }
+  const ref = doc(db, 'owner_preferences', 'model_locks');
+  const batch = writeBatch(db);
+  batch.set(ref, {
+    version: 1,
+    payloadJson,
+    lockedProvidersCount: boundedSnapshot.providerPrefs.filter((p) => p.userLockedModels).length,
+    lockedAgentsCount: boundedSnapshot.agentLocks.filter((a) => a.assignmentLockedByOwner).length,
+    updatedAt: boundedSnapshot.updatedAt,
+    ownerUid: user.uid,
+    syncedAt: serverTimestamp(),
+  });
+  try {
+    await batch.commit();
+    return boundedSnapshot.updatedAt;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'owner_preferences/model_locks');
+    throw error;
+  }
+}
+
+export async function loadModelLocksFromFirestore(): Promise<ModelLocksSnapshot | null> {
+  if (!db || !auth) return null;
+  const user = auth.currentUser;
+  if (!isVerifiedOwnerUser(user)) return null;
+  try {
+    const snap = await getDocFromServer(doc(db, 'owner_preferences', 'model_locks'));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    if (typeof d.payloadJson !== 'string') return null;
+    const parsed = JSON.parse(d.payloadJson) as ModelLocksSnapshot;
+    if (!parsed || !Array.isArray(parsed.agentLocks) || !Array.isArray(parsed.providerPrefs)) {
+      return null;
+    }
+    return parsed;
+  } catch (error) {
+    console.warn('Model locks read skipped:', error instanceof Error ? error.message : error);
     return null;
   }
 }

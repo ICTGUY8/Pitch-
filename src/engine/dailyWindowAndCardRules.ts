@@ -73,6 +73,13 @@ export function isMajorCardLeague(competitionName: string | undefined | null): b
     return true;
   }
 
+  // Reject lower divisions or regional namesakes before any league allowlist check
+  const isLowerOrRegional =
+    /(2\. bundesliga|bundesliga 2|austria.*bundesliga|bundesliga.*austria|serie a brazil|brasileir|serie a.*ecuador|serie b|la liga 2|laliga 2|segunda|ligue 2|ligue 1\s+(?:algeria|tunisia|senegal|ivory|cameroon|congo|guinea|mali|morocco)|liga portugal\s*(?:2|ii|b|sabseg|meu super)|primeira liga\s*2|eredivisie\s*(?:2|vrouwen)|eerste divisie|challenger pro league|national league|league one|league two)/.test(
+      n
+    );
+  if (isLowerOrRegional) return false;
+
   // Named secondary European leagues: Championship, Eredivisie, Liga Portugal / Primeira Liga
   if (
     /\b(eredivisie|primeira liga|liga portugal|efl championship)\b/.test(n) ||
@@ -89,13 +96,6 @@ export function isMajorCardLeague(competitionName: string | undefined | null): b
   ) {
     return true;
   }
-
-  // Reject lower divisions or regional namesakes before Top 5 check
-  const isLowerOrRegional =
-    /(2\. bundesliga|bundesliga 2|austria.*bundesliga|bundesliga.*austria|serie a brazil|brasileir|serie a.*ecuador|serie b|la liga 2|laliga 2|segunda|ligue 2|ligue 1\s+(?:algeria|tunisia|senegal|ivory|cameroon|congo|guinea|mali|morocco))/.test(
-      n
-    );
-  if (isLowerOrRegional) return false;
 
   const isNonEnglishPremierLeague =
     /premier league/.test(n) &&

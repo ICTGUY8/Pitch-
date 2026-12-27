@@ -384,6 +384,29 @@
         "syncedAt": { "type": "string", "format": "date-time" }
       }
     },
+    "OwnerPreferences": {
+      "title": "OwnerPreferences",
+      "description": "Owner-only non-secret model pool locks, selected models, and 30-agent assignments synced automatically without requiring the vault passcode.",
+      "type": "object",
+      "properties": {
+        "version": { "type": "number" },
+        "payloadJson": { "type": "string", "maxLength": 200000 },
+        "lockedProvidersCount": { "type": "number" },
+        "lockedAgentsCount": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "syncedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "version",
+        "payloadJson",
+        "lockedProvidersCount",
+        "lockedAgentsCount",
+        "updatedAt",
+        "ownerUid",
+        "syncedAt"
+      ]
+    },
     "ConnectionPing": {
       "title": "ConnectionPing",
       "description": "Read-only connection ping document.",
@@ -449,6 +472,10 @@
     "/post_mortem_memory/{docId}": {
       "schema": { "$ref": "#/entities/PostMortemMemory" },
       "description": "Owner-only persistent Post-Mortem learning memory and calibrated thresholds."
+    },
+    "/owner_preferences/{docId}": {
+      "schema": { "$ref": "#/entities/OwnerPreferences" },
+      "description": "Owner-only non-secret model pool locks and 30-agent assignment locks."
     },
     "/test/{docId}": {
       "schema": { "$ref": "#/entities/ConnectionPing" },

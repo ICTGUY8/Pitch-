@@ -39,6 +39,7 @@ import type {
 import {
   addAdminProviderApi,
   addManualModelForProviderApi,
+  auditRepairPastCardsApi,
   autoSpreadAgentsApi,
   checkAdminSession,
   clearProviderOverrideApi,
@@ -46,6 +47,7 @@ import {
   exportEncryptedVaultApi,
   exportLedgerSnapshotApi,
   fetchAdminState,
+  fetchModelLocksApi,
   fetchPostMortemMemoryApi,
   fetchPublicDashboard,
   hydrateAdminAssetsApi,
@@ -53,9 +55,13 @@ import {
   importLedgerSnapshotApi,
   loginAdmin,
   logoutAdmin,
+  mergeModelLocksApi,
   mergePostMortemMemoryApi,
+  repairNonChatAgentsApi,
   resetFotMobCooldownApi,
   restoreEncryptedVaultApi,
+  runCohereMonitorsNowApi,
+  runTwoSeasonCalibrationApi,
   saveApiAnythingConfigApi,
   saveProviderConfigApi,
   testApiAnythingCallApi,
@@ -72,8 +78,10 @@ import {
 import {
   OWNER_EMAIL,
   countUnsyncedCloudRecords,
+  loadModelLocksFromFirestore,
   loadOwnerVaultFromFirestore,
   loadPostMortemMemoryFromFirestore,
+  saveModelLocksToFirestore,
   saveOwnerVaultToFirestore,
   savePostMortemMemoryToFirestore,
   signInOwnerWithGoogle,
@@ -107,6 +115,8 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
   const [authError, setAuthError] = useState<AppErrorState | null>(null);
   const sessionPasscodeRef = useRef<string | null>(null);
   const [lastMemorySyncIso, setLastMemorySyncIso] = useState<string | null>(null);
+  const [lastLocksSyncIso, setLastLocksSyncIso] = useState<string | null>(null);
+  const [locksSyncStatus, setLocksSyncStatus] = useState<'IDLE' | 'SYNCED' | 'LOCAL_ONLY' | 'ERROR'>('IDLE');
   const [reauthDraft, setReauthDraft] = useState('');
   const [reauthPending, setReauthPending] = useState<{ label: string; retry: () => Promise<void> } | null>(null);
 
@@ -269,10 +279,53 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
     }
   };
 
-  const autoBackupEncryptedVault = async (passcodeOverride?: string): Promise<boolean> => {
+  const syncModelLocksToCloud = async (): Promise<boolean> => {
+    if (!ownerUser) {
+      setLocksSyncStatus('LOCAL_ONLY');
+      return false;
+    }
+    try {
+      const snapshot = await fetchModelLocksApi();
+      const syncedAt = await saveModelLocksToFirestore(snapshot);
+      setLastLocksSyncIso(syncedAt);
+      setLocksSyncStatus('SYNCED');
+      return true;
+    } catch (err) {
+      console.warn('Model locks cloud sync failed:', err);
+      setLocksSyncStatus('ERROR');
+      return false;
+    }
+  };
+
+  const restoreModelLocksFromCloud = async (): Promise<AdminDashboardPayload | null> => {
+    if (!ownerUser) return null;
+    try {
+      const cloudLocks = await loadModelLocksFromFirestore();
+      if (!cloudLocks) return null;
+      const merged = await mergeModelLocksApi(cloudLocks);
+      syncFromPayload(merged);
+      setLastLocksSyncIso(cloudLocks.updatedAt || new Date().toISOString());
+      setLocksSyncStatus('SYNCED');
+      return merged;
+    } catch (err) {
+      console.warn('Auto model locks restore skipped:', err);
+      return null;
+    }
+  };
+
+  const autoBackupEncryptedVault = async (
+    passcodeOverride?: string,
+    opts?: { skipModelLocksSync?: boolean }
+  ): Promise<boolean> => {
     const activePass = (passcodeOverride ?? sessionPasscodeRef.current ?? '').trim();
-    if (!ownerUser) return false;
+    if (!ownerUser) {
+      setLocksSyncStatus('LOCAL_ONLY');
+      return false;
+    }
     void syncPostMortemMemoryToCloud();
+    if (!opts?.skipModelLocksSync) {
+      void syncModelLocksToCloud();
+    }
     if (!activePass) return false;
     try {
       const envelope = await exportEncryptedVaultApi(activePass);
@@ -302,6 +355,8 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
   storedProviderKeysCountRef.current = adminData?.storedProviderKeysCount ?? 0;
   const restorePostMortemRef = useRef(restorePostMortemMemoryFromCloud);
   restorePostMortemRef.current = restorePostMortemMemoryFromCloud;
+  const restoreModelLocksRef = useRef(restoreModelLocksFromCloud);
+  restoreModelLocksRef.current = restoreModelLocksFromCloud;
   const tryRestoreVaultRef = useRef(tryRestoreVaultFromCloud);
   tryRestoreVaultRef.current = tryRestoreVaultFromCloud;
   const ownerUid = ownerUser?.uid ?? null;
@@ -324,6 +379,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
       }
 
       await restorePostMortemRef.current();
+      await restoreModelLocksRef.current();
       if (cancelled) return;
 
       if (storedProviderKeysCountRef.current === 0 && sessionPasscodeRef.current) {
@@ -2673,11 +2729,12 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                               testAfterSave: false,
                             });
                             syncFromPayload(res);
-                            void autoBackupEncryptedVault();
+                            const syncedCloud = await syncModelLocksToCloud();
+                            void autoBackupEncryptedVault(undefined, { skipModelLocksSync: true });
                             setBanner(
                               nextLocked
-                                ? `${prov.name}: locked selected models (auto-bootstrap will not overwrite them).`
-                                : `${prov.name}: unlocked model pool for auto-discovery.`
+                                ? `${prov.name}: locked selected models${syncedCloud ? ' and synced to cloud.' : ' locally (sign in with owner Google account to sync to cloud).'}`
+                                : `${prov.name}: unlocked model pool for auto-discovery${syncedCloud ? ' and synced to cloud.' : '.'}`
                             );
                           } catch (err: unknown) {
                             showError(err, `Failed to update lock for ${prov.name}`);
@@ -2868,7 +2925,12 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                       type="password"
                       value={keyDrafts[prov.id] ?? ''}
                       onChange={(e) => setKeyDrafts((d) => ({ ...d, [prov.id]: e.target.value }))}
-                      placeholder="Seal new API key into Bearer vault"
+                      placeholder={
+                        prov.hasAdminOverride
+                          ? 'Rotate vault API key (overrides env)'
+                          : 'Enter new API key to override env'
+                      }
+                      aria-label={`New API key for ${prov.name}`}
                       className="w-full px-3 py-1.5 rounded-xl text-xs text-[var(--text-primary)]"
                       style={{ background: 'var(--card-bg)' }}
                     />
@@ -3193,7 +3255,11 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                           try {
                             const res = await toggleModelInPoolApi(model.id);
                             syncFromPayload(res);
-                            void autoBackupEncryptedVault();
+                            const syncedCloud = await syncModelLocksToCloud();
+                            void autoBackupEncryptedVault(undefined, { skipModelLocksSync: true });
+                            setBanner(
+                              `Updated ${prov.name} pool and auto-locked selection${syncedCloud ? ' (synced to cloud).' : ' (saved locally — sign in to sync).'}`
+                            );
                           } catch (err: unknown) {
                             showError(err, `Failed to toggle ${model.displayName}`);
                           }
@@ -3221,177 +3287,437 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
           <div>
             <div className="flex items-center gap-2 text-sm font-display font-bold text-[var(--text-primary)]">
               <TacticalShieldIcon className="w-4 h-4 text-[var(--accent)]" />
-              Analytical, Critic &amp; Post-Mortem Consensus Routing (15 Roles)
+              Analytical, Critic, Specialist &amp; Monitor Fleet (30 Roles)
             </div>
             <p className="text-xs text-[var(--text-muted)] mt-0.5">
-              Spread models from your selected pool across the researcher, specialists, critics,
-              value judges, and post-mortem learning agents.
+              30-agent hierarchy: 15 core agents, 10 Mistral specialists &amp; shadow voters, and 5 Cohere monitors.{' '}
+              <span
+                className={
+                  locksSyncStatus === 'SYNCED'
+                    ? 'text-[var(--accent)] font-semibold'
+                    : locksSyncStatus === 'ERROR'
+                      ? 'text-red-400 font-semibold'
+                      : 'text-amber-400 font-semibold'
+                }
+              >
+                {locksSyncStatus === 'SYNCED'
+                  ? `Locks synced to cloud${lastLocksSyncIso ? ` (${formatLocalDateTime(lastLocksSyncIso)})` : ''}.`
+                  : locksSyncStatus === 'ERROR'
+                    ? 'Lock cloud sync failed — retry by clicking any lock or signing in again.'
+                    : ownerUser
+                      ? 'Locks auto-sync to your owner cloud account.'
+                      : 'Locks saved locally only — sign in with owner Google account above to persist across restarts.'}
+              </span>
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={async () => {
-              setBusyAction('autospread');
-              try {
-                const res = await autoSpreadAgentsApi();
-                syncFromPayload(res);
-                void autoBackupEncryptedVault();
-                const sr = res.autoSpreadResult;
-                setBanner(
-                  sr
-                    ? `Updated ${sr.updatedCount} unlocked role(s); preserved ${sr.skippedLockedCount} owner-locked role(s).`
-                    : 'Distributed selected eligible chat models across unlocked roles.'
-                );
-              } catch (err: unknown) {
-                showError(err, 'Failed to distribute pool models');
-              } finally {
-                setBusyAction(null);
-              }
-            }}
-            className="px-3.5 py-2 rounded-xl text-xs font-bold text-[var(--accent)] cursor-pointer"
-            style={{ background: 'var(--accent-soft)' }}
-          >
-            Auto-Spread Selected Models
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={async () => {
+                setBusyAction('repair_nonchat');
+                try {
+                  const res = await repairNonChatAgentsApi();
+                  syncFromPayload(res);
+                  void autoBackupEncryptedVault();
+                  const rr = res.repairResult;
+                  const warnSuffix =
+                    rr?.lockedWarnings && rr.lockedWarnings.length > 0
+                      ? ` Preserved ${rr.lockedWarnings.length} locked warning(s): ${rr.lockedWarnings.slice(0, 2).join('; ')}`
+                      : '';
+                  setBanner(
+                    rr && rr.repairedCount > 0
+                      ? `Repaired ${rr.repairedCount} incompatible unlocked model assignment(s): ${rr.repairedNotes.slice(0, 3).join('; ')}${warnSuffix}`
+                      : warnSuffix
+                        ? `All unlocked assignments are chat-eligible.${warnSuffix}`
+                        : 'All unlocked agent primary and fallback models are chat-eligible.'
+                  );
+                } catch (err: unknown) {
+                  showError(err, 'Failed to repair model assignments');
+                } finally {
+                  setBusyAction(null);
+                }
+              }}
+              className="px-3 py-2 rounded-xl text-xs font-semibold text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+              style={{ background: 'var(--card-bg)' }}
+            >
+              Repair Incompatible Models
+            </button>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={async () => {
+                setBusyAction('run_monitors');
+                try {
+                  const res = await runCohereMonitorsNowApi();
+                  syncFromPayload(res);
+                  setBanner(
+                    res.monitorResult?.summary || 'Cohere monitors completed audit cycle.'
+                  );
+                } catch (err: unknown) {
+                  showError(err, 'Failed to run Cohere monitors');
+                } finally {
+                  setBusyAction(null);
+                }
+              }}
+              className="px-3 py-2 rounded-xl text-xs font-semibold text-[var(--accent)] cursor-pointer disabled:opacity-50"
+              style={{ background: 'var(--accent-soft)' }}
+            >
+              {busyAction === 'run_monitors' ? 'Auditing...' : 'Run 5 Monitors'}
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                setBusyAction('autospread');
+                try {
+                  const res = await autoSpreadAgentsApi();
+                  syncFromPayload(res);
+                  void autoBackupEncryptedVault();
+                  const sr = res.autoSpreadResult;
+                  setBanner(
+                    sr
+                      ? `Updated ${sr.updatedCount} unlocked role(s); preserved ${sr.skippedLockedCount} owner-locked role(s).`
+                      : 'Distributed selected eligible chat models across unlocked roles.'
+                  );
+                } catch (err: unknown) {
+                  showError(err, 'Failed to distribute pool models');
+                } finally {
+                  setBusyAction(null);
+                }
+              }}
+              className="px-3.5 py-2 rounded-xl text-xs font-bold text-[var(--accent)] cursor-pointer"
+              style={{ background: 'var(--accent-soft)' }}
+            >
+              Auto-Spread Selected Models
+            </button>
+          </div>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead>
-              <tr className="text-[var(--text-muted)]">
-                <th className="py-2 pr-3 font-semibold">Role</th>
-                <th className="py-2 pr-3 font-semibold">Mandate</th>
-                <th className="py-2 pr-3 font-semibold">Primary Model</th>
-                <th className="py-2 pr-3 font-semibold">Fallback Model</th>
-                <th className="py-2 font-semibold text-right">Enabled</th>
-              </tr>
-            </thead>
-            <tbody className="">
-              {(adminData?.agents ?? []).map((agent) => (
-                <tr key={agent.id}>
-                  <td className="py-2.5 pr-3 font-bold text-[var(--text-primary)] whitespace-nowrap">
-                    <div className="flex items-center gap-1.5">
-                      <span>{agent.name}</span>
-                      <button
-                        type="button"
-                        title={
-                          agent.assignmentLockedByOwner
-                            ? 'Locked by owner (click to allow auto-assign again)'
-                            : 'Click to lock this agent assignment'
-                        }
-                        onClick={async () => {
-                          try {
-                            const nextLock = !agent.assignmentLockedByOwner;
-                            const res = await updateAgentAssignmentApi(
-                              agent.id,
-                              nextLock ? { lock: true } : { unlock: true }
-                            );
-                            syncFromPayload(res);
-                            void autoBackupEncryptedVault();
-                            setBanner(
-                              nextLock
-                                ? `${agent.name}: locked assignment.`
-                                : `${agent.name}: unlocked assignment.`
-                            );
-                          } catch (err: unknown) {
-                            showError(err, `Failed to update lock for ${agent.name}`);
-                          }
-                        }}
-                        className={`inline-flex items-center gap-0.5 text-[10px] font-bold cursor-pointer ${
-                          agent.assignmentLockedByOwner
-                            ? 'text-amber-400'
-                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                        }`}
-                      >
-                        {agent.assignmentLockedByOwner ? (
-                          <Lock className="w-3 h-3" />
-                        ) : (
-                          <Unlock className="w-3 h-3" />
-                        )}
-                      </button>
-                    </div>
-                  </td>
-                  <td className="py-2.5 pr-3 text-[var(--text-muted)] max-w-xs">
-                    {agent.roleDescription}
-                  </td>
-                  <td className="py-2.5 pr-3">
-                    <select
-                      value={agent.assignedModelId}
-                      onChange={async (e) => {
-                        try {
-                          const res = await updateAgentAssignmentApi(agent.id, {
-                            assignedModelId: e.target.value,
-                          });
-                          syncFromPayload(res);
-                          void autoBackupEncryptedVault();
-                        } catch (err: unknown) {
-                          showError(err, `Failed to update primary model for ${agent.name}`);
-                        }
-                      }}
-                      className="px-2.5 py-1.5 rounded-lg text-xs text-[var(--text-primary)] max-w-[200px]"
-                      style={{ background: 'var(--surface-subtle)' }}
-                    >
-                      {(adminData?.models ?? [])
-                        .filter((m) => isEligibleChatModelRecord(m) || m.id === agent.assignedModelId)
-                        .map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.providerName}: {m.displayName}
-                            {!isEligibleChatModelRecord(m) ? ' (non-chat)' : ''}
-                          </option>
-                        ))}
-                    </select>
-                  </td>
-                  <td className="py-2.5 pr-3">
-                    <select
-                      value={agent.fallbackModelId}
-                      onChange={async (e) => {
-                        try {
-                          const res = await updateAgentAssignmentApi(agent.id, {
-                            fallbackModelId: e.target.value,
-                          });
-                          syncFromPayload(res);
-                          void autoBackupEncryptedVault();
-                        } catch (err: unknown) {
-                          showError(err, `Failed to update fallback model for ${agent.name}`);
-                        }
-                      }}
-                      className="px-2.5 py-1.5 rounded-lg text-xs text-[var(--text-primary)] max-w-[200px]"
-                      style={{ background: 'var(--surface-subtle)' }}
-                    >
-                      {(adminData?.models ?? [])
-                        .filter((m) => isEligibleChatModelRecord(m) || m.id === agent.fallbackModelId)
-                        .map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.providerName}: {m.displayName}
-                            {!isEligibleChatModelRecord(m) ? ' (non-chat)' : ''}
-                          </option>
-                        ))}
-                    </select>
-                  </td>
-                  <td className="py-2.5 text-right">
-                    <input
-                      type="checkbox"
-                      checked={agent.enabled}
-                      onChange={async (e) => {
-                        try {
-                          const res = await updateAgentAssignmentApi(agent.id, {
-                            enabled: e.target.checked,
-                          });
-                          syncFromPayload(res);
-                          void autoBackupEncryptedVault();
-                        } catch (err: unknown) {
-                          showError(err, `Failed to update ${agent.name}`);
-                        }
-                      }}
-                      className="accent-[var(--accent)]"
-                    />
-                  </td>
-                </tr>
+        {(
+          [
+            { tier: 'CORE_15', label: 'Core Intelligence Fleet (15)' },
+            { tier: 'MISTRAL_SUB_10', label: 'Mistral Specialists & Shadow Voters (10)' },
+            { tier: 'COHERE_MONITOR_5', label: 'Cohere Post-Cycle Monitors (5)' },
+          ] as const
+        ).map((group) => {
+          const rows = (adminData?.agents ?? []).filter((a) => (a.tier ?? 'CORE_15') === group.tier);
+          if (rows.length === 0) return null;
+          return (
+            <div key={group.tier} className="space-y-2 pt-2">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                {group.label} · {rows.length}
+              </h3>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="text-[var(--text-muted)]">
+                      <th className="py-2 pr-3 font-semibold">Role</th>
+                      <th className="py-2 pr-3 font-semibold">Mandate</th>
+                      <th className="py-2 pr-3 font-semibold">Primary Model</th>
+                      <th className="py-2 pr-3 font-semibold">Fallback Model</th>
+                      <th className="py-2 font-semibold text-right">Enabled</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((agent) => {
+                      const eligibleModels = (adminData?.models ?? []).filter((m) =>
+                        isEligibleChatModelRecord(m)
+                      );
+                      const primaryList = eligibleModels.some((m) => m.id === agent.assignedModelId)
+                        ? eligibleModels
+                        : (adminData?.models ?? []).filter(
+                            (m) => isEligibleChatModelRecord(m) || m.id === agent.assignedModelId
+                          );
+                      const fbList = eligibleModels.some((m) => m.id === agent.fallbackModelId)
+                        ? eligibleModels
+                        : (adminData?.models ?? []).filter(
+                            (m) => isEligibleChatModelRecord(m) || m.id === agent.fallbackModelId
+                          );
+                      return (
+                        <tr key={agent.id}>
+                          <td className="py-2.5 pr-3 font-bold text-[var(--text-primary)] whitespace-nowrap">
+                            <div className="flex items-center gap-1.5">
+                              <span>{agent.name}</span>
+                              <button
+                                type="button"
+                                title={
+                                  agent.assignmentLockedByOwner
+                                    ? 'Locked by owner (click to allow auto-assign again)'
+                                    : 'Click to lock this agent assignment'
+                                }
+                                onClick={async () => {
+                                  try {
+                                    const nextLock = !agent.assignmentLockedByOwner;
+                                    const res = await updateAgentAssignmentApi(
+                                      agent.id,
+                                      nextLock ? { lock: true } : { unlock: true }
+                                    );
+                                    syncFromPayload(res);
+                                    const syncedCloud = await syncModelLocksToCloud();
+                                    void autoBackupEncryptedVault(undefined, { skipModelLocksSync: true });
+                                    setBanner(
+                                      nextLock
+                                        ? `${agent.name}: locked primary & fallback${syncedCloud ? ' (synced to cloud).' : ' (saved locally — sign in to sync).'}`
+                                        : `${agent.name}: unlocked assignment${syncedCloud ? ' (synced to cloud).' : '.'}`
+                                    );
+                                  } catch (err: unknown) {
+                                    showError(err, `Failed to update lock for ${agent.name}`);
+                                  }
+                                }}
+                                className={`inline-flex items-center gap-0.5 text-[10px] font-bold cursor-pointer ${
+                                  agent.assignmentLockedByOwner
+                                    ? 'text-amber-400'
+                                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                }`}
+                              >
+                                {agent.assignmentLockedByOwner ? (
+                                  <Lock className="w-3 h-3" />
+                                ) : (
+                                  <Unlock className="w-3 h-3" />
+                                )}
+                              </button>
+                            </div>
+                            {agent.parentAgentId && (
+                              <div className="text-[10px] font-normal text-[var(--text-muted)]">
+                                Supports {agent.parentAgentId.toUpperCase()}
+                                {typeof agent.shadowVotesCount === 'number' && agent.shadowVotesCount > 0
+                                  ? ` · ${agent.shadowVotesCount} shadow votes`
+                                  : ''}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 pr-3 text-[var(--text-muted)] max-w-xs">
+                            <div>{agent.roleDescription}</div>
+                            {agent.lastAuditAction && (
+                              <div className="text-[10px] text-[var(--accent)] mt-0.5">
+                                {agent.lastAuditAction}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 pr-3">
+                            <select
+                              value={agent.assignedModelId}
+                              onChange={async (e) => {
+                                try {
+                                  const res = await updateAgentAssignmentApi(agent.id, {
+                                    assignedModelId: e.target.value,
+                                  });
+                                  syncFromPayload(res);
+                                  void autoBackupEncryptedVault();
+                                } catch (err: unknown) {
+                                  showError(err, `Failed to update primary model for ${agent.name}`);
+                                }
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg text-xs text-[var(--text-primary)] max-w-[210px]"
+                              style={{ background: 'var(--surface-subtle)' }}
+                            >
+                              {agent.assignedModelId && !primaryList.some((m) => m.id === agent.assignedModelId) && (
+                                <option value={agent.assignedModelId}>
+                                  [Unavailable] {agent.assignedModelId}
+                                </option>
+                              )}
+                              {primaryList.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.providerName}: {m.displayName}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                          <td className="py-2.5 pr-3">
+                            <select
+                              value={agent.fallbackModelId}
+                              onChange={async (e) => {
+                                try {
+                                  const res = await updateAgentAssignmentApi(agent.id, {
+                                    fallbackModelId: e.target.value,
+                                  });
+                                  syncFromPayload(res);
+                                  void autoBackupEncryptedVault();
+                                } catch (err: unknown) {
+                                  showError(err, `Failed to update fallback model for ${agent.name}`);
+                                }
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg text-xs text-[var(--text-primary)] max-w-[210px]"
+                              style={{ background: 'var(--surface-subtle)' }}
+                            >
+                              {agent.fallbackModelId && !fbList.some((m) => m.id === agent.fallbackModelId) && (
+                                <option value={agent.fallbackModelId}>
+                                  [Unavailable] {agent.fallbackModelId}
+                                </option>
+                              )}
+                              {fbList.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.providerName}: {m.displayName}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                          <td className="py-2.5 text-right">
+                            <input
+                              type="checkbox"
+                              checked={agent.enabled}
+                              onChange={async (e) => {
+                                try {
+                                  const res = await updateAgentAssignmentApi(agent.id, {
+                                    enabled: e.target.checked,
+                                  });
+                                  syncFromPayload(res);
+                                  void autoBackupEncryptedVault();
+                                } catch (err: unknown) {
+                                  showError(err, `Failed to update ${agent.name}`);
+                                }
+                              }}
+                              className="accent-[var(--accent)]"
+                            />
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          );
+        })}
+
+        {(adminData?.monitorAuditLog?.length ?? 0) > 0 && (
+          <div className="pt-3 space-y-2">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+              Recent Monitor Audit &amp; Repair Log
+            </h3>
+            <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+              {(adminData?.monitorAuditLog ?? []).slice(0, 12).map((entry) => (
+                <div
+                  key={entry.id}
+                  className="rounded-xl px-3 py-2 text-[11px] flex flex-wrap items-start justify-between gap-2"
+                  style={{ background: 'var(--card-bg)' }}
+                >
+                  <div className="space-y-0.5">
+                    <span className="font-bold text-[var(--text-primary)]">{entry.monitorName}</span>
+                    <span className="text-[var(--text-muted)]"> · {entry.modelUsed}</span>
+                    <div className="text-[var(--text-secondary)]">{entry.finding}</div>
+                    <div className="text-[var(--accent)]">{entry.actionTaken}</div>
+                  </div>
+                  <span className="font-mono-num text-[10px] text-[var(--text-muted)] whitespace-nowrap">
+                    {formatLocalDateTime(entry.createdAt)}
+                  </span>
+                </div>
               ))}
-            </tbody>
-          </table>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* 2-Season Historical Calibration & Past Card-Tab Learning Repair */}
+      <section className="pitch-glass-card rounded-3xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <TrendingUp className="w-4 h-4 text-[var(--accent)]" />
+              <h2 className="font-display font-bold text-base text-[var(--text-primary)]">
+                2-Season Calibration &amp; Card-Tab Learning Repair
+              </h2>
+            </div>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              Train Dixon-Coles league priors, referee strictness, and Brier calibration on 2024/25 &amp; 2025/26 European matches, and audit past VOID/PENDING Card-tab records.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={async () => {
+                setBusyAction('repair_cards');
+                try {
+                  const res = await auditRepairPastCardsApi();
+                  syncFromPayload(res);
+                  setBanner(res.repairResult?.summary || 'Past Card & Attacker audit complete.');
+                } catch (err: unknown) {
+                  showError(err, 'Failed to audit past Cards/Attackers');
+                } finally {
+                  setBusyAction(null);
+                }
+              }}
+              className="px-3.5 py-2 rounded-xl text-xs font-semibold text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+              style={{ background: 'var(--card-bg)' }}
+            >
+              {busyAction === 'repair_cards' ? 'Auditing Cards...' : 'Audit & Repair Past Cards'}
+            </button>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={async () => {
+                setBusyAction('train_2s');
+                try {
+                  const res = await runTwoSeasonCalibrationApi();
+                  syncFromPayload(res);
+                  setBanner(
+                    res.trainingResult?.summary || '2-season historical calibration updated.'
+                  );
+                } catch (err: unknown) {
+                  showError(err, '2-season calibration failed');
+                } finally {
+                  setBusyAction(null);
+                }
+              }}
+              className="px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
+              style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+            >
+              {busyAction === 'train_2s' ? 'Training...' : 'Run 2-Season Calibration'}
+            </button>
+          </div>
         </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+          <div className="rounded-xl p-3" style={{ background: 'var(--card-bg)' }}>
+            <div className="text-[var(--text-muted)]">Historical Matches</div>
+            <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)]">
+              {adminData?.twoSeasonCalibration?.totalMatches ?? 0}
+            </div>
+            <div className="text-[10px] text-[var(--text-muted)]">
+              {adminData?.twoSeasonCalibration?.leaguesCovered ?? 0} leagues (24/25–25/26)
+            </div>
+          </div>
+          <div className="rounded-xl p-3" style={{ background: 'var(--card-bg)' }}>
+            <div className="text-[var(--text-muted)]">Brier Calibration</div>
+            <div className="font-mono-num text-lg font-extrabold text-[var(--accent)]">
+              {adminData?.twoSeasonCalibration
+                ? `${adminData.twoSeasonCalibration.brierBefore.toFixed(4)} → ${adminData.twoSeasonCalibration.brierAfter.toFixed(4)}`
+                : '—'}
+            </div>
+            <div className="text-[10px] text-[var(--text-muted)]">
+              logitScale {adminData?.twoSeasonCalibration?.logitScale ?? '1.00'}
+            </div>
+          </div>
+          <div className="rounded-xl p-3" style={{ background: 'var(--card-bg)' }}>
+            <div className="text-[var(--text-muted)]">Past Cards Status</div>
+            <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)]">
+              {adminData?.pastCardsRepairSummary?.cardsSettledWinLoss ?? 0} W/L
+            </div>
+            <div className="text-[10px] text-[var(--text-muted)]">
+              {adminData?.pastCardsRepairSummary?.cardsVoidTotal ?? 0} VOID legacy
+            </div>
+          </div>
+          <div className="rounded-xl p-3" style={{ background: 'var(--card-bg)' }}>
+            <div className="text-[var(--text-muted)]">Past Attackers / SoT</div>
+            <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)]">
+              {adminData?.pastCardsRepairSummary?.attackersSettledWinLoss ?? 0} W/L
+            </div>
+            <div className="text-[10px] text-[var(--text-muted)]">
+              {adminData?.pastCardsRepairSummary?.attackersPendingLegacy ?? 0} legacy pending
+            </div>
+          </div>
+        </div>
+
+        {adminData?.twoSeasonCalibration?.briefingSummary && (
+          <div
+            className="rounded-xl px-3.5 py-2.5 text-xs text-[var(--text-secondary)]"
+            style={{ background: 'var(--card-bg)' }}
+          >
+            {adminData.twoSeasonCalibration.briefingSummary}
+          </div>
+        )}
       </section>
 
       {reauthPending && (

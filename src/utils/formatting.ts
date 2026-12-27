@@ -148,6 +148,7 @@ export function sanitizePublicCopy(raw: string): string {
     .replace(/\bcritic\b/gi, 'risk check')
     .replace(/\s*\(fair\s+model\)/gi, '')
     .replace(/\bfootball-data\.org\b/gi, 'Matchday Data')
+    .replace(/\b(?:bet\s*pawa|pawa\s*win)(?:\.[a-z]{2,4})?\b/gi, 'Market Line Feed')
     .replace(/\b1\.44\s*[–-]\s*2\.(?:20|25)\b/gi, 'selected range')
     .replace(/\bcoupons?\b/gi, 'multi-picks')
     .replace(/\bvouchers?\b/gi, 'selections')

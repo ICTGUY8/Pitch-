@@ -1,6 +1,7 @@
 import type {
   AiAgentConfig,
   AiModelRecord,
+  ModelLocksSnapshot,
   ProviderConfig,
   ProviderOptions,
   ProviderType,
@@ -217,7 +218,7 @@ export function shouldBootstrapRediscoverProvider(
   selectedEligibleCount: number
 ): boolean {
   if (!provider.enabled) return false;
-  if (provider.userLockedModels === true && selectedEligibleCount > 0) return false;
+  if (provider.userLockedModels === true) return false;
   if (selectedEligibleCount >= 1 && provider.status === 'CONNECTED') return false;
   return true;
 }
@@ -227,7 +228,7 @@ export function shouldBootstrapRediscoverProvider(
  * embeddings, FIM/code-fill, OCR, rerankers, moderation, vision-only preview, image gen).
  */
 export const NON_CHAT_MODEL_RE =
-  /embedding|whisper|lyria|prompt-guard|\bguard\b|tts|audio|orpheus|playai|moderation|safeguard|rerank|vision-preview|transcribe|\bfim\b|-fim-|code-fim|\bstt\b|\basr\b|\bocr\b|speech|realtime|image-gen|imagen|dall-e|sora|veo/i;
+  /embedding|whisper|lyria|prompt-guard|\bguard\b|tts|audio|orpheus|playai|moderation|safeguard|rerank|vision-preview|aya-vision|pixtral|voxtral|codestral|devstral|\bparse\b|translate|transcribe|\bfim\b|-fim-|code-fim|\bstt\b|\basr\b|\bocr\b|speech|realtime|image-gen|imagen|dall-e|sora|veo/i;
 
 export function isEligibleChatModelRecord(
   model: Pick<AiModelRecord, 'available' | 'modelIdentifier' | 'displayName'>
@@ -265,4 +266,240 @@ export function applyAutoSpreadRespectingLocks(
     updatedCount++;
   }
   return { updatedCount, skippedLockedCount };
+}
+
+/**
+ * Retains ALL pool-selected and agent-referenced models first before applying any cap,
+ * so locked or assigned model IDs can never be dropped from the ledger or vault snapshot.
+ */
+export function prioritizeModelsForPersistence(
+  models: AiModelRecord[],
+  agents: Pick<AiAgentConfig, 'assignedModelId' | 'fallbackModelId'>[],
+  maxCount = 600
+): AiModelRecord[] {
+  const referencedIds = new Set<string>();
+  for (const agent of agents) {
+    if (agent.assignedModelId) referencedIds.add(agent.assignedModelId);
+    if (agent.fallbackModelId) referencedIds.add(agent.fallbackModelId);
+  }
+  const byId = new Map<string, AiModelRecord>();
+  for (const m of models) {
+    if (m?.id) byId.set(m.id, m);
+  }
+  const mustKeep: AiModelRecord[] = [];
+  const rest: AiModelRecord[] = [];
+  for (const m of byId.values()) {
+    if (m.selectedForPool === true || referencedIds.has(m.id)) {
+      mustKeep.push(m);
+    } else {
+      rest.push(m);
+    }
+  }
+  const remainingSlots = Math.max(0, maxCount - mustKeep.length);
+  return [...mustKeep, ...rest.slice(0, remainingSlots)];
+}
+
+/**
+ * Merges incoming agents across ALL existing agents (core 15 + Mistral 10 + Cohere 5)
+ * AND default core agents, never dropping sub-agents or monitors on vault restore.
+ */
+export function mergeAgentsPreservingFleet(
+  existingAgents: AiAgentConfig[],
+  incomingAgents: AiAgentConfig[],
+  defaultCoreAgents: AiAgentConfig[]
+): AiAgentConfig[] {
+  const merged = new Map<string, AiAgentConfig>();
+  for (const da of defaultCoreAgents) {
+    if (da?.id) merged.set(da.id, { ...da });
+  }
+  for (const ea of existingAgents) {
+    if (ea?.id) merged.set(ea.id, { ...ea });
+  }
+  for (const ia of incomingAgents) {
+    if (!ia?.id) continue;
+    const prev = merged.get(ia.id);
+    if (!prev) {
+      merged.set(ia.id, { ...ia });
+      continue;
+    }
+    const prevLockMs = prev.lockUpdatedAt ? Date.parse(prev.lockUpdatedAt) : NaN;
+    const incLockMs = ia.lockUpdatedAt ? Date.parse(ia.lockUpdatedAt) : NaN;
+    // Never let an older explicit lock timestamp overwrite a newer explicit lock timestamp
+    if (
+      Number.isFinite(prevLockMs) &&
+      (!Number.isFinite(incLockMs) || incLockMs < prevLockMs)
+    ) {
+      continue;
+    }
+    merged.set(ia.id, { ...prev, ...ia });
+  }
+  const tierOrder: Record<string, number> = { CORE_15: 0, MISTRAL_SUB_10: 1, COHERE_MONITOR_5: 2 };
+  return Array.from(merged.values()).sort((a, b) => {
+    const ta = tierOrder[a.tier ?? 'CORE_15'] ?? 0;
+    const tb = tierOrder[b.tier ?? 'CORE_15'] ?? 0;
+    if (ta !== tb) return ta - tb;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+/**
+ * Builds a compact, secret-free snapshot of owner model pool locks, selected models,
+ * and all 30 agents' assignments & lock states for passwordless Firestore sync.
+ */
+export function buildModelLocksSnapshot(
+  providers: ProviderConfig[],
+  models: AiModelRecord[],
+  agents: AiAgentConfig[],
+  nowIso = new Date().toISOString()
+): ModelLocksSnapshot {
+  const referencedIds = new Set<string>();
+  for (const ag of agents) {
+    if (ag.assignedModelId) referencedIds.add(ag.assignedModelId);
+    if (ag.fallbackModelId) referencedIds.add(ag.fallbackModelId);
+  }
+  const selectedModels = models
+    .filter((m) => m && m.id && (m.selectedForPool === true || referencedIds.has(m.id)))
+    .map((m) => ({ ...m }));
+
+  let latestLockIso = '';
+  const trackLatest = (ts: string | null | undefined) => {
+    if (!ts) return;
+    const ms = Date.parse(ts);
+    const cur = latestLockIso ? Date.parse(latestLockIso) : 0;
+    if (Number.isFinite(ms) && ms > cur) latestLockIso = ts;
+  };
+
+  const providerPrefs = providers.map((p) => {
+    const lockTs = p.lockUpdatedAt || (p.userLockedModels ? p.updatedAt : '') || '';
+    trackLatest(lockTs);
+    return {
+      id: p.id,
+      enabled: Boolean(p.enabled),
+      userLockedModels: Boolean(p.userLockedModels),
+      lockUpdatedAt: lockTs,
+    };
+  });
+
+  const agentLocks = agents.map((a) => {
+    const lockTs = a.lockUpdatedAt || (a.assignmentLockedByOwner ? a.updatedAt : '') || '';
+    trackLatest(lockTs);
+    return {
+      id: a.id,
+      tier: a.tier,
+      assignedModelId: a.assignedModelId || '',
+      fallbackModelId: a.fallbackModelId || '',
+      enabled: Boolean(a.enabled),
+      assignmentLockedByOwner: Boolean(a.assignmentLockedByOwner),
+      lockUpdatedAt: lockTs,
+    };
+  });
+
+  return {
+    version: 1,
+    updatedAt: latestLockIso || nowIso,
+    providerPrefs,
+    agentLocks,
+    selectedModels,
+  };
+}
+
+/**
+ * Timestamp-aware merge of a non-secret ModelLocksSnapshot into local server state.
+ * Untouched local defaults (missing lockUpdatedAt) always accept valid cloud locks;
+ * when both sides have explicit lockUpdatedAt timestamps, the strictly newer one wins.
+ */
+export function reconcileModelLocksSnapshot(
+  providers: ProviderConfig[],
+  models: AiModelRecord[],
+  agents: AiAgentConfig[],
+  snapshot: Partial<ModelLocksSnapshot>
+): {
+  updatedProviders: number;
+  updatedAgents: number;
+  restoredModels: number;
+  nextModels: AiModelRecord[];
+} {
+  let updatedProviders = 0;
+  let updatedAgents = 0;
+  let restoredModels = 0;
+
+  const isNewerLock = (localTs: string | null | undefined, incomingTs: string | null | undefined): boolean => {
+    const incMs = incomingTs ? Date.parse(incomingTs) : NaN;
+    if (!Number.isFinite(incMs)) return false;
+    const locMs = localTs ? Date.parse(localTs) : NaN;
+    if (!Number.isFinite(locMs)) return true;
+    return incMs > locMs;
+  };
+
+  if (Array.isArray(snapshot.selectedModels)) {
+    const byId = new Map(models.map((m) => [m.id, m]));
+    const incomingModelIds = new Set<string>();
+    const newerProviderIds = new Set<string>();
+    if (Array.isArray(snapshot.providerPrefs)) {
+      for (const pp of snapshot.providerPrefs) {
+        if (!pp?.id) continue;
+        const localProv = providers.find((p) => p.id === pp.id);
+        if (localProv && isNewerLock(localProv.lockUpdatedAt, pp.lockUpdatedAt)) {
+          newerProviderIds.add(pp.id);
+        }
+      }
+    }
+    for (const sm of snapshot.selectedModels) {
+      if (!sm?.id || !sm.providerId || !sm.modelIdentifier) continue;
+      incomingModelIds.add(sm.id);
+      const prev = byId.get(sm.id);
+      if (!prev) {
+        byId.set(sm.id, { ...sm });
+        restoredModels++;
+      } else if (newerProviderIds.has(sm.providerId)) {
+        byId.set(sm.id, { ...prev, selectedForPool: Boolean(sm.selectedForPool) });
+      }
+    }
+    if (newerProviderIds.size > 0) {
+      for (const [id, m] of byId.entries()) {
+        if (newerProviderIds.has(m.providerId) && m.selectedForPool && !incomingModelIds.has(id)) {
+          byId.set(id, { ...m, selectedForPool: false });
+        }
+      }
+    }
+    models = Array.from(byId.values());
+  }
+
+  if (Array.isArray(snapshot.providerPrefs)) {
+    for (const pref of snapshot.providerPrefs) {
+      if (!pref?.id) continue;
+      const target = providers.find((p) => p.id === pref.id);
+      if (!target) continue;
+      if (isNewerLock(target.lockUpdatedAt, pref.lockUpdatedAt)) {
+        if (typeof pref.enabled === 'boolean') target.enabled = pref.enabled;
+        if (typeof pref.userLockedModels === 'boolean') {
+          target.userLockedModels = pref.userLockedModels;
+        }
+        target.lockUpdatedAt = pref.lockUpdatedAt;
+        target.updatedAt = pref.lockUpdatedAt;
+        updatedProviders++;
+      }
+    }
+  }
+
+  if (Array.isArray(snapshot.agentLocks)) {
+    for (const al of snapshot.agentLocks) {
+      if (!al?.id) continue;
+      const target = agents.find((a) => a.id === al.id);
+      if (!target) continue;
+      if (isNewerLock(target.lockUpdatedAt, al.lockUpdatedAt)) {
+        if (typeof al.assignedModelId === 'string') target.assignedModelId = al.assignedModelId;
+        if (typeof al.fallbackModelId === 'string') target.fallbackModelId = al.fallbackModelId;
+        if (typeof al.enabled === 'boolean') target.enabled = al.enabled;
+        if (typeof al.assignmentLockedByOwner === 'boolean') {
+          target.assignmentLockedByOwner = al.assignmentLockedByOwner;
+        }
+        target.lockUpdatedAt = al.lockUpdatedAt;
+        target.updatedAt = al.lockUpdatedAt;
+        updatedAgents++;
+      }
+    }
+  }
+
+  return { updatedProviders, updatedAgents, restoredModels, nextModels: models };
 }

@@ -24,7 +24,7 @@ export const SUPPORTED_FREE_COMPETITIONS: string[] = [
 export function computeNextMidnightUtc3Iso(nowMs = Date.now()): string {
   const utc3OffsetMs = 3 * 3_600_000;
   const shifted = new Date(nowMs + utc3OffsetMs);
-  shifted.setUTCHours(24, 0, 0, 0);
+  shifted.setUTCHours(24, 5, 0, 0);
   return new Date(shifted.getTime() - utc3OffsetMs).toISOString();
 }
 
@@ -35,9 +35,9 @@ export function buildDefaultSettings(): PipelineSettings {
     cardsThreshold: 0.52,
     attackerThreshold: 0.5,
     shotsThreshold: 0.48,
-    scheduleTimeUtc3: '00:00',
+    scheduleTimeUtc3: '00:05',
     automationEnabled: true,
-    activeModelVersion: 'v3.3-auto',
+    activeModelVersion: 'v3.4-calibrated',
     lastRunIso: null,
     lastSettlementIso: null,
     nextScheduledRunIso: computeNextMidnightUtc3Iso(),

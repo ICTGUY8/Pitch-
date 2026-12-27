@@ -109,6 +109,17 @@ describe('coordinatorEngine', () => {
     assert.equal(classifyCompetitionTier('Copa Libertadores').tier, 3);
     assert.equal(classifyCompetitionTier('Major League Soccer').tier, 3);
     assert.equal(classifyCompetitionTier('Albanian Superliga').tier, 2);
+    assert.equal(classifyCompetitionTier('UEFA Conference League').tier, 2);
+    assert.equal(classifyCompetitionTier('BELGIUM: Jupiler Pro League').tier, 2);
+    assert.equal(classifyCompetitionTier('PORTUGAL: Liga Portugal').tier, 2);
+    assert.equal(classifyCompetitionTier('SCOTLAND: Premiership').tier, 2);
+    assert.equal(classifyCompetitionTier('MALAYSIA: Super League').tier, 4);
+    assert.equal(classifyCompetitionTier('ZAMBIA: Super League').tier, 4);
+    assert.equal(classifyCompetitionTier('INDONESIA: Super League').tier, 4);
+    assert.equal(classifyCompetitionTier('SRI LANKA: Super League - Championship Group').tier, 4);
+    assert.equal(classifyCompetitionTier('NORTHERN IRELAND: NIFL Championship').tier, 4);
+    assert.equal(classifyCompetitionTier('SCOTLAND: Championship').tier, 4);
+    assert.equal(classifyCompetitionTier('PORTUGAL: Liga Portugal 2').tier, 4);
     assert.equal(classifyCompetitionTier('Lithuanian A Lyga').tier, 4);
     assert.equal(classifyCompetitionTier('Premier League U21').tier, 5);
     assert.equal(classifyCompetitionTier('Club Friendlies').tier, 5);

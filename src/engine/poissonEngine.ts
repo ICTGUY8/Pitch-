@@ -95,10 +95,10 @@ export function analyzeFixture(
   calibrationScale = DEFAULT_CALIBRATION_LOGIT_SCALE
 ): PoissonCalculationResult {
   const halfLeagueAvg = clamp(fixture.leagueAvgGoals / 2.0, 0.85, 2.2);
-  const shrunkHomeScored = shrinkRateTowardPrior(fixture.homeAvgGoalsScored, halfLeagueAvg * 1.08, fixture.sampleSizeMatches);
-  const shrunkHomeConceded = shrinkRateTowardPrior(fixture.homeAvgGoalsConceded, halfLeagueAvg * 0.92, fixture.sampleSizeMatches);
-  const shrunkAwayScored = shrinkRateTowardPrior(fixture.awayAvgGoalsScored, halfLeagueAvg * 0.92, fixture.sampleSizeMatches);
-  const shrunkAwayConceded = shrinkRateTowardPrior(fixture.awayAvgGoalsConceded, halfLeagueAvg * 1.08, fixture.sampleSizeMatches);
+  const shrunkHomeScored = shrinkRateTowardPrior(fixture.homeAvgGoalsScored, halfLeagueAvg, fixture.sampleSizeMatches);
+  const shrunkHomeConceded = shrinkRateTowardPrior(fixture.homeAvgGoalsConceded, halfLeagueAvg, fixture.sampleSizeMatches);
+  const shrunkAwayScored = shrinkRateTowardPrior(fixture.awayAvgGoalsScored, halfLeagueAvg, fixture.sampleSizeMatches);
+  const shrunkAwayConceded = shrinkRateTowardPrior(fixture.awayAvgGoalsConceded, halfLeagueAvg, fixture.sampleSizeMatches);
 
   const homeAttack = clamp(shrunkHomeScored / halfLeagueAvg, 0.5, 2.1);
   const homeDefense = clamp(shrunkHomeConceded / halfLeagueAvg, 0.5, 2.1);

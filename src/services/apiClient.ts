@@ -656,3 +656,126 @@ export async function testApiAnythingCallApi(payload: {
   if (!resp.ok) throw new Error(data?.error || 'Failed to test api-anything call');
   return data;
 }
+
+export async function runTwoSeasonCalibrationApi(): Promise<
+  AdminDashboardPayload & {
+    trainingResult?: {
+      totalMatches: number;
+      leaguesCovered: number;
+      brierBefore: number;
+      brierAfter: number;
+      logitScale: number;
+      summary: string;
+    };
+  }
+> {
+  const resp = await fetch('/api/admin/training/run-2-season', {
+    method: 'POST',
+    headers: adminHeaders(false),
+    credentials: 'include',
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || '2-season calibration failed');
+  return data;
+}
+
+export async function auditRepairPastCardsApi(): Promise<
+  AdminDashboardPayload & {
+    repairResult?: {
+      cardsChecked: number;
+      cardsUpdated: number;
+      attackersChecked: number;
+      attackersUpdated: number;
+      summary: string;
+    };
+  }
+> {
+  const resp = await fetch('/api/admin/cards/audit-repair', {
+    method: 'POST',
+    headers: adminHeaders(false),
+    credentials: 'include',
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Card & attacker audit repair failed');
+  return data;
+}
+
+export async function runCohereMonitorsNowApi(): Promise<
+  AdminDashboardPayload & {
+    monitorResult?: {
+      entriesAdded: number;
+      repairedCount: number;
+      summary: string;
+    };
+  }
+> {
+  const resp = await fetch('/api/admin/monitors/run', {
+    method: 'POST',
+    headers: adminHeaders(false),
+    credentials: 'include',
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Monitor audit failed');
+  return data;
+}
+
+export async function repairNonChatAgentsApi(): Promise<
+  AdminDashboardPayload & {
+    repairResult?: { repairedCount: number; repairedNotes: string[]; lockedWarnings?: string[] };
+  }
+> {
+  const resp = await fetch('/api/admin/agents/repair-non-chat', {
+    method: 'POST',
+    headers: adminHeaders(false),
+    credentials: 'include',
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Failed to repair non-chat assignments');
+  return data;
+}
+
+export async function fetchModelLocksApi(): Promise<import('../types/pitch').ModelLocksSnapshot> {
+  const resp = await fetch('/api/admin/model-locks', {
+    method: 'GET',
+    headers: adminHeaders(false),
+    credentials: 'include',
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Failed to read model locks snapshot');
+  return data as import('../types/pitch').ModelLocksSnapshot;
+}
+
+export async function mergeModelLocksApi(
+  snapshot: import('../types/pitch').ModelLocksSnapshot
+): Promise<
+  AdminDashboardPayload & {
+    modelLocksMergeResult?: {
+      updatedProviders: number;
+      updatedAgents: number;
+      restoredModels: number;
+    };
+  }
+> {
+  const resp = await fetch('/api/admin/model-locks/merge', {
+    method: 'POST',
+    headers: adminHeaders(true),
+    credentials: 'include',
+    body: JSON.stringify(snapshot),
+  });
+  if (resp.status === 401) storeSessionBearer(null);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Failed to merge model locks from cloud');
+  return data as AdminDashboardPayload & {
+    modelLocksMergeResult?: {
+      updatedProviders: number;
+      updatedAgents: number;
+      restoredModels: number;
+    };
+  };
+}
+

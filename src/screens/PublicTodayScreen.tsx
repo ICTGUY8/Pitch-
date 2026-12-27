@@ -85,11 +85,17 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
         const predUtc3Date = p.matchDateUtc3 || formatUtc3Date(p.kickoffIso);
         return Boolean(predUtc3Date && predUtc3Date > activeSlateUtc3);
       })
-      .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
+      .sort((a, b) => {
+        const ta = a.competitionTier ?? classifyCompetitionTier(a.competition).tier;
+        const tb = b.competitionTier ?? classifyCompetitionTier(b.competition).tier;
+        if (ta !== tb) return ta - tb;
+        return a.kickoffIso.localeCompare(b.kickoffIso);
+      });
   }, [data, activeSlateUtc3]);
 
   const featuredCards = useMemo(() => {
     const minKickoffMs = nowMs - 3 * 3_600_000;
+    const seenTeams = new Set<string>();
     return (data?.cardPredictions ?? [])
       .filter((c) => {
         if (!isEligibleVerifiedPlayerPick(c)) return false;
@@ -99,7 +105,21 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
         const koMs = Date.parse(c.kickoffIso);
         return !Number.isFinite(koMs) || koMs >= minKickoffMs;
       })
-      .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso))
+      .sort((a, b) => {
+        const ta = classifyCompetitionTier(a.competition).tier;
+        const tb = classifyCompetitionTier(b.competition).tier;
+        if (ta !== tb) return ta - tb;
+        const pa = a.bookingProbability ?? 0;
+        const pb = b.bookingProbability ?? 0;
+        if (Math.abs(pb - pa) > 0.01) return pb - pa;
+        return a.kickoffIso.localeCompare(b.kickoffIso);
+      })
+      .filter((c) => {
+        const teamKey = `${c.matchDateUtc3}__${(c.playerTeam || c.homeTeam).toLowerCase().trim()}`;
+        if (seenTeams.has(teamKey)) return false;
+        seenTeams.add(teamKey);
+        return true;
+      })
       .slice(0, 4);
   }, [data?.cardPredictions, activeSlateUtc3, nowMs]);
 

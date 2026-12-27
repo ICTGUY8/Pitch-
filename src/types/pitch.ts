@@ -65,6 +65,7 @@ export interface ProviderConfig {
   lastError?: string | null;
   providerOptions?: ProviderOptions;
   userLockedModels?: boolean;
+  lockUpdatedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -88,20 +89,50 @@ export interface AiModelRecord {
   updatedAt: string;
 }
 
+export type AgentTier = 'CORE_15' | 'MISTRAL_SUB_10' | 'COHERE_MONITOR_5';
+
 export interface AiAgentConfig {
   id: string;
   agentCode: string;
   name: string;
-  roleGroup: 'COORDINATOR' | 'RESEARCHER' | 'SPECIALIST' | 'CRITIC' | 'JUDGE' | 'POST_MORTEM';
+  roleGroup: 'COORDINATOR' | 'RESEARCHER' | 'SPECIALIST' | 'CRITIC' | 'JUDGE' | 'POST_MORTEM' | 'SUB_AGENT' | 'MONITOR';
   roleDescription: string;
+  tier?: AgentTier;
+  parentAgentId?: string | null;
+  subTaskRole?: string | null;
+  shadowVotesCount?: number;
+  shadowHitsCount?: number;
+  lastAuditAction?: string | null;
   enabled: boolean;
   assignedModelId: string;
   fallbackModelId: string;
   assignmentLockedByOwner?: boolean;
+  lockUpdatedAt?: string | null;
   lastTaskStatus: string;
   tasksCompleted: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ModelLocksSnapshot {
+  version: number;
+  updatedAt: string;
+  providerPrefs: Array<{
+    id: string;
+    enabled: boolean;
+    userLockedModels: boolean;
+    lockUpdatedAt: string;
+  }>;
+  agentLocks: Array<{
+    id: string;
+    tier?: AgentTier;
+    assignedModelId: string;
+    fallbackModelId: string;
+    enabled: boolean;
+    assignmentLockedByOwner: boolean;
+    lockUpdatedAt: string;
+  }>;
+  selectedModels: AiModelRecord[];
 }
 
 export interface FootballFixture {
@@ -540,6 +571,8 @@ export interface PostMortemStructuredMemory {
 export interface PostMortemState {
   lastAnalyzedIso: string | null;
   analyzedPredictionIds: string[];
+  analyzedCardIds?: string[];
+  analyzedAttackerIds?: string[];
   over25WinSignals: string[];
   over25LossWarnings: string[];
   bttsWinSignals: string[];
@@ -565,6 +598,89 @@ export interface PostMortemState {
     updatedAt: string;
   };
   lastSummary: string | null;
+}
+
+export interface MonitorAuditEntry {
+  id: string;
+  monitorAgentId: string;
+  monitorName: string;
+  modelUsed: string;
+  trigger: string;
+  severity: 'INFO' | 'REPAIRED' | 'WARNING';
+  finding: string;
+  actionTaken: string;
+  createdAt: string;
+}
+
+export interface ShadowVoteRecord {
+  id: string;
+  subAgentId: string;
+  parentAgentId: string;
+  targetType: 'MATCH' | 'CARD' | 'ATTACKER';
+  targetId: string;
+  verdict: 'APPROVE' | 'CAUTION' | 'REJECT';
+  confidence: number;
+  note: string;
+  createdAt: string;
+}
+
+export interface LeagueSeasonPrior {
+  code: string;
+  leagueName: string;
+  seasons: string[];
+  sampleSize: number;
+  avgHomeGoals: number;
+  avgAwayGoals: number;
+  totalAvgGoals: number;
+  over25Rate: number;
+  bttsRate: number;
+  homeWinRate: number;
+  drawRate: number;
+  awayWinRate: number;
+  avgTotalCards: number;
+  avgTotalFouls: number;
+  avgTotalShotsOnTarget: number;
+  estimatedRho: number;
+}
+
+export interface RefereePrior {
+  name: string;
+  leagueCodes: string[];
+  sampleSize: number;
+  avgYellows: number;
+  avgReds: number;
+  avgFouls: number;
+  strictnessMultiplier: number;
+}
+
+export interface OddsBandPrior {
+  band: string;
+  sampleSize: number;
+  wins: number;
+  hitRate: number;
+  impliedProbAvg: number;
+  roiPercent: number;
+}
+
+export interface TwoSeasonCalibrationProfile {
+  seasons: string[];
+  totalMatches: number;
+  leaguesCovered: number;
+  logitScale: number;
+  over25Bias: number;
+  bttsBias: number;
+  brierBefore: number;
+  brierAfter: number;
+  avgGlobalGoals: number;
+  avgGlobalYellowCards: number;
+  avgGlobalFouls: number;
+  avgGlobalShotsOnTarget: number;
+  leagues: LeagueSeasonPrior[];
+  topReferees: RefereePrior[];
+  over25OddsBands: OddsBandPrior[];
+  briefingSummary: string;
+  sourceNotes: string[];
+  updatedAt: string;
 }
 
 export interface EncryptedVaultEnvelope {
@@ -696,4 +812,24 @@ export interface AdminDashboardPayload {
     lastTestedAt?: string | null;
     lastLatencyMs?: number;
   };
+  twoSeasonCalibration?: TwoSeasonCalibrationProfile | null;
+  monitorAuditLog?: MonitorAuditEntry[];
+  shadowVotes?: ShadowVoteRecord[];
+  pastCardsRepairSummary?: {
+    cardsVoidTotal: number;
+    cardsSettledWinLoss: number;
+    attackersPendingLegacy: number;
+    attackersSettledWinLoss: number;
+    lastRepairIso?: string | null;
+  };
+  autoSpreadResult?: {
+    updatedCount: number;
+    skippedLockedCount: number;
+  };
+  repairResult?: {
+    repairedCount: number;
+    repairedNotes: string[];
+    lockedWarnings?: string[];
+  };
+  modelLocksUpdatedAt?: string | null;
 }

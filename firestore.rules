@@ -635,7 +635,7 @@ service cloud.firestore {
         && strBound(data.salt, 128)
         && strBound(data.iv, 64)
         && strBound(data.tag, 64)
-        && strBound(data.ct, 200000)
+        && strBound(data.ct, 900000)
         && data.providerCount is number
         && data.customProviderCount is number
         && strBound(data.updatedAt, 64)
@@ -714,6 +714,57 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'version', 'memoryJson', 'thresholdsJson', 'lessonCount',
           'analyzedCount', 'updatedAt', 'syncedAt'
+        ]);
+      allow delete: if isValidId(docId) && isVerifiedOwner();
+    }
+
+    function isValidOwnerPreferences(data) {
+      return data.keys().hasAll([
+          'version',
+          'payloadJson',
+          'lockedProvidersCount',
+          'lockedAgentsCount',
+          'updatedAt',
+          'ownerUid',
+          'syncedAt'
+        ])
+        && data.keys().hasOnly([
+          'version',
+          'payloadJson',
+          'lockedProvidersCount',
+          'lockedAgentsCount',
+          'updatedAt',
+          'ownerUid',
+          'syncedAt'
+        ])
+        && data.version is number
+        && strBound(data.payloadJson, 200000)
+        && data.lockedProvidersCount is number
+        && data.lockedProvidersCount >= 0
+        && data.lockedAgentsCount is number
+        && data.lockedAgentsCount >= 0
+        && strBound(data.updatedAt, 64)
+        && strBound(data.ownerUid, 128)
+        && data.ownerUid == request.auth.uid
+        && data.syncedAt is timestamp;
+    }
+
+    // Owner-only non-secret model pool & 30-agent lock preferences (zero API keys, zero public access)
+    match /owner_preferences/{docId} {
+      allow get: if isValidId(docId) && isVerifiedOwner();
+      allow list: if isVerifiedOwner();
+      allow create: if isValidId(docId)
+        && isVerifiedOwner()
+        && isValidOwnerPreferences(incoming())
+        && incoming().syncedAt == request.time;
+      allow update: if isValidId(docId)
+        && isVerifiedOwner()
+        && isValidOwnerPreferences(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().syncedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'version', 'payloadJson', 'lockedProvidersCount',
+          'lockedAgentsCount', 'updatedAt', 'syncedAt'
         ]);
       allow delete: if isValidId(docId) && isVerifiedOwner();
     }

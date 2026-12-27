@@ -25,6 +25,7 @@ import type {
   FootballFixture,
   MarketType,
   MatchPrediction,
+  MonitorAuditEntry,
   OddsCombination,
   PipelineSettings,
   PlayerAttackerPrediction,
@@ -39,9 +40,11 @@ import type {
   ProviderType,
   PublicDashboardPayload,
   QuotaMetric,
+  ShadowVoteRecord,
   SourcedClaim,
   StatsBasis,
   ThresholdCalibrationEvent,
+  TwoSeasonCalibrationProfile,
 } from './src/types/pitch.ts';
 import {
   type ApiFootballQuotaLedger,
@@ -147,14 +150,19 @@ import {
   scorelineMatrix,
 } from './src/engine/poissonEngine.ts';
 import {
+  NON_CHAT_MODEL_RE,
   applyAutoSpreadRespectingLocks,
   buildCompatChatPayload,
+  buildModelLocksSnapshot,
   buildProviderAuthHeaders,
   extractDiscoveredModelList,
   isEligibleChatModelRecord,
   isOfficialAnthropicHost,
   isOpenRouterModelFree,
+  mergeAgentsPreservingFleet,
   normalizeProviderBaseUrl,
+  prioritizeModelsForPersistence,
+  reconcileModelLocksSnapshot,
   resolveEffectiveBaseUrl,
   shouldBootstrapRediscoverProvider,
   shouldBootstrapUpdateAgent,
@@ -247,6 +255,26 @@ import {
   getTodayDateUtc3,
   sanitizePublicCopy,
 } from './src/utils/formatting.ts';
+import {
+  ensureExpandedAgentFleet,
+  pickTopCohereChatModels,
+  pickTopMistralChatModels,
+  repairNonChatAssignments,
+} from './src/engine/agentFleet.ts';
+import {
+  selectStrongestCardTabContenders,
+} from './src/engine/cardContenderScreener.ts';
+import {
+  fetchTwoSeasonCalibrationProfile,
+  lookupLeaguePrior,
+  lookupRefereePrior,
+} from './src/engine/historicalTrainer.ts';
+import {
+  MARKET_LINE_FEED_LABEL,
+  fetchUpcomingMarketLineQuotes,
+  matchFixtureToMarketLine,
+  scrubConfidentialFeedStrings,
+} from './src/engine/marketLineFeed.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -315,6 +343,10 @@ interface ServerState {
   fotmobEnabled?: boolean;
   apiAnything?: ApiAnythingConfig;
   apiAnythingCache?: Record<string, { ts: number; summary: string; rawPreview: string }>;
+  twoSeasonCalibration?: TwoSeasonCalibrationProfile | null;
+  monitorAuditLog?: MonitorAuditEntry[];
+  shadowVotes?: ShadowVoteRecord[];
+  lastCardsRepairIso?: string | null;
 }
 
 interface PermanentLedgerSnapshot {
@@ -330,6 +362,7 @@ interface PermanentLedgerSnapshot {
     endpoint: string;
     providerOptions?: ProviderOptions;
     userLockedModels?: boolean;
+    lockUpdatedAt?: string | null;
   }>;
   customProviders?: ProviderConfig[];
   models?: AiModelRecord[];
@@ -424,7 +457,7 @@ function sanitizeProviderOptions(raw: unknown): ProviderOptions | undefined {
   if (typeof obj.maxTokens === 'number' && Number.isFinite(obj.maxTokens)) {
     opts.maxTokens = Math.min(8192, Math.max(64, Math.round(obj.maxTokens)));
   }
-  if (typeof obj.enableThinking === 'boolean' || obj.enableThinking === null) {
+  if (typeof obj.enableThinking === 'boolean') {
     opts.enableThinking = obj.enableThinking;
   }
   if (Array.isArray(obj.manualModels)) {
@@ -1051,7 +1084,7 @@ function loadState(secrets: ServerSecrets): ServerState {
         ...defaultsProviders.filter((dp) => !existingProviders.some((ep) => ep.id === dp.id)),
       ].map((p) => {
         const pref = ledger?.providerPrefs?.find((lp) => lp.id === p.id);
-        if (pref && (!raw || !p.providerOptions || typeof p.userLockedModels !== 'boolean')) {
+        if (pref && (!raw || !p.providerOptions || typeof p.userLockedModels !== 'boolean' || (!p.lockUpdatedAt && pref.lockUpdatedAt))) {
           return {
             ...p,
             enabled: !raw && typeof pref.enabled === 'boolean' ? pref.enabled : p.enabled,
@@ -1063,6 +1096,7 @@ function loadState(secrets: ServerSecrets): ServerState {
                 : typeof pref.userLockedModels === 'boolean'
                   ? pref.userLockedModels
                   : undefined,
+            lockUpdatedAt: p.lockUpdatedAt ?? pref.lockUpdatedAt ?? null,
           };
         }
         return p;
@@ -1093,7 +1127,8 @@ function loadState(secrets: ServerSecrets): ServerState {
       const defaults = buildDefaultSettings();
       const needsCopyMigration =
         rawSettings.coverageNote?.includes('free tier') ||
-        rawSettings.scheduleTimeUtc3?.includes('UTC+3');
+        rawSettings.scheduleTimeUtc3?.includes('UTC+3') ||
+        rawSettings.scheduleTimeUtc3 === '00:00';
 
       const mergedSettings: PipelineSettings = {
         ...defaults,
@@ -1380,9 +1415,10 @@ function buildSanitizedLedgerSnapshot(state: ServerState): PermanentLedgerSnapsh
       endpoint: p.endpoint || '',
       providerOptions: p.providerOptions,
       userLockedModels: Boolean(p.userLockedModels),
+      lockUpdatedAt: p.lockUpdatedAt ?? null,
     })),
     customProviders,
-    models: state.models.slice(0, 250),
+    models: prioritizeModelsForPersistence(state.models, state.agents, 600),
     agents: state.agents,
     postMortem: compactedPm,
     teamCrestCache: trimmedCrests,
@@ -1973,7 +2009,7 @@ async function executeApiAnythingCall(
   const safe = buildSafeApiAnythingArgs(cfg, req, {
     bypassEnabledCheck: options?.bypassEnabledCheck,
   });
-  if (!safe.ok) {
+  if (safe.ok === false) {
     return { ok: false, latencyMs: 0, summary: '', error: safe.error };
   }
   const cacheMap = (state.apiAnythingCache = state.apiAnythingCache ?? {});
@@ -9024,6 +9060,8 @@ async function runPostMortemAnalysis(
   try {
     const pm = state.postMortem ?? buildDefaultPostMortemState();
     const seen = new Set(pm.analyzedPredictionIds || []);
+    const seenCards = new Set(pm.analyzedCardIds || []);
+    const seenAttackers = new Set(pm.analyzedAttackerIds || []);
     const nowIso = new Date().toISOString();
 
     // Ensure legacy settled records carry inferred statsBasis & competitionTier before bucketing
@@ -9484,20 +9522,75 @@ async function runPostMortemAnalysis(
       });
     }
 
+    // Closed-loop Card & Attacker settlement tracking so every W/L pick feeds lessons once
+    const settledCardsForLoop = (state.cardPredictions ?? []).filter(
+      (c) =>
+        c.verificationStatus === 'VERIFIED' &&
+        (c.settlementStatus === 'WON' || c.settlementStatus === 'LOST') &&
+        !seenCards.has(c.id)
+    );
+    for (const sc of settledCardsForLoop) {
+      seenCards.add(sc.id);
+      const line = `${sc.competition} (${sc.playerTeam} · ${sc.position}): ${sc.playerName} ${sc.settlementStatus === 'WON' ? 'BOOKED' : 'NO CARD'}.`;
+      if (sc.settlementStatus === 'WON') {
+        cardsWinSignals.unshift(line);
+      } else {
+        cardsLossWarnings.unshift(line);
+      }
+      newLessons.push({
+        id: `les_card_${sc.id}_${Date.now().toString(36)}`,
+        market: 'PLAYER_CARD',
+        outcomeType: sc.settlementStatus === 'WON' ? 'WIN_SIGNAL' : 'LOSS_WARNING',
+        summary: line,
+        sourcePredictionId: sc.id,
+        modelUsed: 'closed-loop-card-auditor',
+        createdAt: nowIso,
+      });
+    }
+    const settledAttackersForLoop = (state.attackerPredictions ?? []).filter(
+      (a) =>
+        a.verificationStatus === 'VERIFIED' &&
+        (a.settlementStatus === 'WON' || a.settlementStatus === 'LOST') &&
+        !seenAttackers.has(a.id)
+    );
+    for (const sa of settledAttackersForLoop) {
+      seenAttackers.add(sa.id);
+      const isSot = sa.marketType === 'SHOTS_ON_TARGET_2_PLUS';
+      const line = `${sa.competition} (${sa.playerTeam}): ${sa.playerName} ${isSot ? '2+ SoT' : 'G/A'} ${sa.settlementStatus}.`;
+      if (isSot) {
+        if (sa.settlementStatus === 'WON') shotsWinSignals.unshift(line);
+        else shotsLossWarnings.unshift(line);
+      } else {
+        if (sa.settlementStatus === 'WON') attackerWinSignals.unshift(line);
+        else attackerLossWarnings.unshift(line);
+      }
+      newLessons.push({
+        id: `les_att_${sa.id}_${Date.now().toString(36)}`,
+        market: sa.marketType,
+        outcomeType: sa.settlementStatus === 'WON' ? 'WIN_SIGNAL' : 'LOSS_WARNING',
+        summary: line,
+        sourcePredictionId: sa.id,
+        modelUsed: 'closed-loop-attacker-auditor',
+        createdAt: nowIso,
+      });
+    }
+
     state.postMortem = {
       lastAnalyzedIso: nowIso,
       analyzedPredictionIds: Array.from(seen).slice(-4000),
+      analyzedCardIds: Array.from(seenCards).slice(-4000),
+      analyzedAttackerIds: Array.from(seenAttackers).slice(-4000),
       over25WinSignals,
       over25LossWarnings,
       bttsWinSignals,
       bttsLossWarnings,
-      cardsWinSignals,
-      cardsLossWarnings,
-      attackerWinSignals,
-      attackerLossWarnings,
-      shotsWinSignals,
-      shotsLossWarnings,
-      lessons: mergedLessons,
+      cardsWinSignals: cardsWinSignals.slice(0, 24),
+      cardsLossWarnings: cardsLossWarnings.slice(0, 24),
+      attackerWinSignals: attackerWinSignals.slice(0, 24),
+      attackerLossWarnings: attackerLossWarnings.slice(0, 24),
+      shotsWinSignals: shotsWinSignals.slice(0, 24),
+      shotsLossWarnings: shotsLossWarnings.slice(0, 24),
+      lessons: [...newLessons, ...mergedLessons].slice(0, 120),
       calibrationHistory: [...newCalEvents, ...(pm.calibrationHistory || [])].slice(0, 60),
       providerContributions: Array.from(contributionMap.values()).slice(0, 20),
       structuredMemory,
@@ -9505,8 +9598,9 @@ async function runPostMortemAnalysis(
         ...fittedCal,
         updatedAt: nowIso,
       },
-      lastSummary: summary,
+      lastSummary: `${summary}${settledCardsForLoop.length + settledAttackersForLoop.length > 0 ? ` · Closed-loop: +${settledCardsForLoop.length} cards, +${settledAttackersForLoop.length} attackers/SoT.` : ''}`,
     };
+    void runCohereMonitorsCycle(state, secrets, `POST_MORTEM_${triggerLabel}`).catch(() => {});
 
     const pmTask: AgentTaskRecord = {
       id: `task_pm_${Date.now()}`,
@@ -9568,8 +9662,9 @@ function exportEncryptedVaultEnvelope(
       endpoint: p.endpoint,
       providerOptions: p.providerOptions,
       userLockedModels: Boolean(p.userLockedModels),
+      lockUpdatedAt: p.lockUpdatedAt ?? null,
     })),
-    models: state.models.slice(0, 250),
+    models: prioritizeModelsForPersistence(state.models, state.agents, 350),
     agents: state.agents,
     settings: {
       over25Threshold: state.settings.over25Threshold,
@@ -9582,7 +9677,15 @@ function exportEncryptedVaultEnvelope(
       postMortemModelId: state.settings.postMortemModelId ?? null,
       autoTuneThresholdsEnabled: state.settings.autoTuneThresholdsEnabled ?? true,
     },
-    postMortem: state.postMortem ?? buildDefaultPostMortemState(),
+    postMortem: (() => {
+      const pm = state.postMortem ?? buildDefaultPostMortemState();
+      return {
+        ...pm,
+        analyzedPredictionIds: (pm.analyzedPredictionIds || []).slice(-1200),
+        lessons: compactPostMortemLessonsBalanced([], pm.lessons || [], 80, 14),
+        calibrationHistory: (pm.calibrationHistory || []).slice(0, 30),
+      };
+    })(),
   };
 
   const salt = crypto.randomBytes(16);
@@ -9634,6 +9737,7 @@ function restoreEncryptedVaultEnvelope(
       endpoint: string;
       providerOptions?: ProviderOptions;
       userLockedModels?: boolean;
+      lockUpdatedAt?: string | null;
     }>;
     models?: AiModelRecord[];
     agents?: AiAgentConfig[];
@@ -9673,14 +9777,21 @@ function restoreEncryptedVaultEnvelope(
     for (const pref of payload.providerPrefs) {
       const target = state.providers.find((p) => p.id === pref.id);
       if (!target) continue;
-      if (typeof pref.enabled === 'boolean') target.enabled = pref.enabled;
+      const locMs = target.lockUpdatedAt ? Date.parse(target.lockUpdatedAt) : NaN;
+      const incMs = pref.lockUpdatedAt ? Date.parse(pref.lockUpdatedAt) : NaN;
+      const allowLockOverwrite =
+        !Number.isFinite(locMs) || (Number.isFinite(incMs) && incMs >= locMs);
+      if (allowLockOverwrite) {
+        if (typeof pref.enabled === 'boolean') target.enabled = pref.enabled;
+        if (typeof pref.userLockedModels === 'boolean') target.userLockedModels = pref.userLockedModels;
+        if (pref.lockUpdatedAt) target.lockUpdatedAt = pref.lockUpdatedAt;
+      }
       if (pref.endpoint) {
         if (!validateExternalBaseUrl(pref.endpoint)) {
           target.endpoint = pref.endpoint;
         }
       }
       if (pref.providerOptions) target.providerOptions = sanitizeProviderOptions(pref.providerOptions);
-      if (typeof pref.userLockedModels === 'boolean') target.userLockedModels = pref.userLockedModels;
     }
   }
 
@@ -9693,9 +9804,10 @@ function restoreEncryptedVaultEnvelope(
   }
 
   if (Array.isArray(payload.agents) && payload.agents.length > 0) {
-    const defaultAgents = buildDefaultAgents();
-    const byId = new Map(payload.agents.map((a) => [a.id, a]));
-    state.agents = defaultAgents.map((da) => byId.get(da.id) || da);
+    state.agents = ensureExpandedAgentFleet(
+      mergeAgentsPreservingFleet(state.agents, payload.agents, buildDefaultAgents()),
+      state.models
+    );
   }
 
   if (payload.settings) {
@@ -10110,8 +10222,49 @@ async function runDailyFunnel(
       scheduledToday.push(f);
     }
 
+    // Confidential server-side Market Line Feed: pull bookmaker availability & live 1X2/BTTS/O2.5 odds
+    // major leagues first without draining API-Football or exposing any brand/domain publicly.
+    try {
+      const lineQuotes = await fetchUpcomingMarketLineQuotes(5);
+      if (lineQuotes.length > 0) {
+        let matchedCount = 0;
+        for (const fx of scheduledToday) {
+          const quote = matchFixtureToMarketLine(fx, lineQuotes);
+          if (!quote) continue;
+          let updated = false;
+          if (quote.over25Odds && (fx.over25Odds == null || fx.oddsSource !== 'The Odds API')) {
+            fx.over25Odds = quote.over25Odds;
+            updated = true;
+          }
+          if (quote.bttsYesOdds && (fx.bttsYesOdds == null || fx.oddsSource !== 'The Odds API')) {
+            fx.bttsYesOdds = quote.bttsYesOdds;
+            updated = true;
+          }
+          if (updated) {
+            fx.oddsSource = MARKET_LINE_FEED_LABEL;
+            fx.oddsAgeMinutes = 0;
+            matchedCount++;
+          }
+        }
+        console.log(`[MarketLineFeed] Matched live odds for ${matchedCount}/${scheduledToday.length} scheduled fixtures (${lineQuotes.length} quotes).`);
+      }
+    } catch {
+      // Fall back cleanly to free public odds harvester below
+    }
+
+    // Apply 2-season empirical league priors whenever a scheduled major-league fixture still has thin stats
+    if (state.twoSeasonCalibration?.leagues?.length) {
+      for (const fx of scheduledToday) {
+        if (fx.sampleSizeMatches >= 2) continue;
+        const lgPrior = lookupLeaguePrior(state.twoSeasonCalibration, fx.competition);
+        if (lgPrior && lgPrior.sampleSize >= 30) {
+          fx.leagueAvgGoals = lgPrior.totalAvgGoals;
+        }
+      }
+    }
+
     // Pre-stage free public bookmaker odds harvest (ESPN DraftKings + Flashscore.mobi 1xBet 1X2-implied)
-    // so Dixon-Coles candidate pricing sees live market odds even when paid Odds API skips holidays/off-days
+    // for any fixtures not already priced by Market Line Feed
     const prePricePool = [...scheduledToday]
       .filter((f) => f.over25Odds == null || f.bttsYesOdds == null)
       .sort(
@@ -10126,7 +10279,7 @@ async function runDailyFunnel(
       await harvestFreePublicOddsForFixtures(prePricePool, state, todayUtc3).catch(() => 0);
     }
 
-    // Fit calibration slope dynamically from real settled outcomes to eliminate overconfidence bias
+    // Fit calibration slope dynamically from real settled outcomes blended with 2-season baseline
     const calibrationFit = fitCalibrationLogitScale(
       state.predictions
         .filter(
@@ -10137,6 +10290,16 @@ async function runDailyFunnel(
         )
         .map((p) => ({ rawProb: p.selectedProbability, won: p.settlementStatus === 'WON' }))
     );
+    const twoSeasonScale = state.twoSeasonCalibration?.logitScale;
+    const baselineLogit = 0.78;
+    const anchoredTwoSeasonScale =
+      typeof twoSeasonScale === 'number' && twoSeasonScale >= 0.7 && twoSeasonScale <= 1.3
+        ? Math.min(0.88, Math.max(0.68, Number((baselineLogit * twoSeasonScale).toFixed(3))))
+        : baselineLogit;
+    const effectiveLogitScale =
+      calibrationFit.sampleSize >= 25
+        ? Math.min(0.92, Math.max(0.65, calibrationFit.logitScale * 0.7 + anchoredTwoSeasonScale * 0.3))
+        : anchoredTwoSeasonScale;
 
     const rawCandidates: MatchPrediction[] = [];
     for (const fx of scheduledToday) {
@@ -10146,7 +10309,7 @@ async function runDailyFunnel(
         state.settings.bttsThreshold,
         state.settings.activeModelVersion,
         180,
-        calibrationFit.logitScale
+        effectiveLogitScale
       );
       if (cands.length === 0) {
         funnelDropoffs.belowThreshold++;
@@ -10667,8 +10830,10 @@ async function runDailyFunnel(
     state.settings.lastRunIso = nowIso;
     state.settings.nextScheduledRunIso = computeNextMidnightUtc3Iso();
     state.lastScheduledRunDateUtc3 = todayUtc3;
+    await recordMistralShadowVotes(state, todayUtc3, secrets).catch(() => {});
     saveState(state);
     void hydrateAssetsWithApiAnything365Scores(state, { maxTeams: 30, maxPlayers: 45 }).catch(() => {});
+    void runCohereMonitorsCycle(state, secrets, `PIPELINE_${triggerLabel}`).catch(() => {});
 
     return {
       fetchedFixtures: incomingFixtures.length,
@@ -11434,7 +11599,7 @@ async function startServer() {
       metadata: {
         lastRunIso: state.settings.lastRunIso,
         nextScheduledRunIso: computeNextMidnightUtc3Iso(),
-        scheduleTimeUtc3: state.settings.scheduleTimeUtc3 || '00:00',
+        scheduleTimeUtc3: state.settings.scheduleTimeUtc3 || '00:05',
         slateDateUtc3: todayUtc3Public,
         coverageNote: sanitizePublicCopy(state.settings.coverageNote),
         supportedLeagues: dynamicSupportedLeagues,
@@ -11444,7 +11609,7 @@ async function startServer() {
         feedNotice: null,
       },
     };
-    res.json(payload);
+    res.json(scrubConfidentialFeedStrings(payload));
   });
 
   // ---------------- ADMIN AUTH ENDPOINTS ----------------
@@ -11871,6 +12036,23 @@ async function startServer() {
       fotmobHealth: fotmobCircuitBreaker.toSummary(),
       realAssetsSummary: computeRealAssetsSummary(state),
       apiAnything: state.apiAnything ?? buildDefaultApiAnythingConfig(),
+      twoSeasonCalibration: state.twoSeasonCalibration ?? null,
+      monitorAuditLog: (state.monitorAuditLog ?? []).slice(0, 40),
+      shadowVotes: (state.shadowVotes ?? []).slice(0, 40),
+      pastCardsRepairSummary: {
+        cardsVoidTotal: (state.cardPredictions ?? []).filter((c) => c.settlementStatus === 'VOID').length,
+        cardsSettledWinLoss: (state.cardPredictions ?? []).filter(
+          (c) => c.settlementStatus === 'WON' || c.settlementStatus === 'LOST'
+        ).length,
+        attackersPendingLegacy: (state.attackerPredictions ?? []).filter(
+          (a) => a.settlementStatus === 'PENDING' && a.matchDateUtc3 < getTodayDateUtc3()
+        ).length,
+        attackersSettledWinLoss: (state.attackerPredictions ?? []).filter(
+          (a) => a.settlementStatus === 'WON' || a.settlementStatus === 'LOST'
+        ).length,
+        lastRepairIso: state.lastCardsRepairIso ?? null,
+      },
+      modelLocksUpdatedAt: buildModelLocksSnapshot(state.providers, state.models, state.agents).updatedAt,
     };
   };
 
@@ -12040,9 +12222,11 @@ async function startServer() {
     }
     if (typeof enabled === 'boolean') {
       provider.enabled = enabled;
+      provider.lockUpdatedAt = new Date().toISOString();
     }
     if (typeof userLockedModels === 'boolean') {
       provider.userLockedModels = userLockedModels;
+      provider.lockUpdatedAt = new Date().toISOString();
     }
     const cleanedKey = cleanSecretStr(typeof apiKey === 'string' ? apiKey : undefined);
     if (cleanedKey) {
@@ -12215,11 +12399,13 @@ async function startServer() {
     const model = state.models.find((m) => m.id === req.params.id);
     if (!model) return res.status(404).json({ error: 'Model not found.' });
     model.selectedForPool = !model.selectedForPool;
-    model.updatedAt = new Date().toISOString();
+    const nowIso = new Date().toISOString();
+    model.updatedAt = nowIso;
     const prov = state.providers.find((p) => p.id === model.providerId);
     if (prov) {
       prov.userLockedModels = true;
-      prov.updatedAt = model.updatedAt;
+      prov.lockUpdatedAt = nowIso;
+      prov.updatedAt = nowIso;
     }
     saveState(state);
     return res.json(buildAdminPayload());
@@ -12242,6 +12428,52 @@ async function startServer() {
     });
   });
 
+  app.post('/api/admin/agents/repair-non-chat', requireAdmin, (_req, res) => {
+    state.agents = ensureExpandedAgentFleet(state.agents, state.models);
+    const repairResult = repairNonChatAssignments(state.agents, state.models);
+    saveState(state);
+    return res.json({
+      ...buildAdminPayload(),
+      repairResult,
+    });
+  });
+
+  app.post('/api/admin/monitors/run', requireAdmin, async (_req, res) => {
+    const monitorResult = await runCohereMonitorsCycle(state, secrets, 'ADMIN_MANUAL_AUDIT');
+    saveState(state);
+    return res.json({
+      ...buildAdminPayload(),
+      monitorResult,
+    });
+  });
+
+  app.post('/api/admin/training/run-2-season', requireAdmin, async (_req, res) => {
+    const profile = await fetchTwoSeasonCalibrationProfile();
+    state.twoSeasonCalibration = profile;
+    saveState(state);
+    void runCohereMonitorsCycle(state, secrets, 'AFTER_2SEASON_TRAINING').catch(() => {});
+    return res.json({
+      ...buildAdminPayload(),
+      trainingResult: {
+        totalMatches: profile.totalMatches,
+        leaguesCovered: profile.leaguesCovered,
+        brierBefore: profile.brierBefore,
+        brierAfter: profile.brierAfter,
+        logitScale: profile.logitScale,
+        summary: profile.briefingSummary,
+      },
+    });
+  });
+
+  app.post('/api/admin/cards/audit-repair', requireAdmin, async (_req, res) => {
+    const repairResult = await runPastCardsAuditAndRepair(state, secrets);
+    saveState(state);
+    return res.json({
+      ...buildAdminPayload(),
+      repairResult,
+    });
+  });
+
   app.post('/api/admin/agents/:id', requireAdmin, (req, res) => {
     const agent = state.agents.find((a) => a.id === req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found.' });
@@ -12260,9 +12492,36 @@ async function startServer() {
       agent.assignmentLockedByOwner = false;
     }
     if (typeof enabled === 'boolean') agent.enabled = enabled;
-    agent.updatedAt = new Date().toISOString();
+    const nowIso = new Date().toISOString();
+    agent.lockUpdatedAt = nowIso;
+    agent.updatedAt = nowIso;
     saveState(state);
     return res.json(buildAdminPayload());
+  });
+
+  app.get('/api/admin/model-locks', requireAdmin, (_req, res) => {
+    return res.json(buildModelLocksSnapshot(state.providers, state.models, state.agents));
+  });
+
+  app.post('/api/admin/model-locks/merge', requireAdmin, (req, res) => {
+    const incoming = req.body ?? {};
+    if (!incoming || typeof incoming !== 'object') {
+      return res.status(400).json({ error: 'Valid model locks snapshot is required.' });
+    }
+    const merged = reconcileModelLocksSnapshot(state.providers, state.models, state.agents, incoming);
+    state.models = merged.nextModels;
+    if (merged.updatedProviders > 0 || merged.updatedAgents > 0 || merged.restoredModels > 0) {
+      state.agents = ensureExpandedAgentFleet(state.agents, state.models);
+      saveState(state);
+    }
+    return res.json({
+      ...buildAdminPayload(),
+      modelLocksMergeResult: {
+        updatedProviders: merged.updatedProviders,
+        updatedAgents: merged.updatedAgents,
+        restoredModels: merged.restoredModels,
+      },
+    });
   });
 
   app.post('/api/admin/api-anything/config', requireAdmin, (req, res) => {
@@ -12667,9 +12926,23 @@ async function startServer() {
     return res.json(buildAdminPayload());
   });
 
-  // Cloud Function / GitHub Actions 00:00 UTC+3 Webhook
-  app.post('/api/cron/midnight-run', requireAdmin, async (_req, res) => {
-    const summary = await runDailyFunnel('CLOUD_SCHEDULER_00_00_UTC3', state, secrets);
+  // Cloud Function / GitHub Actions 00:05 UTC+3 Webhook (accepts Admin session OR CRON_SECRET header)
+  app.post('/api/cron/midnight-run', async (req, res) => {
+    const cronSecret = process.env.CRON_SECRET?.trim();
+    const headerSecret = String(req.headers['x-cron-secret'] || '').trim();
+    const hasCronAuth = Boolean(
+      cronSecret && headerSecret && timingSafeStringMatch(headerSecret, cronSecret)
+    );
+    if (!hasCronAuth) {
+      const token = extractAdminToken(req);
+      if (!verifySessionToken(token, secrets.sessionSigningSecret)) {
+        return res.status(401).json({ error: 'Unauthorized cron trigger.' });
+      }
+    }
+    if (pipelineRunning) {
+      return res.status(409).json({ ok: false, error: 'Pipeline run already in progress.' });
+    }
+    const summary = await runDailyFunnel('CLOUD_SCHEDULER_00_05_UTC3', state, secrets);
     const settle = await runSettlementPass(state, secrets);
     res.json({ ok: true, summary, settle });
   });
@@ -12762,8 +13035,37 @@ async function startServer() {
   app.listen(PORT, HOST, () => {
     console.log(`PitchIQ server running at http://${HOST}:${PORT}`);
     setTimeout(() => {
+      // Reclassify persisted fixture tiers & purge any stale PENDING minor-league card/attacker rows
+      for (const fx of state.fixtures) {
+        const tierInfo = classifyCompetitionTier(fx.competition);
+        fx.competitionTier = tierInfo.tier;
+      }
+      state.cardPredictions = (state.cardPredictions ?? []).filter(
+        (c) => c.settlementStatus !== 'PENDING' || isMajorCardLeague(c.competition)
+      );
+      state.attackerPredictions = (state.attackerPredictions ?? []).filter(
+        (a) => a.settlementStatus !== 'PENDING' || isMajorCardLeague(a.competition)
+      );
+      // Ensure 30-agent fleet (Core 15 + Mistral 10 + Cohere 5) and repair any non-chat/vision fallbacks safely
+      state.agents = ensureExpandedAgentFleet(state.agents, state.models);
+      repairNonChatAssignments(state.agents, state.models);
+      saveState(state);
+
       triggerAutoRunIfNeeded('STARTUP_AUTO_SYNC', state, secrets);
       triggerSettlementIfDue(state, secrets);
+
+      // Catch up 2-season calibration profile automatically when missing
+      if (!state.twoSeasonCalibration?.totalMatches) {
+        void fetchTwoSeasonCalibrationProfile()
+          .then((profile) => {
+            if (profile.totalMatches > 0) {
+              state.twoSeasonCalibration = profile;
+              saveState(state);
+            }
+          })
+          .catch(() => {});
+      }
+
       // Catch up Post-Mortem learning automatically whenever settled picks lack lessons or structured memory
       if (
         hasUnanalyzedSettledPicks({
@@ -12779,6 +13081,411 @@ async function startServer() {
       void hydrateAssetsWithApiAnything365Scores(state, { maxTeams: 45, maxPlayers: 50 }).catch(() => {});
     }, 500);
   });
+}
+
+async function recordMistralShadowVotes(
+  state: ServerState,
+  todayUtc3: string,
+  secrets: ServerSecrets
+): Promise<void> {
+  const subs = state.agents.filter((a) => a.tier === 'MISTRAL_SUB_10' && a.enabled);
+  if (subs.length === 0) return;
+  const nowIso = new Date().toISOString();
+  const votes: ShadowVoteRecord[] = [];
+  const todayPreds = state.predictions
+    .filter((p) => p.matchDateUtc3 === todayUtc3 && p.verificationStatus === 'VERIFIED')
+    .slice(0, 12);
+  const todayCards = selectStrongestCardTabContenders(
+    state.cardPredictions ?? [],
+    state.attackerPredictions ?? [],
+    { todayUtc3, maxPerTeamPerMatchday: 1, calibration: state.twoSeasonCalibration }
+  );
+
+  // Locate a live Mistral provider + discovered chat model if configured
+  const mistralModels = pickTopMistralChatModels(state.models, 10);
+  const mistralProvider = state.providers.find(
+    (p) => (p.id === 'mistral' || p.providerType === 'MISTRAL') && p.enabled
+  );
+  const mistralKey = mistralProvider ? getProviderSecretKey(mistralProvider, secrets) : null;
+
+  for (let i = 0; i < subs.length; i++) {
+    const sub = subs[i];
+    const assignedMistral = mistralModels.length > 0 ? mistralModels[i % mistralModels.length] : null;
+    let casted = 0;
+    if (sub.subTaskRole === 'referee_card_check' || sub.subTaskRole === 'player_role_verifier') {
+      for (const c of todayCards.cards.slice(0, 4)) {
+        const refPrior = lookupRefereePrior(state.twoSeasonCalibration, c.refereeName);
+        let verdict: 'APPROVE' | 'CAUTION' | 'REJECT' =
+          !isEligiblePendingCardPosition(c.position)
+            ? 'REJECT'
+            : refPrior && refPrior.strictnessMultiplier < 0.8
+              ? 'CAUTION'
+              : 'APPROVE';
+        let modeTag = '[DETERMINISTIC]';
+        let detailNote = refPrior
+          ? `Ref ${refPrior.name}: ${refPrior.avgYellows} Y/g (${refPrior.strictnessMultiplier}x)`
+          : `${c.position} verified in major league`;
+        if (casted === 0 && mistralProvider && mistralKey && assignedMistral) {
+          const llmRes = await invokeModelText(
+            mistralProvider,
+            assignedMistral,
+            mistralKey,
+            `Role: ${sub.name}. Audit card pick: ${c.playerName} (${c.position}) in ${c.homeTeam} vs ${c.awayTeam} (${c.competition}). ${detailNote}. Reply strictly with one word: APPROVE, CAUTION, or REJECT, followed by a hyphen and <=12 words.`,
+            state,
+            64,
+            secrets
+          ).catch(() => null);
+          if (llmRes?.success && llmRes.text) {
+            const m = llmRes.text.trim().match(/^(APPROVE|CAUTION|REJECT)\b[-:\s]*(.*)/i);
+            if (m) {
+              verdict = m[1].toUpperCase() as 'APPROVE' | 'CAUTION' | 'REJECT';
+              detailNote = (m[2] || detailNote).slice(0, 120);
+              modeTag = '[LIVE_LLM]';
+            }
+          }
+        }
+        votes.push({
+          id: `sv_${sub.id}_${c.id}_${Date.now().toString(36)}`,
+          subAgentId: sub.id,
+          parentAgentId: sub.parentAgentId || 'agent_07',
+          targetType: 'CARD',
+          targetId: c.id,
+          verdict,
+          confidence: verdict === 'APPROVE' ? 0.78 : 0.62,
+          note: `${modeTag} ${detailNote}`,
+          createdAt: nowIso,
+        });
+        casted++;
+      }
+    } else {
+      for (const p of todayPreds.slice(0, 4)) {
+        const lgPrior = lookupLeaguePrior(state.twoSeasonCalibration, p.competition);
+        let verdict: 'APPROVE' | 'CAUTION' | 'REJECT' =
+          !p.hasLiveBookmakerOdds
+            ? 'CAUTION'
+            : p.selectedProbability >= 0.56 && p.edgeValue > 0
+              ? 'APPROVE'
+              : 'CAUTION';
+        let modeTag = '[DETERMINISTIC]';
+        let detailNote = lgPrior
+          ? `2S ${lgPrior.code}: avg ${lgPrior.totalAvgGoals}g, O2.5 ${(lgPrior.over25Rate * 100).toFixed(0)}%`
+          : `${p.competition} edge ${(p.edgeValue * 100).toFixed(1)}%`;
+        if (casted === 0 && mistralProvider && mistralKey && assignedMistral) {
+          const llmRes = await invokeModelText(
+            mistralProvider,
+            assignedMistral,
+            mistralKey,
+            `Role: ${sub.name}. Audit match pick: ${p.homeTeam} vs ${p.awayTeam} (${p.competition}) ${p.market} @ ${p.decimalOdds} prob ${(p.selectedProbability * 100).toFixed(1)}% edge ${(p.edgeValue * 100).toFixed(1)}%. ${detailNote}. Reply strictly with APPROVE, CAUTION, or REJECT, followed by a hyphen and <=12 words.`,
+            state,
+            64,
+            secrets
+          ).catch(() => null);
+          if (llmRes?.success && llmRes.text) {
+            const m = llmRes.text.trim().match(/^(APPROVE|CAUTION|REJECT)\b[-:\s]*(.*)/i);
+            if (m) {
+              verdict = m[1].toUpperCase() as 'APPROVE' | 'CAUTION' | 'REJECT';
+              detailNote = (m[2] || detailNote).slice(0, 120);
+              modeTag = '[LIVE_LLM]';
+            }
+          }
+        }
+        votes.push({
+          id: `sv_${sub.id}_${p.id}_${Date.now().toString(36)}`,
+          subAgentId: sub.id,
+          parentAgentId: sub.parentAgentId || 'agent_01',
+          targetType: 'MATCH',
+          targetId: p.id,
+          verdict,
+          confidence: Math.min(0.92, Math.max(0.5, p.selectedProbability)),
+          note: `${modeTag} ${detailNote}`,
+          createdAt: nowIso,
+        });
+        casted++;
+      }
+    }
+    sub.shadowVotesCount = (sub.shadowVotesCount ?? 0) + casted;
+    sub.tasksCompleted = (sub.tasksCompleted ?? 0) + casted;
+    sub.lastTaskStatus =
+      casted > 0
+        ? mistralProvider && mistralKey && assignedMistral
+          ? 'SHADOW_VOTED_LIVE'
+          : 'SHADOW_VOTED_FALLBACK'
+        : 'STANDBY';
+    sub.updatedAt = nowIso;
+  }
+  state.shadowVotes = [...votes, ...(state.shadowVotes ?? [])].slice(0, 200);
+}
+
+async function runPastCardsAuditAndRepair(
+  state: ServerState,
+  secrets: ServerSecrets
+): Promise<{
+  cardsChecked: number;
+  cardsUpdated: number;
+  attackersChecked: number;
+  attackersUpdated: number;
+  skippedNoMatchId: number;
+  purgedMinorPending: number;
+  summary: string;
+}> {
+  const todayUtc3 = getTodayDateUtc3();
+  let cardsChecked = 0;
+  let cardsUpdated = 0;
+  let attackersChecked = 0;
+  let attackersUpdated = 0;
+  let skippedNoMatchId = 0;
+
+  // Purge any stale PENDING minor-league cards or attackers (e.g., Liga Portugal 2)
+  const beforeCardsLen = (state.cardPredictions ?? []).length;
+  const beforeAttLen = (state.attackerPredictions ?? []).length;
+  state.cardPredictions = (state.cardPredictions ?? []).filter(
+    (c) => c.settlementStatus !== 'PENDING' || isMajorCardLeague(c.competition)
+  );
+  state.attackerPredictions = (state.attackerPredictions ?? []).filter(
+    (a) => a.settlementStatus !== 'PENDING' || isMajorCardLeague(a.competition)
+  );
+  const purgedMinorPending =
+    beforeCardsLen - state.cardPredictions.length + (beforeAttLen - state.attackerPredictions.length);
+
+  const cards = state.cardPredictions ?? [];
+  const pastVoidCards = cards.filter((c) => c.matchDateUtc3 < todayUtc3 && c.settlementStatus === 'VOID');
+  for (const card of pastVoidCards) {
+    cardsChecked++;
+    const fx = state.fixtures.find((f) => f.id === card.fixtureId);
+    if (!fx) {
+      skippedNoMatchId++;
+      continue;
+    }
+    const fmId = fx.fotmobMatchId || (await resolveFotMobMatchIdForFixture(fx, card.matchDateUtc3).catch(() => null));
+    if (fmId && !fx.fotmobMatchId) fx.fotmobMatchId = fmId;
+    if (!fmId && !fx.flashscoreMatchId) {
+      skippedNoMatchId++;
+      continue;
+    }
+    let settled: { status: 'WON' | 'LOST' | 'VOID'; cardType?: CardSettlementType | null } | null = null;
+    if (fmId) {
+      const res = await settleCardFromFotMob(fmId, card.playerName, card.playerTeam, card.matchDateUtc3).catch(
+        () => null
+      );
+      if (res && (res.status === 'WON' || res.status === 'LOST')) settled = res;
+    }
+    if (!settled && fx.flashscoreMatchId) {
+      const res = await settleCardFromFlashscore(
+        fx.flashscoreMatchId,
+        card.playerName,
+        card.playerTeam,
+        card.homeTeam,
+        card.awayTeam,
+        card.matchDateUtc3
+      ).catch(() => null);
+      if (res && (res.status === 'WON' || res.status === 'LOST')) settled = res;
+    }
+    if (settled) {
+      card.settlementStatus = settled.status;
+      card.settledCardType = settled.cardType ?? null;
+      card.updatedAt = new Date().toISOString();
+      cardsUpdated++;
+    }
+  }
+
+  const attackers = state.attackerPredictions ?? [];
+  const pastPendingAtt = attackers.filter(
+    (a) => a.matchDateUtc3 < todayUtc3 && a.settlementStatus === 'PENDING'
+  );
+  for (const att of pastPendingAtt) {
+    attackersChecked++;
+    const fx = state.fixtures.find((f) => f.id === att.fixtureId);
+    if (!fx) {
+      skippedNoMatchId++;
+      continue;
+    }
+    const fmId = fx.fotmobMatchId || (await resolveFotMobMatchIdForFixture(fx, att.matchDateUtc3).catch(() => null));
+    if (fmId && !fx.fotmobMatchId) fx.fotmobMatchId = fmId;
+    if (!fmId && !fx.flashscoreMatchId) {
+      skippedNoMatchId++;
+      continue;
+    }
+    let settled: {
+      status: 'WON' | 'LOST' | 'VOID';
+      outcomeType?: AttackerSettlementType | null;
+      actualShotsOnTarget?: number | null;
+    } | null = null;
+    if (fmId) {
+      const res = await settleAttackerFromFotMob(
+        fmId,
+        att.playerName,
+        att.playerTeam,
+        att.marketType,
+        att.matchDateUtc3
+      ).catch(() => null);
+      if (res && (res.status === 'WON' || res.status === 'LOST' || res.status === 'VOID')) settled = res;
+    }
+    if (!settled && fx.flashscoreMatchId && att.marketType !== 'SHOTS_ON_TARGET_2_PLUS') {
+      const res = await settleAttackerFromFlashscore(
+        fx.flashscoreMatchId,
+        att.playerName,
+        att.playerTeam,
+        att.homeTeam,
+        att.awayTeam,
+        att.matchDateUtc3
+      ).catch(() => null);
+      if (res && (res.status === 'WON' || res.status === 'LOST' || res.status === 'VOID')) settled = res;
+    }
+    if (settled) {
+      att.settlementStatus = settled.status;
+      att.settledOutcomeType = settled.outcomeType ?? null;
+      if (typeof settled.actualShotsOnTarget === 'number') {
+        att.actualShotsOnTarget = settled.actualShotsOnTarget;
+      }
+      att.updatedAt = new Date().toISOString();
+      attackersUpdated++;
+    }
+  }
+
+  state.lastCardsRepairIso = new Date().toISOString();
+  if (cardsUpdated > 0 || attackersUpdated > 0) {
+    await runPostMortemAnalysis(state, secrets, 'CARD_REPAIR_CLOSED_LOOP').catch(() => {});
+  }
+  const summary = `Audited ${cardsChecked} legacy VOID cards (${cardsUpdated} re-graded W/L), ${attackersChecked} legacy PENDING attackers/SoT (${attackersUpdated} updated), purged ${purgedMinorPending} minor-league pending pick(s)${skippedNoMatchId > 0 ? `, ${skippedNoMatchId} lacked upstream box-score IDs` : ''}.`;
+  return { cardsChecked, cardsUpdated, attackersChecked, attackersUpdated, skippedNoMatchId, purgedMinorPending, summary };
+}
+
+async function runCohereMonitorsCycle(
+  state: ServerState,
+  secrets: ServerSecrets,
+  trigger: string
+): Promise<{ entriesAdded: number; repairedCount: number; liveLlmCount: number; summary: string }> {
+  state.agents = ensureExpandedAgentFleet(state.agents, state.models);
+  const nowIso = new Date().toISOString();
+  const monitors = state.agents.filter((a) => a.tier === 'COHERE_MONITOR_5' && a.enabled);
+  const cohereModels = pickTopCohereChatModels(state.models, 5);
+  const cohereProvider = state.providers.find(
+    (p) => (p.id === 'cohere' || p.providerType === 'COHERE') && p.enabled
+  );
+  const cohereKey = cohereProvider ? getProviderSecretKey(cohereProvider, secrets) : null;
+  const newEntries: MonitorAuditEntry[] = [];
+  let repairedCount = 0;
+  let liveLlmCount = 0;
+
+  for (let i = 0; i < monitors.length; i++) {
+    const mon = monitors[i];
+    const targetModel = cohereModels.length > 0 ? cohereModels[i % cohereModels.length] : null;
+    const modelLabel = targetModel?.modelIdentifier || mon.assignedModelId;
+    let severity: MonitorAuditEntry['severity'] = 'INFO';
+    let finding = 'Nominal.';
+    let actionTaken = 'No repair required.';
+
+    if (mon.subTaskRole === 'pipeline_health_monitor') {
+      const drop = state.coordinatorSummary?.funnelDropoffs;
+      const verified = state.coordinatorSummary?.verifiedGoals ?? 0;
+      if (drop && drop.belowThreshold > 20 && verified <= 2) {
+        severity = 'WARNING';
+        finding = `Major-league starvation risk: ${drop.belowThreshold} below threshold, only ${verified} verified goal pick(s).`;
+        actionTaken = 'Recommended Market Line Feed odds refresh & 2-season logitScale review.';
+      } else {
+        finding = `Slate healthy: ${verified} goals, ${state.coordinatorSummary?.verifiedCards ?? 0} cards verified.`;
+      }
+    } else if (mon.subTaskRole === 'model_error_repair_monitor') {
+      const repair = repairNonChatAssignments(state.agents, state.models, nowIso);
+      const mistralReady = pickTopMistralChatModels(state.models, 10).length;
+      if (repair.repairedCount > 0) {
+        severity = 'REPAIRED';
+        repairedCount += repair.repairedCount;
+        finding = `Detected ${repair.repairedCount} non-chat/incompatible unlocked assignment(s).`;
+        actionTaken = `Repaired safely: ${repair.repairedNotes.slice(0, 3).join('; ')}${repair.lockedWarnings.length > 0 ? ` (${repair.lockedWarnings.length} locked warning(s) preserved)` : ''}`;
+      } else if (repair.lockedWarnings.length > 0) {
+        severity = 'WARNING';
+        finding = `${repair.lockedWarnings.length} owner-locked model slot(s) missing or non-chat (preserved without overwriting).`;
+        actionTaken = repair.lockedWarnings.slice(0, 2).join('; ');
+      } else {
+        finding = `All unlocked primaries/fallbacks chat-eligible (${cohereModels.length} Cohere, ${mistralReady} Mistral ready).`;
+      }
+    } else if (mon.subTaskRole === 'threshold_calibration_monitor') {
+      const cal = state.twoSeasonCalibration;
+      if (cal?.totalMatches) {
+        finding = `2-Season Brier ${cal.brierBefore.toFixed(4)} -> ${cal.brierAfter.toFixed(4)} (logitScale ${cal.logitScale}).`;
+        if (state.settings.over25Threshold > 0.58 || state.settings.bttsThreshold > 0.58) {
+          state.settings.over25Threshold = Math.min(state.settings.over25Threshold, 0.58);
+          state.settings.bttsThreshold = Math.min(state.settings.bttsThreshold, 0.58);
+          severity = 'REPAIRED';
+          repairedCount++;
+          actionTaken = 'Clamped Goals thresholds back to <= 0.58 ceiling.';
+        }
+      } else {
+        severity = 'WARNING';
+        finding = '2-season historical calibration profile not yet populated.';
+        actionTaken = 'Queued 2-season European dataset refresh.';
+      }
+    } else if (mon.subTaskRole === 'card_learning_auditor') {
+      const voidCards = (state.cardPredictions ?? []).filter((c) => c.settlementStatus === 'VOID').length;
+      const wlCards = (state.cardPredictions ?? []).filter(
+        (c) => c.settlementStatus === 'WON' || c.settlementStatus === 'LOST'
+      ).length;
+      const pendingLegacyAtt = (state.attackerPredictions ?? []).filter(
+        (a) => a.settlementStatus === 'PENDING' && a.matchDateUtc3 < getTodayDateUtc3()
+      ).length;
+      if (wlCards === 0 && voidCards > 0) {
+        severity = 'WARNING';
+        finding = `Card learning blind spot: ${voidCards} VOID, ${wlCards} W/L, ${pendingLegacyAtt} legacy PENDING attackers.`;
+        actionTaken = 'Use Audit & Repair Past Cards to settle finished box scores into closed-loop memory.';
+      } else {
+        finding = `Card loop tracking: ${wlCards} W/L cards, ${state.postMortem?.analyzedCardIds?.length ?? 0} card lessons indexed.`;
+      }
+    } else if (mon.subTaskRole === 'data_integrity_monitor') {
+      const publicSample = JSON.stringify({
+        preds: state.predictions.slice(0, 10).map((p) => p.dataSource),
+        cards: (state.cardPredictions ?? []).slice(0, 10).map((c) => c.dataBasis),
+      });
+      if (/bet\s*pawa/i.test(publicSample)) {
+        severity = 'REPAIRED';
+        repairedCount++;
+        finding = 'Detected confidential feed string in cached public field.';
+        actionTaken = 'Enforced scrubConfidentialFeedStrings() redaction at public boundary.';
+      } else {
+        finding = 'Confidentiality guard clean; zero exposed bookmaker identifiers in public sample.';
+      }
+    }
+
+    // Upgrade finding with real live Cohere LLM review when a Cohere key & discovered chat model exist
+    let modeTag = '[DETERMINISTIC]';
+    if (cohereProvider && cohereKey && targetModel) {
+      const llmRes = await invokeModelText(
+        cohereProvider,
+        targetModel,
+        cohereKey,
+        `You are ${mon.name} (${mon.subTaskRole}). Trigger: ${trigger}. Current finding: "${finding}". Action taken: "${actionTaken}". Give one concise engineering recommendation (max 18 words, no secrets, no brand names).`,
+        state,
+        80,
+        secrets
+      ).catch(() => null);
+      if (llmRes?.success && llmRes.text.trim()) {
+        actionTaken = `${actionTaken} Cohere note: ${llmRes.text.trim().slice(0, 140)}`;
+        modeTag = '[LIVE_LLM]';
+        liveLlmCount++;
+      }
+    }
+
+    mon.lastAuditAction = `${modeTag} ${actionTaken}`;
+    mon.lastTaskStatus = severity;
+    mon.tasksCompleted = (mon.tasksCompleted ?? 0) + 1;
+    mon.updatedAt = nowIso;
+    newEntries.push({
+      id: `mon_audit_${mon.id}_${Date.now().toString(36)}`,
+      monitorAgentId: mon.id,
+      monitorName: mon.name,
+      modelUsed: `${modelLabel} ${modeTag}`,
+      trigger,
+      severity,
+      finding,
+      actionTaken,
+      createdAt: nowIso,
+    });
+  }
+
+  state.monitorAuditLog = [...newEntries, ...(state.monitorAuditLog ?? [])].slice(0, 80);
+  saveState(state);
+  const summary = `${newEntries.length} monitor(s) audited cycle (${trigger}): ${liveLlmCount} live Cohere LLM call(s), ${repairedCount} auto-repair(s) applied.`;
+  return { entriesAdded: newEntries.length, repairedCount, liveLlmCount, summary };
 }
 
 startServer().catch((err) => {

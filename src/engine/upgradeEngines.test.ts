@@ -13,11 +13,15 @@ import {
 import {
   applyAutoSpreadRespectingLocks,
   buildCompatChatPayload,
+  buildModelLocksSnapshot,
   buildProviderAuthHeaders,
   extractDiscoveredModelList,
   isEligibleChatModelRecord,
   isOpenRouterModelFree,
+  mergeAgentsPreservingFleet,
   normalizeProviderBaseUrl,
+  prioritizeModelsForPersistence,
+  reconcileModelLocksSnapshot,
   resolveEffectiveBaseUrl,
   shouldBootstrapRediscoverProvider,
   shouldBootstrapUpdateAgent,
@@ -420,6 +424,8 @@ describe('Provider Helpers & Owner Lock Preservation', () => {
       fallbackModelId: 'keep_fb',
       assignmentLockedByOwner: true,
       enabled: true,
+      lastTaskStatus: 'IDLE',
+      tasksCompleted: 0,
       createdAt: '',
       updatedAt: '',
     };
@@ -437,9 +443,15 @@ describe('Provider Helpers & Owner Lock Preservation', () => {
         providerName: 'Groq',
         modelIdentifier: 'llama-3.3-70b',
         displayName: 'Llama 3.3',
+        freeAvailable: true,
+        contextCapacity: 128000,
+        supportsReasoning: false,
+        supportsStructuredOutput: true,
+        supportsTools: false,
         available: true,
         selectedForPool: true,
         latencyMs: 100,
+        lastTestedStatus: 'OK',
         createdAt: '',
         updatedAt: '',
       },
@@ -449,9 +461,15 @@ describe('Provider Helpers & Owner Lock Preservation', () => {
         providerName: 'Groq',
         modelIdentifier: 'qwen-3',
         displayName: 'Qwen 3',
+        freeAvailable: true,
+        contextCapacity: 128000,
+        supportsReasoning: false,
+        supportsStructuredOutput: true,
+        supportsTools: false,
         available: true,
         selectedForPool: true,
         latencyMs: 120,
+        lastTestedStatus: 'OK',
         createdAt: '',
         updatedAt: '',
       },
@@ -463,6 +481,161 @@ describe('Provider Helpers & Owner Lock Preservation', () => {
     assert.equal(aLocked.fallbackModelId, 'keep_fb');
     assert.equal(aFree.assignedModelId, 'm1');
     assert.equal(aFree.fallbackModelId, 'm2');
+  });
+
+  it('blocks rediscovery when userLockedModels is true even with zero eligible models', () => {
+    const lockedEmpty: ProviderConfig = {
+      id: 'p_empty',
+      providerType: 'COHERE',
+      name: 'Cohere',
+      endpoint: 'https://api.cohere.ai/compatibility/v1',
+      enabled: true,
+      priority: 1,
+      hasKey: true,
+      maskedKeyHint: 'sk-...1',
+      status: 'UNTESTED',
+      lastLatencyMs: 0,
+      failureCount: 0,
+      userLockedModels: true,
+      createdAt: '',
+      updatedAt: '',
+    };
+    assert.equal(shouldBootstrapRediscoverProvider(lockedEmpty, 0), false);
+    assert.equal(shouldBootstrapRediscoverProvider(lockedEmpty, 3), false);
+  });
+
+  it('retains selected and agent-assigned models past persistence cap', () => {
+    const manyModels: AiModelRecord[] = Array.from({ length: 300 }, (_, i) => ({
+      id: `m_${i}`,
+      providerId: 'or',
+      providerName: 'OpenRouter',
+      modelIdentifier: `vendor/model-${i}`,
+      displayName: `Model ${i}`,
+      freeAvailable: true,
+      selectedForPool: i === 295,
+      contextCapacity: 128000,
+      supportsReasoning: true,
+      supportsStructuredOutput: true,
+      supportsTools: true,
+      available: true,
+      latencyMs: 100,
+      lastTestedStatus: 'OK',
+      createdAt: '',
+      updatedAt: '',
+    }));
+    const kept = prioritizeModelsForPersistence(
+      manyModels,
+      [{ assignedModelId: 'm_298', fallbackModelId: 'm_299' }],
+      20
+    );
+    const ids = new Set(kept.map((m) => m.id));
+    assert.equal(kept.length, 20);
+    assert.ok(ids.has('m_295'));
+    assert.ok(ids.has('m_298'));
+    assert.ok(ids.has('m_299'));
+  });
+
+  it('preserves all 30 agents during mergeAgentsPreservingFleet and reconciles lock snapshots by timestamp', () => {
+    const baseModel: AiModelRecord = {
+      id: 'm_new',
+      providerId: 'p1',
+      providerName: 'Groq',
+      modelIdentifier: 'llama-3.3',
+      displayName: 'Llama 3.3',
+      freeAvailable: true,
+      selectedForPool: true,
+      contextCapacity: 128000,
+      supportsReasoning: true,
+      supportsStructuredOutput: true,
+      supportsTools: true,
+      available: true,
+      latencyMs: 80,
+      lastTestedStatus: 'OK',
+      createdAt: '',
+      updatedAt: '',
+    };
+    const core: AiAgentConfig = {
+      id: 'agent_01',
+      agentCode: 'AGENT_01',
+      name: 'Core',
+      roleGroup: 'COORDINATOR',
+      roleDescription: '',
+      tier: 'CORE_15',
+      assignedModelId: 'old',
+      fallbackModelId: 'old_fb',
+      assignmentLockedByOwner: false,
+      enabled: true,
+      lastTaskStatus: 'IDLE',
+      tasksCompleted: 0,
+      createdAt: '',
+      updatedAt: '',
+    };
+    const sub: AiAgentConfig = {
+      ...core,
+      id: 'sub_01',
+      agentCode: 'SUB_01',
+      tier: 'MISTRAL_SUB_10',
+      assignedModelId: 'mistral_keep',
+      assignmentLockedByOwner: true,
+      lockUpdatedAt: '2026-12-27T12:00:00Z',
+    };
+    // Incoming restore only contains core — sub_01 MUST survive!
+    const merged = mergeAgentsPreservingFleet(
+      [core, sub],
+      [{ ...core, assignedModelId: 'm_new', assignmentLockedByOwner: true, lockUpdatedAt: '2026-12-27T11:00:00Z' }],
+      [core]
+    );
+    assert.equal(merged.length, 2);
+    assert.equal(merged.find((a) => a.id === 'sub_01')?.assignmentLockedByOwner, true);
+    assert.equal(merged.find((a) => a.id === 'sub_01')?.assignedModelId, 'mistral_keep');
+    assert.equal(merged.find((a) => a.id === 'agent_01')?.assignedModelId, 'm_new');
+
+    // Timestamp-aware reconciliation
+    const localProv: ProviderConfig = {
+      id: 'p1',
+      providerType: 'GROQ',
+      name: 'Groq',
+      endpoint: 'https://api.groq.com/openai/v1',
+      enabled: true,
+      priority: 1,
+      hasKey: true,
+      maskedKeyHint: 'gsk_...1',
+      status: 'CONNECTED',
+      lastLatencyMs: 90,
+      failureCount: 0,
+      userLockedModels: false,
+      lockUpdatedAt: null,
+      createdAt: '',
+      updatedAt: '2026-12-27T15:00:00Z', // newer boot timestamp must NOT block cloud lock!
+    };
+    const staleLocalModel: AiModelRecord = { ...baseModel, id: 'm_unchecked', selectedForPool: true };
+    const snap = buildModelLocksSnapshot(
+      [{ ...localProv, userLockedModels: true, lockUpdatedAt: '2026-12-27T10:00:00Z' }],
+      [baseModel],
+      [{ ...core, assignedModelId: 'm_new', assignmentLockedByOwner: true, lockUpdatedAt: '2026-12-27T10:00:00Z' }]
+    );
+    const localAgents = [{ ...core }, { ...sub }];
+    const rec = reconcileModelLocksSnapshot([localProv], [staleLocalModel], localAgents, snap);
+    assert.equal(rec.updatedProviders, 1);
+    assert.equal(rec.updatedAgents, 1);
+    assert.equal(rec.restoredModels, 1);
+    assert.equal(localProv.userLockedModels, true);
+    assert.equal(localAgents[0].assignmentLockedByOwner, true);
+    assert.equal(localAgents[0].assignedModelId, 'm_new');
+    assert.equal(localAgents[1].assignmentLockedByOwner, true); // preserved untouched!
+    assert.equal(rec.nextModels.find((m) => m.id === 'm_unchecked')?.selectedForPool, false);
+
+    // Older snapshot must NOT overwrite newer local lock
+    const olderSnap = buildModelLocksSnapshot(
+      [{ ...localProv, userLockedModels: false, lockUpdatedAt: '2026-12-27T09:00:00Z' }],
+      [baseModel],
+      [{ ...core, assignmentLockedByOwner: false, lockUpdatedAt: '2026-12-27T09:00:00Z' }]
+    );
+    const rec2 = reconcileModelLocksSnapshot([localProv], rec.nextModels, localAgents, olderSnap);
+    assert.equal(rec2.updatedProviders, 0);
+    assert.equal(rec2.updatedAgents, 0);
+    assert.equal(localProv.userLockedModels, true);
+    assert.equal(localAgents[0].assignmentLockedByOwner, true);
   });
 });
 

@@ -5,6 +5,8 @@ import {
   isAllowedKickoffTimeUtc3,
   resolveActiveSlateDateUtc3,
 } from '../engine/dailyWindowAndCardRules';
+import { classifyCompetitionTier } from '../engine/coordinatorEngine';
+import { sortMajorLeaguesFirst } from '../engine/cardContenderScreener';
 import { MatchCard, MatchCardSkeleton } from '../components/MatchCard';
 import { GoalpostOverIcon, MutualStrikeBttsIcon } from '../components/PitchIcons';
 import over25GoalsBannerUrl from '../assets/images/over25_goals_4k_1797555527600.jpg';
@@ -34,39 +36,37 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
   const filtered = useMemo(() => {
     if (!data) return [];
     const minKickoffMs = Date.now() - 3 * 3_600_000;
-    return data.predictions
-      .filter((p) => {
-        if (
-          p.verificationStatus !== 'VERIFIED' ||
-          p.settlementStatus !== 'PENDING' ||
-          p.market !== market
-        ) {
-          return false;
-        }
-        const koMs = Date.parse(p.kickoffIso);
-        return (
-          isAllowedKickoffTimeUtc3(p.kickoffIso, activeSlateUtc3) &&
-          (!Number.isFinite(koMs) || koMs >= minKickoffMs)
-        );
-      })
-      .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
+    const eligible = data.predictions.filter((p) => {
+      if (
+        p.verificationStatus !== 'VERIFIED' ||
+        p.settlementStatus !== 'PENDING' ||
+        p.market !== market
+      ) {
+        return false;
+      }
+      const koMs = Date.parse(p.kickoffIso);
+      return (
+        isAllowedKickoffTimeUtc3(p.kickoffIso, activeSlateUtc3) &&
+        (!Number.isFinite(koMs) || koMs >= minKickoffMs)
+      );
+    });
+    return sortMajorLeaguesFirst(eligible);
   }, [data, market, activeSlateUtc3]);
 
   const upcomingMarketPicks = useMemo(() => {
     if (!data) return [];
-    return data.predictions
-      .filter((p) => {
-        if (
-          p.verificationStatus !== 'VERIFIED' ||
-          p.settlementStatus !== 'PENDING' ||
-          p.market !== market
-        ) {
-          return false;
-        }
-        const predUtc3Date = p.matchDateUtc3 || formatUtc3Date(p.kickoffIso);
-        return Boolean(predUtc3Date && predUtc3Date > activeSlateUtc3);
-      })
-      .sort((a, b) => a.kickoffIso.localeCompare(b.kickoffIso));
+    const eligible = data.predictions.filter((p) => {
+      if (
+        p.verificationStatus !== 'VERIFIED' ||
+        p.settlementStatus !== 'PENDING' ||
+        p.market !== market
+      ) {
+        return false;
+      }
+      const predUtc3Date = p.matchDateUtc3 || formatUtc3Date(p.kickoffIso);
+      return Boolean(predUtc3Date && predUtc3Date > activeSlateUtc3);
+    });
+    return sortMajorLeaguesFirst(eligible);
   }, [data, market, activeSlateUtc3]);
 
   const leagueGroups = useMemo(() => {
@@ -77,7 +77,12 @@ export const PublicMarketScreen: React.FC<PublicMarketScreenProps> = ({
       arr.push(pred);
       map.set(comp, arr);
     }
-    return Array.from(map.entries());
+    return Array.from(map.entries()).sort(([compA], [compB]) => {
+      const ta = classifyCompetitionTier(compA).tier;
+      const tb = classifyCompetitionTier(compB).tier;
+      if (ta !== tb) return ta - tb;
+      return compA.localeCompare(compB);
+    });
   }, [filtered]);
 
   const activeCountDisplay = loading ? '...' : String(filtered.length);
