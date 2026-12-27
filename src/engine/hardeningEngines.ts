@@ -126,6 +126,7 @@ export interface TenCriticEvaluationInput {
   hasLiveBookmakerOdds: boolean;
   edgeValue: number;
   minEdge: number;
+  fairImpliedProbability?: number | null;
   sampleSizeMatches: number;
   statsBasis?: StatsBasis;
   competitionTier: CompetitionTier;
@@ -216,9 +217,13 @@ export function evaluateTenDistinctCritics(
     },
     {
       index: 8,
-      name: 'calibrated probability threshold',
-      passed: input.effectiveProbability >= input.minMarketThreshold,
-      reason: `Adjusted prob ${(input.effectiveProbability * 100).toFixed(1)}% vs threshold ${(input.minMarketThreshold * 100).toFixed(1)}%.`,
+      name: 'value vs fair implied probability',
+      passed: input.hasLiveBookmakerOdds
+        ? input.effectiveProbability >= (input.fairImpliedProbability ?? (1 / Math.max(1.01, input.decimalOdds)))
+        : input.effectiveProbability >= input.minMarketThreshold,
+      reason: input.hasLiveBookmakerOdds
+        ? `Adjusted prob ${(input.effectiveProbability * 100).toFixed(1)}% vs fair implied ${(((input.fairImpliedProbability ?? (1 / Math.max(1.01, input.decimalOdds)))) * 100).toFixed(1)}%.`
+        : `Adjusted prob ${(input.effectiveProbability * 100).toFixed(1)}% vs threshold ${(input.minMarketThreshold * 100).toFixed(1)}%.`,
       hardGate: true,
     },
     {

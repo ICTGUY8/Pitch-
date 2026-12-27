@@ -189,6 +189,25 @@ export const FOTMOB_LEAGUE_CATALOG: FotMobLeagueSeed[] = [
   { id: 46, slug: 'superliga', countryAliases: ['denmark', 'den'], nameAliases: ['superliga'], priority: 3 },
 ];
 
+/**
+ * Maps FotMob lineup `positionId` codes into concrete tactical roles:
+ *   10-19 = Goalkeeper
+ *   30-39 = Defender (CB/RB/LB/RWB/LWB)
+ *   50-79 = Midfielder (DM/CM/WM/WB)
+ *   80-89 = Attacking Midfielder (AM/Winger)
+ *   90+   = Forward (ST/CF)
+ */
+export function mapFotMobPositionId(positionId: number | null | undefined): string {
+  if (typeof positionId !== 'number' || !Number.isFinite(positionId) || positionId <= 0) {
+    return 'Starter';
+  }
+  if (positionId < 20) return 'Goalkeeper';
+  if (positionId < 45) return 'Defender';
+  if (positionId < 80) return 'Midfielder';
+  if (positionId < 95) return 'Attacking Midfielder';
+  return 'Forward';
+}
+
 export function resolveFotMobLeagueEntry(competitionName: string): FotMobLeagueSeed | null {
   const raw = String(competitionName || '').trim();
   if (!raw) return null;
@@ -255,10 +274,18 @@ export function resolveFotMobLeagueEntry(competitionName: string): FotMobLeagueS
   }
 
   // Pass 2: Prefix match for stage/group suffixes (e.g. "Champions League - League Phase")
+  // Never allow second-division or reserve suffixes (e.g. "Liga Portugal 2", "Premier League 2") to match tier-1 entries.
+  const hasLowerDivSuffix = /\b(2|ii|3|iii|b|c|reserves|sub-23|u23|u21|cup)\b$/i.test(normLeague);
   for (const entry of FOTMOB_LEAGUE_CATALOG) {
-    const prefixMatch = entry.nameAliases.some(
-      (alias) => normLeague.startsWith(alias + ' ') || (alias.length >= 12 && normLeague.includes(alias))
-    );
+    const prefixMatch = entry.nameAliases.some((alias) => {
+      if (!(normLeague.startsWith(alias + ' ') || (alias.length >= 12 && normLeague.includes(alias)))) {
+        return false;
+      }
+      if (hasLowerDivSuffix && !/\b(2|ii|3|iii|b|cup)\b/i.test(alias)) {
+        return false;
+      }
+      return true;
+    });
     if (!prefixMatch) continue;
     if (countryPart) {
       if (entry.countryAliases.some((ca) => countryPart === ca || countryPart.includes(ca))) {

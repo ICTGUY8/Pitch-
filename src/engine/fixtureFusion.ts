@@ -21,6 +21,21 @@ export function normalizeTeamName(raw: string): string {
   const noDiacritics = transliterated
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
+  const preNormalized = noDiacritics
+    .replace(/[^a-z0-9 ]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (
+    preNormalized === 'sporting cp' ||
+    preNormalized === 'sporting clube de portugal' ||
+    preNormalized === 'sporting lisbon'
+  ) {
+    return 'sporting cp';
+  }
+  if (preNormalized === 'sporting charleroi' || preNormalized === 'charleroi') {
+    return 'sporting charleroi';
+  }
+
   const cleaned = noDiacritics
     .replace(
       /\b(fc|cf|sc|ac|afc|ssc|cd|ud|rc|rcd|as|us|ss|fk|sk|bk|sv|tsg|vfl|vfb|fsv|bsc|rb|calcio|tilburg|club|sporting|1963)\b/g,
@@ -61,7 +76,6 @@ export function normalizeTeamName(raw: string): string {
       return 'borussia dortmund';
     case 'west bromwich':
     case 'west brom':
-      return 'west bromwich';
     case 'west bromwich albion':
       return 'west bromwich';
     case 'willem ii':
@@ -70,7 +84,102 @@ export function normalizeTeamName(raw: string): string {
       return 'werder bremen';
     case 'nott m forest':
     case 'nottingham forest':
+    case 'nottingham':
       return 'nottingham forest';
+    case 'coventry':
+    case 'coventry city':
+      return 'coventry city';
+    case 'hearts':
+    case 'heart of midlothian':
+      return 'heart of midlothian';
+    case 'west ham':
+    case 'west ham united':
+      return 'west ham united';
+    case 'newcastle':
+    case 'newcastle united':
+      return 'newcastle united';
+    case 'leicester':
+    case 'leicester city':
+      return 'leicester city';
+    case 'leeds':
+    case 'leeds united':
+      return 'leeds united';
+    case 'brighton':
+    case 'brighton and hove albion':
+    case 'brighton hove albion':
+      return 'brighton hove albion';
+    case 'hull':
+    case 'hull city':
+      return 'hull city';
+    case 'ipswich':
+    case 'ipswich town':
+      return 'ipswich town';
+    case 'cardiff':
+    case 'cardiff city':
+      return 'cardiff city';
+    case 'lincoln':
+    case 'lincoln city':
+      return 'lincoln city';
+    case 'bolton':
+    case 'bolton wanderers':
+      return 'bolton wanderers';
+    case 'charlton':
+    case 'charlton athletic':
+      return 'charlton athletic';
+    case 'qpr':
+    case 'queens park rangers':
+      return 'queens park rangers';
+    case 'derby':
+    case 'derby county':
+      return 'derby county';
+    case 'blackburn':
+    case 'blackburn rovers':
+      return 'blackburn rovers';
+    case 'birmingham':
+    case 'birmingham city':
+      return 'birmingham city';
+    case 'stoke':
+    case 'stoke city':
+      return 'stoke city';
+    case 'swansea':
+    case 'swansea city':
+      return 'swansea city';
+    case 'norwich':
+    case 'norwich city':
+      return 'norwich city';
+    case 'oxford':
+    case 'oxford united':
+      return 'oxford united';
+    case 'plymouth':
+    case 'plymouth argyle':
+      return 'plymouth argyle';
+    case 'huddersfield':
+    case 'huddersfield town':
+      return 'huddersfield town';
+    case 'sheffield wed':
+    case 'sheffield wednesday':
+      return 'sheffield wednesday';
+    case 'sheffield utd':
+    case 'sheffield united':
+      return 'sheffield united';
+    case 'estrela':
+    case 'estrela da amadora':
+      return 'estrela da amadora';
+    case 'st liege':
+    case 'standard liege':
+      return 'standard liege';
+    case 'royale union sg':
+    case 'union st gilloise':
+    case 'union saint gilloise':
+    case 'union sg':
+      return 'union saint gilloise';
+    case 'st truiden':
+    case 'sint truiden':
+    case 'sint truidense':
+      return 'sint truiden';
+    case 'zulte waregem':
+    case 'waregem':
+      return 'zulte waregem';
     default:
       return cleaned;
   }
@@ -230,7 +339,9 @@ export function fuseFixturesWithStatsAndOdds(
         awayXg: item.awayXg ?? cur.awayXg,
         h2hSummary: item.h2hSummary || cur.h2hSummary,
         over25Odds: item.over25Odds ?? cur.over25Odds,
+        under25Odds: item.under25Odds ?? cur.under25Odds,
         bttsYesOdds: item.bttsYesOdds ?? cur.bttsYesOdds,
+        bttsNoOdds: item.bttsNoOdds ?? cur.bttsNoOdds,
         oddsSource: item.oddsSource ?? cur.oddsSource,
         oddsAgeMinutes:
           item.over25Odds != null || item.bttsYesOdds != null ? 0 : cur.oddsAgeMinutes,

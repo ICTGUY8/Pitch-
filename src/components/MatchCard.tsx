@@ -4,6 +4,8 @@ import type { MatchPrediction } from '../types/pitch';
 import { formatLocalTime, sanitizePublicCopy } from '../utils/formatting';
 import { TeamCrestBadge } from './TeamCrestBadge';
 import { ConfidenceRing } from './ConfidenceRing';
+import { HighlyRecommendedTagIcon } from './PitchIcons';
+import { isHighlyRecommendedPick } from '../engine/oddsCombinationEngine';
 
 interface MatchCardProps {
   prediction: MatchPrediction;
@@ -66,9 +68,21 @@ export const MatchCard: React.FC<MatchCardProps> = ({ prediction, onSelect }) =>
           </span>
         </div>
 
-        <span className="font-mono-num font-bold text-[var(--text-primary)] shrink-0">
-          xG {prediction.expectedTotalGoals.toFixed(2)}
-        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          {isHighlyRecommendedPick(prediction) && (
+            <span
+              title="Highly Recommended: backed by real data, judges, critics & voters"
+              aria-label="Highly Recommended"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9.5px] font-bold uppercase tracking-wider bg-amber-500/15 text-amber-600 dark:text-amber-300"
+            >
+              <HighlyRecommendedTagIcon className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Recommended</span>
+            </span>
+          )}
+          <span className="font-mono-num font-bold text-[var(--text-primary)] shrink-0">
+            xG {prediction.expectedTotalGoals.toFixed(2)}
+          </span>
+        </div>
       </div>
 
       {/* Main Matchup Body + Right-Hand Perforated Odds Stub */}
@@ -143,7 +157,9 @@ export const MatchCard: React.FC<MatchCardProps> = ({ prediction, onSelect }) =>
               {prediction.decimalOdds.toFixed(2)}
             </div>
             <div className="text-[10px] font-mono-num text-[var(--text-muted)] mt-0.5">
-              Est. {probPct}%
+              {prediction.hasLiveBookmakerOdds && Number.isFinite(prediction.edgeValue)
+                ? `${prediction.edgeValue >= 0 ? '+' : ''}${(prediction.edgeValue * 100).toFixed(1)}% EV`
+                : `Est. ${probPct}%`}
             </div>
           </div>
 

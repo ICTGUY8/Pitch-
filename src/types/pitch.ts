@@ -168,7 +168,9 @@ export interface FootballFixture {
   awayForm?: string;
   h2hSummary?: string;
   over25Odds?: number | null;
+  under25Odds?: number | null;
   bttsYesOdds?: number | null;
+  bttsNoOdds?: number | null;
   oddsSource?: string | null;
   oddsAgeMinutes: number;
   sampleSizeMatches: number;
@@ -261,6 +263,13 @@ export interface CoordinatorSlateSummary {
   apiFootballRemaining: number;
 }
 
+export interface MatchVoterSummary {
+  approvals: number;
+  cautions: number;
+  rejections: number;
+  totalVotes: number;
+}
+
 export interface MatchPrediction {
   id: string;
   fixtureId: string;
@@ -279,6 +288,9 @@ export interface MatchPrediction {
   decimalOdds: number;
   hasLiveBookmakerOdds?: boolean;
   edgeValue: number;
+  fairImpliedProbability?: number | null;
+  fairEdgeValue?: number | null;
+  marketOverround?: number | null;
   confidenceScore: number;
   modelVersion: string;
   dataSource: string;
@@ -313,6 +325,10 @@ export interface MatchPrediction {
   homeFormation?: string | null;
   awayFormation?: string | null;
   tacticalSummary?: string | null;
+  voterSummary?: MatchVoterSummary;
+  dataSampleSize?: number;
+  highlyRecommended?: boolean;
+  recommendationReasons?: string[];
   createdAt: string;
   updatedAt: string;
 }

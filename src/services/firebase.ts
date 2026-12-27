@@ -505,6 +505,18 @@ export async function syncPublicDashboardToFirestore(
         expectedTotalGoals: p.expectedTotalGoals,
         decimalOdds: p.decimalOdds,
         hasLiveBookmakerOdds: Boolean(p.hasLiveBookmakerOdds),
+        fairImpliedProbability:
+          typeof p.fairImpliedProbability === 'number' && Number.isFinite(p.fairImpliedProbability)
+            ? p.fairImpliedProbability
+            : null,
+        fairEdgeValue:
+          typeof p.fairEdgeValue === 'number' && Number.isFinite(p.fairEdgeValue)
+            ? p.fairEdgeValue
+            : null,
+        marketOverround:
+          typeof p.marketOverround === 'number' && Number.isFinite(p.marketOverround)
+            ? p.marketOverround
+            : null,
         edgeValue: p.edgeValue,
         confidenceScore: p.confidenceScore,
         modelVersion: clampStr(p.modelVersion, 64, 'v3.3-auto'),

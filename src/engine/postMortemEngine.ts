@@ -22,12 +22,16 @@ export function computeGoalsCandidateCompositeScore(c: MatchPrediction): number 
         : c.statsBasis === 'RECENT_FORM'
           ? 0.02
           : -0.02;
-  const liveOddsBonus = c.hasLiveBookmakerOdds ? 0.045 : -0.02;
-  const safeEdge = Number.isFinite(c.edgeValue) ? Math.max(-0.1, Math.min(0.25, c.edgeValue)) : 0;
+  const liveOddsBonus = c.hasLiveBookmakerOdds ? 0.05 : -0.025;
+  const safeEdge = Number.isFinite(c.edgeValue) ? Math.max(-0.1, Math.min(0.28, c.edgeValue)) : 0;
+  const safeFairEdge = Number.isFinite(c.fairEdgeValue ?? NaN)
+    ? Math.max(-0.1, Math.min(0.25, c.fairEdgeValue as number))
+    : 0;
   return (
-    c.selectedProbability * 0.4 +
-    safeEdge * 0.35 +
-    c.confidenceScore * 0.25 +
+    safeEdge * 0.45 +
+    safeFairEdge * 0.2 +
+    c.confidenceScore * 0.2 +
+    c.selectedProbability * 0.15 +
     tierBonus +
     statsBonus +
     liveOddsBonus
@@ -495,7 +499,8 @@ export function computePostMortemMemoryStats(
 
   const playerActiveRules: PostMortemRiskRule[] = [];
   for (const b of byPlayerCompetition) {
-    if (b.total >= 6 && b.hitRate <= 0.35) {
+    const isMajor = classifyCompetitionTier(b.key).tier <= 2;
+    if (!isMajor && b.total >= 6 && b.hitRate <= 0.35) {
       playerActiveRules.push({
         id: `rule_player_block_${b.key.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`,
         scope: 'PLAYER_COMPETITION',
@@ -506,7 +511,7 @@ export function computePostMortemMemoryStats(
         probPenalty: 0.1,
         reason: `Blocked player market in ${b.key}: ${b.wins}W-${b.losses}L (${Math.round(b.hitRate * 100)}%).`,
       });
-    } else if (b.total >= 4 && b.hitRate < 0.45) {
+    } else if (!isMajor && b.total >= 4 && b.hitRate < 0.45) {
       playerActiveRules.push({
         id: `rule_player_pen_${b.key.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`,
         scope: 'PLAYER_COMPETITION',
@@ -516,6 +521,32 @@ export function computePostMortemMemoryStats(
         sampleSize: b.total,
         probPenalty: 0.045,
         reason: `Penalized player market in ${b.key}: ${b.wins}W-${b.losses}L (${Math.round(b.hitRate * 100)}%).`,
+      });
+    }
+  }
+
+  // Market-scoped rules per player competition so e.g. Score/Assist misses never block Cards
+  const byMarketComp = tallyBuckets([
+    ...settledCards.map((c) => ({
+      key: `PLAYER_CARD::${c.competition || 'Unknown'}`,
+      won: c.settlementStatus === 'WON',
+    })),
+    ...settledAttackers.map((a) => ({
+      key: `${a.marketType === 'SHOTS_ON_TARGET_2_PLUS' ? 'SHOTS_ON_TARGET_2_PLUS' : 'SCORE_OR_ASSIST'}::${a.competition || 'Unknown'}`,
+      won: a.settlementStatus === 'WON',
+    })),
+  ]);
+  for (const b of byMarketComp) {
+    if (b.total >= 6 && b.hitRate < 0.42) {
+      playerActiveRules.push({
+        id: `rule_player_mkt_${b.key.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`,
+        scope: 'PLAYER_COMPETITION',
+        targetKey: b.key,
+        action: 'PENALIZE',
+        hitRate: b.hitRate,
+        sampleSize: b.total,
+        probPenalty: 0.04,
+        reason: `Penalized ${b.key.replace('::', ' in ')}: ${b.wins}W-${b.losses}L (${Math.round(b.hitRate * 100)}%).`,
       });
     }
   }
@@ -617,19 +648,25 @@ export function evaluatePostMortemRiskGate(
 export function evaluatePlayerPostMortemRiskGate(
   competition: string,
   baseProbability: number,
-  memory: PostMortemStructuredMemory | undefined | null
+  memory: PostMortemStructuredMemory | undefined | null,
+  marketType?: 'PLAYER_CARD' | 'SCORE_OR_ASSIST' | 'SHOTS_ON_TARGET_2_PLUS'
 ): RiskGateEvaluation {
   const matchedReasons: string[] = [];
   let totalPenalty = 0;
   let hardBlocked = false;
   const compLower = String(competition || '').toLowerCase();
+  const isMajor = classifyCompetitionTier(competition).tier <= 2;
+  const scopedLower = marketType ? `${marketType.toLowerCase()}::${compLower}` : null;
 
   for (const r of memory?.playerActiveRules ?? []) {
-    if (r.scope === 'PLAYER_COMPETITION' && r.targetKey.toLowerCase() === compLower) {
-      matchedReasons.push(r.reason);
-      if (r.action === 'BLOCK') hardBlocked = true;
-      else totalPenalty += r.probPenalty;
-    }
+    if (r.scope !== 'PLAYER_COMPETITION') continue;
+    const targetLower = r.targetKey.toLowerCase();
+    const isScopedMatch = scopedLower !== null && targetLower === scopedLower;
+    const isUnscopedLegacyMatch = targetLower === compLower && (!marketType || !isMajor);
+    if (!isScopedMatch && !isUnscopedLegacyMatch) continue;
+    matchedReasons.push(r.reason);
+    if (r.action === 'BLOCK' && !isMajor) hardBlocked = true;
+    else totalPenalty += r.probPenalty;
   }
 
   totalPenalty = Math.min(0.14, totalPenalty);

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { MatchPrediction, OddsCombination, PublicDashboardPayload } from '../types/pitch';
 import {
   formatLocalTime,
@@ -10,8 +10,9 @@ import {
   resolveActiveSlateDateUtc3,
 } from '../engine/dailyWindowAndCardRules';
 import { SPECIAL_PICK_TIERS, getTierName } from '../utils/tierLabels';
+import { isHighlyRecommendedPick, isSpecialsQualifiedPick } from '../engine/oddsCombinationEngine';
 import { MatchCard, MatchCardSkeleton } from '../components/MatchCard';
-import { SpecialPickIcon } from '../components/PitchIcons';
+import { HighlyRecommendedTagIcon, SpecialPickIcon } from '../components/PitchIcons';
 import { TeamCrestBadge } from '../components/TeamCrestBadge';
 
 interface SpecialAccumulatorScreenProps {
@@ -39,6 +40,7 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
   onSelectPrediction,
 }) => {
   const [selectedTier, setSelectedTier] = useState<string>('2');
+  const userPickedTierRef = useRef(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
     const refreshClock = () => setNowMs(Date.now());
@@ -56,21 +58,29 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
     const minKickoffMs = nowMs - 3 * 3_600_000;
     return data.predictions
       .filter((p) => {
-        if (p.verificationStatus !== 'VERIFIED' || p.settlementStatus !== 'PENDING') return false;
+        if (!isSpecialsQualifiedPick(p)) return false;
         if (!isAllowedKickoffTimeUtc3(p.kickoffIso, activeSlateUtc3)) return false;
         const koMs = Date.parse(p.kickoffIso);
         if (Number.isFinite(koMs) && koMs < minKickoffMs) return false;
-        return (
-          p.isAboveThreshold === true ||
-          (typeof p.thresholdMargin === 'number' && p.thresholdMargin > 0)
-        );
+        return true;
       })
       .sort((a, b) => {
-        const marginA = typeof a.thresholdMargin === 'number' ? a.thresholdMargin : 0;
-        const marginB = typeof b.thresholdMargin === 'number' ? b.thresholdMargin : 0;
-        return marginB - marginA || b.selectedProbability - a.selectedProbability;
+        return b.edgeValue - a.edgeValue || (b.fairEdgeValue ?? 0) - (a.fairEdgeValue ?? 0);
       });
   }, [data, activeSlateUtc3, nowMs]);
+
+  const highlyRecommendedPicks = useMemo(
+    () => priorityPicks.filter(isHighlyRecommendedPick),
+    [priorityPicks]
+  );
+  const elitePicks = useMemo(
+    () => priorityPicks.filter((p) => !isHighlyRecommendedPick(p) && (p.criticPasses ?? 0) >= 8),
+    [priorityPicks]
+  );
+  const valuePicks = useMemo(
+    () => priorityPicks.filter((p) => !isHighlyRecommendedPick(p) && (p.criticPasses ?? 0) === 7),
+    [priorityPicks]
+  );
 
   const predictionById = useMemo(() => {
     const map = new Map<string, MatchPrediction>();
@@ -108,6 +118,15 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
     }
     return counts;
   }, [specialSlips]);
+
+  useEffect(() => {
+    if (userPickedTierRef.current) return;
+    if ((countByTier[selectedTier] ?? 0) > 0) return;
+    const firstActive = SPECIAL_PICK_TIERS.find((t) => (countByTier[t.id] ?? 0) > 0);
+    if (firstActive) {
+      setSelectedTier(firstActive.id);
+    }
+  }, [countByTier, selectedTier]);
 
   const activeSlips = useMemo(
     () => specialSlips.filter((c) => String(c.targetGroup) === selectedTier),
@@ -156,8 +175,9 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
               </h1>
 
               <p className="text-sm sm:text-[15px] text-[var(--text-secondary)] max-w-xl leading-relaxed">
-                Focused groupings built from today&apos;s strongest verified match picks, with one
-                selection per fixture.
+                Reserved for data-backed, positive-value selections clearing at least 7/10 critic
+                checks—grouped into Highly Recommended multi-signal consensus, Elite (8–10/10),
+                and Solid Value (7/10).
               </p>
             </div>
 
@@ -168,7 +188,10 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
                   <button
                     key={tier.id}
                     type="button"
-                    onClick={() => setSelectedTier(tier.id)}
+                    onClick={() => {
+                      userPickedTierRef.current = true;
+                      setSelectedTier(tier.id);
+                    }}
                     className={`pitch-ios-bubble p-4 min-h-[44px] text-left cursor-pointer overflow-hidden ${
                       active ? 'pitch-ios-bubble-active -translate-y-1' : 'opacity-90 hover:opacity-100'
                     }`}
@@ -330,10 +353,11 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
               <SpecialPickIcon className="w-5 h-5 text-[var(--accent)]" />
             </div>
             <h3 className="font-display font-bold text-base text-[var(--text-primary)]">
-              No {activeMeta.name.toLowerCase()} selection ready yet
+              No {activeMeta.name.toLowerCase()} slip qualified (7+/10) yet
             </h3>
             <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto">
-              Standout groups appear once multiple strong fixtures are published for the slate.
+              Multi-leg Specials only form when two or more live-priced positive-value fixtures
+              backed by real stats clear at least 7/10 critic checks.
             </p>
           </div>
         )}
@@ -444,11 +468,11 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
         )}
       </section>
 
-      <section className="space-y-4">
+      <section className="space-y-6">
         <div className="flex items-center justify-between px-1">
           <h2 className="font-display font-bold text-lg text-[var(--text-primary)] flex items-center gap-2.5">
             <span className="w-1.5 h-5 rounded-full" style={{ background: 'var(--accent)' }} />
-            Standout Single Picks
+            Standout Single Picks & Recommended Value
           </h2>
           <span className="font-mono-num text-xs font-semibold text-[var(--text-muted)]">
             {priorityPicks.length} featured
@@ -465,29 +489,142 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
 
         {!loading && priorityPicks.length === 0 && (
           <div className="pitch-glass-card rounded-3xl p-8 text-center text-sm text-[var(--text-muted)]">
-            No standout fixtures are listed yet. They will appear here automatically after the next
-            schedule update.
+            No single fixture has passed the 7+/10 critic checks with verified positive value yet.
           </div>
         )}
 
         {!loading && priorityPicks.length > 0 && (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
-            {priorityPicks.map((pred) => {
-              const predUtc3Date = pred.matchDateUtc3 || formatUtc3Date(pred.kickoffIso);
-              return (
-                <div key={pred.id} className="space-y-1.5">
-                  <div className="flex items-center justify-between px-2 text-[10px] font-mono-num font-bold uppercase tracking-wider text-[var(--accent)]">
-                    <span>
-                      {predUtc3Date === activeSlateUtc3
-                        ? 'Today'
-                        : formatUtc3DateReadable(predUtc3Date || activeSlateUtc3)}
+          <div className="space-y-8">
+            {/* 1. Highly Recommended Sector (Multi-signal: Real Data + Judges + Critics + Voters) */}
+            {highlyRecommendedPicks.length > 0 && (
+              <div className="space-y-3" data-testid="special-sector-highly-recommended">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                  <div className="flex items-center gap-2">
+                    <span className="p-1.5 rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-300">
+                      <HighlyRecommendedTagIcon className="w-4 h-4 shrink-0" />
                     </span>
-                    <span>Standout</span>
+                    <div>
+                      <h3 className="font-display font-bold text-base text-[var(--text-primary)]">
+                        Highly Recommended
+                      </h3>
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        Backed by fetched real data, strong judges, critics, and sub-agent voter agreement
+                      </p>
+                    </div>
                   </div>
-                  <MatchCard prediction={pred} onSelect={onSelectPrediction} />
+                  <span className="text-[11px] font-mono-num font-bold px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-300">
+                    {highlyRecommendedPicks.length}
+                  </span>
                 </div>
-              );
-            })}
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
+                  {highlyRecommendedPicks.map((pred) => {
+                    const predUtc3Date = pred.matchDateUtc3 || formatUtc3Date(pred.kickoffIso);
+                    const vSummary = pred.voterSummary;
+                    return (
+                      <div key={pred.id} className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 px-2 text-[10px] font-mono-num font-bold uppercase tracking-wider text-amber-600 dark:text-amber-300">
+                          <span>
+                            {predUtc3Date === activeSlateUtc3
+                              ? 'Today'
+                              : formatUtc3DateReadable(predUtc3Date || activeSlateUtc3)}
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <HighlyRecommendedTagIcon className="w-3 h-3 shrink-0" />
+                            <span>
+                              {pred.criticPasses}/10
+                              {vSummary && vSummary.totalVotes > 0
+                                ? ` · Voters ${vSummary.approvals}/${vSummary.totalVotes}`
+                                : ' · Data & Judge Backed'}
+                            </span>
+                          </span>
+                        </div>
+                        <MatchCard prediction={pred} onSelect={onSelectPrediction} />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* 2. Elite Consensus Group (8/10, 9/10 & 10/10) */}
+            {elitePicks.length > 0 && (
+              <div className="space-y-3" data-testid="special-sector-elite">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                  <div className="flex items-center gap-2">
+                    <span className="w-2.5 h-2.5 rounded-full bg-[var(--accent)] shrink-0" />
+                    <div>
+                      <h3 className="font-display font-bold text-base text-[var(--text-primary)]">
+                        Elite Consensus (8/10 – 10/10)
+                      </h3>
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        Fixtures clearing 8 to 10 independent critic checks with verified +EV
+                      </p>
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-mono-num font-bold px-2.5 py-0.5 rounded-full bg-blue-500/15 text-blue-600 dark:text-blue-300">
+                    {elitePicks.length}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
+                  {elitePicks.map((pred) => {
+                    const predUtc3Date = pred.matchDateUtc3 || formatUtc3Date(pred.kickoffIso);
+                    return (
+                      <div key={pred.id} className="space-y-1.5">
+                        <div className="flex items-center justify-between px-2 text-[10px] font-mono-num font-bold uppercase tracking-wider text-[var(--accent)]">
+                          <span>
+                            {predUtc3Date === activeSlateUtc3
+                              ? 'Today'
+                              : formatUtc3DateReadable(predUtc3Date || activeSlateUtc3)}
+                          </span>
+                          <span>{pred.criticPasses}/10 Elite Consensus</span>
+                        </div>
+                        <MatchCard prediction={pred} onSelect={onSelectPrediction} />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* 3. Standard Value Group (7/10 only — separated from 8–10/10; below 7/10 excluded) */}
+            {valuePicks.length > 0 && (
+              <div className="space-y-3" data-testid="special-sector-standard-7">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                  <div className="flex items-center gap-2">
+                    <span className="w-2.5 h-2.5 rounded-full bg-slate-400 shrink-0" />
+                    <div>
+                      <h3 className="font-display font-bold text-base text-[var(--text-primary)]">
+                        Qualified Value Picks (7/10)
+                      </h3>
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        Separated 7/10 value qualifiers clearing the Specials minimum floor
+                      </p>
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-mono-num font-bold px-2.5 py-0.5 rounded-full bg-slate-500/15 text-slate-600 dark:text-slate-300">
+                    {valuePicks.length}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
+                  {valuePicks.map((pred) => {
+                    const predUtc3Date = pred.matchDateUtc3 || formatUtc3Date(pred.kickoffIso);
+                    return (
+                      <div key={pred.id} className="space-y-1.5">
+                        <div className="flex items-center justify-between px-2 text-[10px] font-mono-num font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                          <span>
+                            {predUtc3Date === activeSlateUtc3
+                              ? 'Today'
+                              : formatUtc3DateReadable(predUtc3Date || activeSlateUtc3)}
+                          </span>
+                          <span>7/10 Value Qualifier</span>
+                        </div>
+                        <MatchCard prediction={pred} onSelect={onSelectPrediction} />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </section>

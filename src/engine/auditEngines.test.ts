@@ -11,7 +11,13 @@ import {
   buildCandidatePredictions,
   isWithinOddsBand,
 } from './poissonEngine.ts';
-import { generateSpecialCombinations } from './oddsCombinationEngine.ts';
+import {
+  evaluateHighlyRecommendedPick,
+  generateSpecialCombinations,
+  getSpecialCriticTier,
+  isHighlyRecommendedPick,
+  isSpecialsQualifiedPick,
+} from './oddsCombinationEngine.ts';
 import {
   buildSafeFootballDataWindow,
   cleanSecretToken,
@@ -79,6 +85,9 @@ describe('fixtureFusion', () => {
     assert.equal(teamsEquivalent('Arsenal', 'Arsenal Women'), false);
     assert.equal(teamsEquivalent('Manchester United', 'Man Utd'), true);
     assert.equal(teamsEquivalent('FC Internazionale', 'Inter Milan'), true);
+    assert.equal(teamsEquivalent('Coventry City', 'Coventry'), true);
+    assert.equal(teamsEquivalent('Heart of Midlothian', 'Hearts'), true);
+    assert.equal(teamsEquivalent('Manchester City', 'Manchester United'), false);
   });
 
   it('never regresses FINISHED fixtures back to LIVE or SCHEDULED and merges form', () => {
@@ -149,8 +158,15 @@ describe('oddsCombinationEngine', () => {
       homeForm: 'WWDWW',
       awayForm: 'WLWDW',
       agentVerdictSummary: 'Verified.',
-      supportingEvidence: 'Evidence',
+      supportingEvidence: 'Verified league standings across 18 matches and live bookmaker pricing.',
+      supportingClaims: [
+        { claim: 'Home averages 2.1 GF/g across 18 matches.', source: 'League Standings' },
+        { claim: 'Live bookmaker line confirms +8.5% expected value.', source: 'Market Line Feed' },
+      ],
       contradictoryEvidence: 'Minor risk',
+      criticPasses: 10,
+      criticCount: 10,
+      statsBasis: 'LEAGUE_STANDINGS',
       verificationStatus: 'VERIFIED',
       settlementStatus: 'PENDING',
       isAboveThreshold: true,
@@ -167,6 +183,68 @@ describe('oddsCombinationEngine', () => {
     for (const slip of specA) {
       assert.equal(isSpecialCombination(slip), true);
     }
+
+    // Specials eligibility & tier grouping: <7/10 rejected, 7/10 accepted in STANDARD, 8-10/10 in ELITE
+    assert.equal(isSpecialsQualifiedPick({ ...basePred(9), criticPasses: 6 }), false);
+    assert.equal(isSpecialsQualifiedPick({ ...basePred(9), criticPasses: 7 }), true);
+    assert.equal(isSpecialsQualifiedPick({ ...basePred(9), criticPasses: 9 }), true);
+    assert.equal(getSpecialCriticTier({ ...basePred(9), criticPasses: 6 }), 'EXCLUDED');
+    assert.equal(getSpecialCriticTier({ ...basePred(9), criticPasses: 7 }), 'STANDARD');
+    assert.equal(getSpecialCriticTier({ ...basePred(9), criticPasses: 8 }), 'ELITE');
+    assert.equal(getSpecialCriticTier({ ...basePred(9), criticPasses: 10 }), 'ELITE');
+
+    assert.equal(isSpecialsQualifiedPick({ ...basePred(10), edgeValue: -0.02 }), false);
+    assert.equal(isSpecialsQualifiedPick({ ...basePred(11), hasLiveBookmakerOdds: false }), false);
+    assert.equal(isSpecialsQualifiedPick({ ...basePred(12), statsBasis: 'LEAGUE_PRIOR_WITH_NEWS' }), false);
+    assert.equal(isSpecialsQualifiedPick(basePred(13)), true);
+
+    // Multi-signal Highly Recommended: 7/10 pick backed by real data + devigged +EV + judge confidence + voters earns Highly Recommended
+    const sevenTenRecommended: MatchPrediction = {
+      ...basePred(20),
+      criticPasses: 7,
+      criticCount: 10,
+      dataSampleSize: 14,
+      edgeValue: 0.068,
+      fairEdgeValue: 0.065,
+      confidenceScore: 0.79,
+      voterSummary: { approvals: 7, cautions: 1, rejections: 0, totalVotes: 8 },
+    };
+    const recOk = evaluateHighlyRecommendedPick(sevenTenRecommended);
+    assert.equal(recOk.isRecommended, true);
+    assert.equal(isHighlyRecommendedPick(sevenTenRecommended), true);
+    assert.ok(recOk.reasons.some((r) => r.includes('Voters 7/8 approved')));
+
+    // Voter rejection or weak/thin data must block Highly Recommended even on an 8-10/10 pick
+    assert.equal(
+      isHighlyRecommendedPick({
+        ...sevenTenRecommended,
+        criticPasses: 9,
+        voterSummary: { approvals: 5, cautions: 2, rejections: 1, totalVotes: 8 },
+      }),
+      false
+    );
+    assert.equal(
+      isHighlyRecommendedPick({
+        ...sevenTenRecommended,
+        criticPasses: 10,
+        dataSampleSize: 2,
+      }),
+      false
+    );
+    assert.equal(
+      isHighlyRecommendedPick({
+        ...sevenTenRecommended,
+        criticPasses: 10,
+        edgeValue: 0.01,
+      }),
+      false
+    );
+
+    const comboTestList = generateSpecialCombinations([
+      { ...basePred(14), criticPasses: 7 },
+      { ...basePred(15), criticPasses: 9 },
+    ]);
+    assert.ok(comboTestList.length > 0);
   });
 });
 
@@ -404,5 +482,30 @@ describe('footballDataHelpers', () => {
     assert.equal(isSpecialCombination({ id: 'special_1', combinationKind: 'SPECIAL' }), true);
     assert.equal(isSpecialCombination({ id: 'special_2' }), true);
     assert.equal(isSpecialCombination({ id: 'combo_1' }), false);
+  });
+
+  it('teamsEquivalent links UK Championship, Belgium, and Portugal short names without merging city rivals', async () => {
+    const { teamsEquivalent } = await import('./fixtureFusion');
+    const { resolveFotMobLeagueEntry } = await import('./fotmobParser');
+
+    assert.equal(teamsEquivalent('Hull', 'Hull City'), true);
+    assert.equal(teamsEquivalent('Ipswich', 'Ipswich Town'), true);
+    assert.equal(teamsEquivalent('Cardiff', 'Cardiff City'), true);
+    assert.equal(teamsEquivalent('Lincoln', 'Lincoln City'), true);
+    assert.equal(teamsEquivalent('Bolton', 'Bolton Wanderers'), true);
+    assert.equal(teamsEquivalent('Charlton', 'Charlton Athletic'), true);
+    assert.equal(teamsEquivalent('QPR', 'Queens Park Rangers'), true);
+    assert.equal(teamsEquivalent('Estrela', 'Estrela da Amadora'), true);
+    assert.equal(teamsEquivalent('Sporting Clube de Portugal', 'Sporting CP'), true);
+    assert.equal(teamsEquivalent('St. Liege', 'Standard Liege'), true);
+    assert.equal(teamsEquivalent('Royale Union SG', 'Union St.Gilloise'), true);
+
+    assert.equal(teamsEquivalent('Manchester United', 'Manchester City'), false);
+    assert.equal(teamsEquivalent('Bristol City', 'Bristol Rovers'), false);
+    assert.equal(teamsEquivalent('Sheffield United', 'Sheffield Wednesday'), false);
+    assert.equal(teamsEquivalent('Dundee', 'Dundee United'), false);
+
+    assert.equal(resolveFotMobLeagueEntry('PORTUGAL: Liga Portugal')?.id, 61);
+    assert.equal(resolveFotMobLeagueEntry('PORTUGAL: Liga Portugal 2'), null);
   });
 });

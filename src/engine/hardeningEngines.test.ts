@@ -258,4 +258,32 @@ describe('hardeningEngines', () => {
     assert.equal(parsed.homeYellowCards, 2);
     assert.equal(parsed.awayYellowCards, 4);
   });
+
+  it('evaluateTenDistinctCritics accepts genuine positive-EV live-odds picks even below 58% probability', () => {
+    const valuePick = evaluateTenDistinctCritics({
+      market: 'BTTS_YES',
+      expectedHomeGoals: 1.45,
+      expectedAwayGoals: 1.25,
+      expectedTotalGoals: 2.7,
+      selectedProbability: 0.55,
+      effectiveProbability: 0.55,
+      minMarketThreshold: 0.58,
+      decimalOdds: 2.05,
+      hasLiveBookmakerOdds: true,
+      edgeValue: 0.1275,
+      minEdge: 0.01,
+      fairImpliedProbability: 0.465,
+      sampleSizeMatches: 16,
+      statsBasis: 'LEAGUE_STANDINGS',
+      competitionTier: 1,
+      riskGateHardBlocked: false,
+      riskGatePenalty: 0,
+      homeAvgGoalsConceded: 1.2,
+      awayAvgGoalsConceded: 1.3,
+      homeAvgGoalsScored: 1.5,
+      awayAvgGoalsScored: 1.3,
+    });
+    assert.equal(valuePick.hardFailed, false);
+    assert.equal(valuePick.passes, 10);
+  });
 });

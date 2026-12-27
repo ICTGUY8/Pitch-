@@ -25,6 +25,7 @@ import type {
   FootballFixture,
   MarketType,
   MatchPrediction,
+  MatchVoterSummary,
   MonitorAuditEntry,
   OddsCombination,
   PipelineSettings,
@@ -96,6 +97,7 @@ import {
   type FotMobMatchSsrParsed,
   type FotMobLeagueSeed,
   detectFotMobChallenge,
+  mapFotMobPositionId,
   parseFotMobLeagueSsr,
   parseFotMobMatchSsr,
   resolveFotMobLeagueEntry,
@@ -212,7 +214,9 @@ import {
   selectContextualLessons,
 } from './src/engine/hardeningEngines.ts';
 import {
+  evaluateHighlyRecommendedPick,
   generateSpecialCombinations,
+  isSpecialsQualifiedPick,
 } from './src/engine/oddsCombinationEngine.ts';
 import {
   buildSafeFootballDataWindow,
@@ -271,6 +275,7 @@ import {
 } from './src/engine/historicalTrainer.ts';
 import {
   MARKET_LINE_FEED_LABEL,
+  computeDeviggedTwoSidedProb,
   fetchUpcomingMarketLineQuotes,
   matchFixtureToMarketLine,
   scrubConfidentialFeedStrings,
@@ -2707,7 +2712,7 @@ async function invokeModelText(
             messages: [{ role: 'user', content: prompt }],
           }),
           redirect: 'error',
-          signal: AbortSignal.timeout(22_000),
+          signal: AbortSignal.timeout(14_000),
         });
         lastStatus = nativeResp.status;
         if (nativeResp.status === 404 && activeBase !== tryBases[tryBases.length - 1]) continue;
@@ -2748,7 +2753,7 @@ async function invokeModelText(
           headers: built.headers,
           body: JSON.stringify(built.body),
           redirect: 'error',
-          signal: AbortSignal.timeout(built.isStreaming ? 40_000 : 22_000),
+          signal: AbortSignal.timeout(built.isStreaming ? 22_000 : 14_000),
         });
         if (resp.ok) {
           if (activeBase !== base) provider.endpoint = activeBase;
@@ -2790,6 +2795,9 @@ function isEligibleChatModel(model: AiModelRecord): boolean {
   return isEligibleChatModelRecord(model);
 }
 
+const modelFailureCooldown = new Map<string, number>();
+const providerFailureCooldown = new Map<string, number>();
+
 async function runAgentWithFallback(
   agent: AiAgentConfig,
   prompt: string,
@@ -2811,13 +2819,18 @@ async function runAgentWithFallback(
   ].filter(Boolean);
 
   const tried = new Set<string>();
+  const nowMs = Date.now();
+  const MAX_ATTEMPTS = 3;
   let attemptIdx = 0;
 
   for (const modelId of candidateIds) {
+    if (attemptIdx >= MAX_ATTEMPTS) break;
     if (tried.has(modelId)) continue;
     tried.add(modelId);
+    if ((modelFailureCooldown.get(modelId) ?? 0) > nowMs) continue;
     const model = state.models.find((m) => m.id === modelId);
     if (!model || !isEligibleChatModel(model)) continue;
+    if ((providerFailureCooldown.get(model.providerId) ?? 0) > nowMs) continue;
     const provider = state.providers.find((p) => p.id === model.providerId && p.enabled);
     if (!provider || !hasProviderQuotaRemaining(state, provider.providerType)) continue;
     const key = getProviderSecretKey(provider, secrets);
@@ -2832,6 +2845,14 @@ async function runAgentWithFallback(
         modelUsed: `${provider.name}: ${model.displayName}`,
         usedFallback: attemptIdx > 0,
       };
+    }
+    const failNow = Date.now();
+    modelFailureCooldown.set(model.id, failNow + 5 * 60_000);
+    if (
+      res.error &&
+      /\b(Missing|401|402|403|404|429|daily cap|quota)\b/i.test(res.error)
+    ) {
+      providerFailureCooldown.set(provider.id, failNow + 3 * 60_000);
     }
     attemptIdx++;
   }
@@ -3802,6 +3823,13 @@ async function fetchVerifiedFixturePlayerContext(
 
   // Tier 2a: Zero-quota FotMob public SSR match stats, lineups, unavailable players, referee & league leaders
   const todayUtc3ForPlayer = getTodayDateUtc3();
+  const fmLeagueSeed = resolveFotMobLeagueEntry(fixture.competition);
+  if (fmLeagueSeed && fotmobCircuitBreaker.canAttempt()) {
+    const cachedLg = fotmobLeagueCache.get(fmLeagueSeed.id);
+    if (!cachedLg || cachedLg.dateUtc3 !== todayUtc3ForPlayer) {
+      await fetchFotMobLeagueCached(fmLeagueSeed, todayUtc3ForPlayer);
+    }
+  }
   const fmMatchId = fixture.fotmobMatchId || (await resolveFotMobMatchIdForFixture(fixture, todayUtc3ForPlayer));
   if (fmMatchId) {
     fixture.fotmobMatchId = fmMatchId;
@@ -3827,7 +3855,7 @@ async function fetchVerifiedFixturePlayerContext(
             upsertCandidatePlayer({
               name: sp.name,
               team: teamName,
-              position: sp.positionId === 11 ? 'Goalkeeper' : 'Starter',
+              position: mapFotMobPositionId(sp.positionId),
               photoUrl: pPhoto || getCachedPlayerPhoto(state, sp.name, teamName),
               lineupStatus: 'CONFIRMED',
               dataBasis: 'FotMob Official XI',
@@ -3887,7 +3915,6 @@ async function fetchVerifiedFixturePlayerContext(
       }
     }
   }
-  const fmLeagueSeed = resolveFotMobLeagueEntry(fixture.competition);
   const fmLeagueCached = fmLeagueSeed ? fotmobLeagueCache.get(fmLeagueSeed.id) : undefined;
   if (fmLeagueCached && fmLeagueCached.dateUtc3 === todayUtc3ForPlayer) {
     for (const ldr of fmLeagueCached.data.playerLeaders) {
@@ -3897,15 +3924,27 @@ async function fetchVerifiedFixturePlayerContext(
           ? fixture.awayTeam
           : null;
       if (!matchedTeam) continue;
+      const existingConfirmed =
+        overallStatus === 'CONFIRMED'
+          ? players.find((ep) => matchPlayerIdentity(ep.name, ep.team, ldr.playerName, matchedTeam))
+          : undefined;
+      if (overallStatus === 'CONFIRMED' && !existingConfirmed) continue;
+      const leaderPos =
+        existingConfirmed?.position ||
+        (/yellow|red/i.test(ldr.category)
+          ? 'Midfielder'
+          : /top scorer|assist|shots on target/i.test(ldr.category)
+            ? 'Forward'
+            : 'Outfield');
       const pPhoto = buildFotMobPlayerPhotoUrl(ldr.playerId);
       if (pPhoto) cachePlayerPhoto(state, ldr.playerName, matchedTeam, pPhoto);
       upsertCandidatePlayer({
-        name: ldr.playerName,
+        name: existingConfirmed?.name || ldr.playerName,
         team: matchedTeam,
-        position: /yellow|red|foul/i.test(ldr.category) ? 'Midfielder' : 'Forward',
-        photoUrl: pPhoto || getCachedPlayerPhoto(state, ldr.playerName, matchedTeam),
-        lineupStatus: overallStatus,
-        dataBasis: 'FotMob League Leaders',
+        position: leaderPos,
+        photoUrl: existingConfirmed?.photoUrl || pPhoto || getCachedPlayerPhoto(state, ldr.playerName, matchedTeam),
+        lineupStatus: existingConfirmed?.lineupStatus || overallStatus,
+        dataBasis: existingConfirmed?.dataBasis || 'FotMob League Leaders',
         goals: ldr.category === 'Top scorer' ? ldr.value : undefined,
         assists: ldr.category === 'Assists' ? ldr.value : undefined,
         shotsOnTargetAvg: ldr.category === 'Shots on target per 90' ? ldr.value : undefined,
@@ -3953,8 +3992,12 @@ async function fetchVerifiedFixturePlayerContext(
     }
   }
 
-  // Tier 2c: Zero-quota 365scores recent appearance & goal/card candidate fallback when prior tiers lack players
-  if (players.length < 4 && state.apiAnything?.enabled !== false) {
+  // Tier 2c: Zero-quota 365scores recent appearance & goal/card candidate fallback OR stats enrichment for confirmed pre-kickoff XIs
+  const hasYellowOrFoulTelemetry = players.some((p) => (p.yellowCardsSeason ?? 0) > 0 || (p.foulsAvg ?? 0) > 0);
+  const hasAttackTelemetry = players.some(
+    (p) => (p.goals ?? 0) > 0 || (p.assists ?? 0) > 0 || (p.shotsOnTargetAvg ?? 0) > 0
+  );
+  if ((players.length < 4 || !hasYellowOrFoulTelemetry || !hasAttackTelemetry) && state.apiAnything?.enabled !== false) {
     const games365 = await fetch365ScoresGamesCached(todayUtc3ForPlayer).catch(() => []);
     const matched365 = games365.find(
       (g) =>
@@ -3971,20 +4014,35 @@ async function fetchVerifiedFixturePlayerContext(
           (a, b) =>
             b.goals * 4 +
             b.assists * 2 +
-            b.yellowCards -
-            (a.goals * 4 + a.assists * 2 + a.yellowCards)
+            b.yellowCards * 2 +
+            (b.foulsMade ?? 0) * 0.5 +
+            (b.shotsOnTarget ?? 0) -
+            (a.goals * 4 + a.assists * 2 + a.yellowCards * 2 + (a.foulsMade ?? 0) * 0.5 + (a.shotsOnTarget ?? 0))
         );
-        for (const p of sorted.slice(0, 8)) {
-          // Strict Cards safety: tag non-scorers as 'Outfield' so unverified role players never enter Cards market
+        for (const p of sorted.slice(0, 14)) {
+          const existingConfirmed =
+            overallStatus === 'CONFIRMED'
+              ? players.find((ep) => matchPlayerIdentity(ep.name, ep.team, p.name, teamName))
+              : undefined;
+          if (overallStatus === 'CONFIRMED' && !existingConfirmed) {
+            // Never dilute an Official Starting XI with unconfirmed squad extras; only enrich stats on confirmed starters
+            continue;
+          }
+          const apps = Math.max(1, p.appearances ?? 1);
+          const foulsAvg = p.foulsMade && p.foulsMade > 0 ? Number((p.foulsMade / apps).toFixed(2)) : undefined;
+          const sotAvg = p.shotsOnTarget && p.shotsOnTarget > 0 ? Number((p.shotsOnTarget / apps).toFixed(2)) : undefined;
+          // Strict Cards safety: tag players without explicit defender/midfielder position as 'Outfield'
           upsertCandidatePlayer({
-            name: p.name,
+            name: existingConfirmed?.name ?? p.name,
             team: teamName,
-            position: p.goals > 0 ? 'Forward' : 'Outfield',
-            lineupStatus: 'PROJECTED',
-            dataBasis: '365Scores Recent Lineup',
+            position: existingConfirmed?.position ?? (p.position || (p.goals > 0 ? 'Forward' : 'Outfield')),
+            lineupStatus: existingConfirmed?.lineupStatus ?? 'PROJECTED',
+            dataBasis: existingConfirmed?.dataBasis ?? '365Scores Recent Lineup',
             goals: p.goals > 0 ? p.goals : undefined,
             assists: p.assists > 0 ? p.assists : undefined,
             yellowCardsSeason: p.yellowCards > 0 ? p.yellowCards : undefined,
+            foulsAvg,
+            shotsOnTargetAvg: sotAvg,
           });
         }
       };
@@ -4176,7 +4234,10 @@ async function runPlayerMarketsPipeline(
   let skippedNoContext = 0;
   let errorNote: string | null = null;
 
-  const processSingleFixture = async (fx: FootballFixture) => {
+  const MAX_PLAYER_LLM_FIXTURES = 4;
+
+  const processSingleFixture = async (fx: FootballFixture, fixtureIdx: number) => {
+    const allowLiveLlmForFx = fixtureIdx < MAX_PLAYER_LLM_FIXTURES;
     let context: VerifiedFixturePlayerContext | null = null;
     try {
       context = await fetchVerifiedFixturePlayerContext(fx, state, secrets, recentXiCache);
@@ -4309,7 +4370,9 @@ ${context.snippet ? `\nVERIFIED TEAM-NEWS EXCERPT:\n${context.snippet}` : ''}${p
 
 Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
 
-      const cardAiRes = await runAgentWithFallback(researcher, cardDraftPrompt, state, secrets);
+      const cardAiRes = allowLiveLlmForFx
+        ? await runAgentWithFallback(researcher, cardDraftPrompt, state, secrets)
+        : { text: '', modelUsed: 'Deterministic Telemetry', usedFallback: true };
       const cardJsonStr = extractFirstJsonObject(cardAiRes.text || '');
       let rawCardPicks: Array<{
         playerName?: string;
@@ -4500,7 +4563,7 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
           }
         }
 
-        if (specialist?.enabled) {
+        if (allowLiveLlmForFx && specialist?.enabled) {
           const specPrompt =
             `Provide 1 concise, neutral sentence assessing why ${finalName} (${finalTeam}, ${finalPos}) in ${fx.homeTeam} vs ${fx.awayTeam} ` +
             `carries booking exposure based ONLY on officiating, tactical matchup, stakes, defensive workload, and starter minutes. ` +
@@ -4536,7 +4599,7 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
         for (let i = 0; i < criticTotal; i++) {
           const criticAgent = critics[i % Math.max(1, critics.length)] || coordinator;
           const cRes =
-            criticAgent?.enabled && i < 2
+            allowLiveLlmForFx && criticAgent?.enabled && i < 2
               ? await runAgentWithFallback(
                   criticAgent,
                   `Stress-test ${finalName} (${finalTeam}, ${finalPos}) to receive any card in ${fx.homeTeam} vs ${fx.awayTeam} strictly on: ${criticAngles[i]}. Angle: ${angle}. Reply starting with PASS or CONCERN and 1 neutral sentence.`,
@@ -4594,7 +4657,8 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
         const cardRiskGate = evaluatePlayerPostMortemRiskGate(
           fx.competition,
           bookingProbability,
-          pmState.structuredMemory
+          pmState.structuredMemory,
+          'PLAYER_CARD'
         );
         if (cardRiskGate.matchedReasons.length > 0) {
           contradictingClaims.push({
@@ -4703,7 +4767,9 @@ ${context.snippet ? `\nVERIFIED TEAM-NEWS EXCERPT:\n${context.snippet}` : ''}${p
 
 Return 1 to 2 grounded KEY ATTACKING PLAYERS (home or away) most likely to SCORE OR ASSIST in JSON format.`;
 
-      const attAiRes = await runAgentWithFallback(researcher, attackerDraftPrompt, state, secrets);
+      const attAiRes = allowLiveLlmForFx
+        ? await runAgentWithFallback(researcher, attackerDraftPrompt, state, secrets)
+        : { text: '', modelUsed: 'Deterministic Telemetry', usedFallback: true };
       const attJsonStr = extractFirstJsonObject(attAiRes.text || '');
       let rawAttPicks: Array<{
         playerName?: string;
@@ -4860,7 +4926,7 @@ Return 1 to 2 grounded KEY ATTACKING PLAYERS (home or away) most likely to SCORE
           }
         }
 
-        if (specialist?.enabled) {
+        if (allowLiveLlmForFx && specialist?.enabled) {
           const specPrompt =
             `Provide 1 concise, neutral sentence assessing why key attacker ${finalName} (${finalTeam}, ${rawRole}) in ${fx.homeTeam} vs ${fx.awayTeam} ` +
             `offers genuine Score or Assist threat based on form, attacking zone, opponent defence, and expected minutes. Context: ${flairAngle}.${attLessonHint} Never mention weights, models, odds, or guaranteed outcomes.`;
@@ -4901,7 +4967,7 @@ Return 1 to 2 grounded KEY ATTACKING PLAYERS (home or away) most likely to SCORE
         for (let i = 0; i < criticTotal; i++) {
           const criticAgent = critics[i % Math.max(1, critics.length)] || coordinator;
           const cRes =
-            criticAgent?.enabled && i < 2
+            allowLiveLlmForFx && criticAgent?.enabled && i < 2
               ? await runAgentWithFallback(
                   criticAgent,
                   `Stress-test key attacker ${finalName} (${finalTeam}, ${rawRole}) to SCORE OR ASSIST in ${fx.homeTeam} vs ${fx.awayTeam} strictly on: ${attAngles[i]}. Angle: ${flairAngle}. Reply starting with PASS or CONCERN and 1 neutral sentence.`,
@@ -4953,7 +5019,8 @@ Return 1 to 2 grounded KEY ATTACKING PLAYERS (home or away) most likely to SCORE
         const attRiskGate = evaluatePlayerPostMortemRiskGate(
           fx.competition,
           goalAssistProbability,
-          pmState.structuredMemory
+          pmState.structuredMemory,
+          'SCORE_OR_ASSIST'
         );
         if (attRiskGate.matchedReasons.length > 0) {
           contradictingClaims.push({
@@ -5063,7 +5130,9 @@ ${context.snippet ? `\nVERIFIED TEAM-NEWS EXCERPT:\n${context.snippet}` : ''}${p
 
 Return 1 to 2 grounded starters (home or away) most likely to record 2+ SHOTS ON TARGET in JSON format.`;
 
-      const sotAiRes = await runAgentWithFallback(researcher, shotsDraftPrompt, state, secrets);
+      const sotAiRes = allowLiveLlmForFx
+        ? await runAgentWithFallback(researcher, shotsDraftPrompt, state, secrets)
+        : { text: '', modelUsed: 'Deterministic Telemetry', usedFallback: true };
       const sotJsonStr = extractFirstJsonObject(sotAiRes.text || '');
       let rawSotPicks: Array<{
         playerName?: string;
@@ -5224,7 +5293,7 @@ Return 1 to 2 grounded starters (home or away) most likely to record 2+ SHOTS ON
           }
         }
 
-        if (specialist?.enabled) {
+        if (allowLiveLlmForFx && specialist?.enabled) {
           const specPrompt =
             `Provide 1 concise, neutral sentence assessing why ${finalName} (${finalTeam}, ${rawRole}) in ${fx.homeTeam} vs ${fx.awayTeam} ` +
             `can hit 2+ shots on target based on shot volume, inside-the-box frequency, opponent defence, and starter minutes. Context: ${shotsAngle}.${shotsLessonHint} Never mention weights, models, odds, or guaranteed outcomes.`;
@@ -5265,7 +5334,7 @@ Return 1 to 2 grounded starters (home or away) most likely to record 2+ SHOTS ON
         for (let i = 0; i < criticTotal; i++) {
           const criticAgent = critics[i % Math.max(1, critics.length)] || coordinator;
           const cRes =
-            criticAgent?.enabled && i < 2
+            allowLiveLlmForFx && criticAgent?.enabled && i < 2
               ? await runAgentWithFallback(
                   criticAgent,
                   `Stress-test ${finalName} (${finalTeam}, ${rawRole}) to hit 2+ SHOTS ON TARGET in ${fx.homeTeam} vs ${fx.awayTeam} strictly on: ${sotAngles[i]}. Angle: ${shotsAngle}. Reply starting with PASS or CONCERN and 1 neutral sentence.`,
@@ -5317,7 +5386,8 @@ Return 1 to 2 grounded starters (home or away) most likely to record 2+ SHOTS ON
         const sotRiskGate = evaluatePlayerPostMortemRiskGate(
           fx.competition,
           sotProbability,
-          pmState.structuredMemory
+          pmState.structuredMemory,
+          'SHOTS_ON_TARGET_2_PLUS'
         );
         if (sotRiskGate.matchedReasons.length > 0) {
           contradictingClaims.push({
@@ -5414,11 +5484,10 @@ Return 1 to 2 grounded starters (home or away) most likely to record 2+ SHOTS ON
     }
   };
 
-  // Run fixtures with bounded concurrency (chunks of 3) for rapid, reliable execution
   const CHUNK_SIZE = 3;
   for (let i = 0; i < upcoming.length; i += CHUNK_SIZE) {
     const batch = upcoming.slice(i, i + CHUNK_SIZE);
-    await Promise.all(batch.map((fx) => processSingleFixture(fx)));
+    await Promise.all(batch.map((fx, offsetIdx) => processSingleFixture(fx, i + offsetIdx)));
   }
 
   return {
@@ -5610,10 +5679,14 @@ async function settlePlayerCardPredictions(
       }
       if (fx.matchStatus !== 'FINISHED') return card;
 
-      // Zero-quota FotMob SSR finished events check first (saves API-Football 100/day budget)
-      if (fx.fotmobMatchId) {
+      // Zero-quota FotMob SSR finished events check first (resolving match ID on demand if missing)
+      const resolvedCardFmId =
+        fx.fotmobMatchId ||
+        (await resolveFotMobMatchIdForFixture(fx, getTodayDateUtc3(), true).catch(() => null));
+      if (resolvedCardFmId && !fx.fotmobMatchId) fx.fotmobMatchId = resolvedCardFmId;
+      if (resolvedCardFmId) {
         const fmCardRes = await settleCardFromFotMob(
-          fx.fotmobMatchId,
+          resolvedCardFmId,
           card.playerName,
           card.playerTeam,
           getTodayDateUtc3()
@@ -5726,10 +5799,14 @@ async function settlePlayerAttackerPredictions(
       }
       if (fx.matchStatus !== 'FINISHED') return att;
 
-      // Zero-quota FotMob SSR finished events + exact shotmap SoT settlement first
-      if (fx.fotmobMatchId) {
+      // Zero-quota FotMob SSR finished events + exact shotmap SoT settlement first (resolving match ID on demand if missing)
+      const resolvedAttFmId =
+        fx.fotmobMatchId ||
+        (await resolveFotMobMatchIdForFixture(fx, getTodayDateUtc3(), true).catch(() => null));
+      if (resolvedAttFmId && !fx.fotmobMatchId) fx.fotmobMatchId = resolvedAttFmId;
+      if (resolvedAttFmId) {
         const fmAttRes = await settleAttackerFromFotMob(
-          fx.fotmobMatchId,
+          resolvedAttFmId,
           att.playerName,
           att.playerTeam,
           att.marketType,
@@ -5979,12 +6056,17 @@ async function fetchFotMobMatchCached(
 
 async function resolveFotMobMatchIdForFixture(
   fixture: FootballFixture,
-  todayUtc3: string
+  todayUtc3: string,
+  warmLeagueIfMissing = false
 ): Promise<string | null> {
   if (fixture.fotmobMatchId) return fixture.fotmobMatchId;
   const entry = resolveFotMobLeagueEntry(fixture.competition);
   if (!entry) return null;
-  const cachedLeague = fotmobLeagueCache.get(entry.id);
+  let cachedLeague = fotmobLeagueCache.get(entry.id);
+  if ((!cachedLeague || cachedLeague.dateUtc3 !== todayUtc3) && warmLeagueIfMissing && fotmobCircuitBreaker.canAttempt()) {
+    const loaded = await fetchFotMobLeagueCached(entry, todayUtc3);
+    if (loaded) cachedLeague = fotmobLeagueCache.get(entry.id);
+  }
   if (!cachedLeague || cachedLeague.dateUtc3 !== todayUtc3) return null;
   const fxMs = fixture.kickoffEpochMs || parseIsoEpochOrZero(fixture.kickoffIso);
   for (const m of cachedLeague.data.matches) {
@@ -6155,7 +6237,18 @@ async function settleAttackerFromFotMob(
     const row = match.playerRows.find((r) =>
       matchPlayerIdentity(r.name, r.teamName, playerName, playerTeam)
     );
-    if (!row) return null;
+    if (!row) {
+      // If full finished match boxscore loaded (>=18 players) and player neither started nor appeared, void cleanly
+      if (match.playerRows.length >= 18) {
+        const listedStarter =
+          match.homeStarters.some((s) => matchPlayerIdentity(s.name, match.homeTeam, playerName, playerTeam)) ||
+          match.awayStarters.some((s) => matchPlayerIdentity(s.name, match.awayTeam, playerName, playerTeam));
+        if (!listedStarter) {
+          return { status: 'VOID', outcomeType: 'NONE', actualShotsOnTarget: 0 };
+        }
+      }
+      return null;
+    }
     if ((row.minutes ?? 0) <= 0) {
       return { status: 'VOID', outcomeType: 'NONE', actualShotsOnTarget: 0 };
     }
@@ -6310,15 +6403,40 @@ async function fetch365ScoresRecentPlayersForTeam(
   if (cached && cached.dateUtc3 === todayUtc3) return cached.data;
   const rawRes = await call365ScoresAdapterRaw('teamResults', { teamId, timezone: 'Africa/Kampala' });
   const games = rawRes ? parse365ScoresGamesList(rawRes) : [];
-  const latestGameId = games[0]?.gameId;
-  if (!latestGameId) {
+  const recentGameIds = games.map((g) => g?.gameId).filter(Boolean).slice(0, 3);
+  if (recentGameIds.length === 0) {
     three65TeamPlayersCache.set(teamId, { dateUtc3: todayUtc3, data: [] });
     return [];
   }
-  const rawGame = await call365ScoresAdapterRaw('getGame', { gameId: latestGameId, timezone: 'Africa/Kampala' });
-  const parsed = rawGame ? parse365ScoresGamePlayerCandidates(rawGame).filter((p) => p.teamId === teamId) : [];
-  three65TeamPlayersCache.set(teamId, { dateUtc3: todayUtc3, data: parsed });
-  return parsed;
+  const agg = new Map<string, Parsed365ScoresPlayerCandidate>();
+  const rawGames = await Promise.all(
+    recentGameIds.map((gid) =>
+      call365ScoresAdapterRaw('getGame', { gameId: gid, timezone: 'Africa/Kampala' }).catch(() => null)
+    )
+  );
+  for (const rawGame of rawGames) {
+    if (!rawGame) continue;
+    const players = parse365ScoresGamePlayerCandidates(rawGame).filter((p) => p.teamId === teamId);
+    for (const p of players) {
+      const key = p.name.toLowerCase().trim();
+      const prev = agg.get(key);
+      if (!prev) {
+        agg.set(key, { ...p });
+      } else {
+        prev.goals += p.goals;
+        prev.assists += p.assists;
+        prev.yellowCards += p.yellowCards;
+        prev.redCards += p.redCards;
+        prev.foulsMade = (prev.foulsMade ?? 0) + (p.foulsMade ?? 0);
+        prev.shotsOnTarget = (prev.shotsOnTarget ?? 0) + (p.shotsOnTarget ?? 0);
+        prev.appearances = (prev.appearances ?? 0) + (p.appearances ?? 0);
+        if (!prev.position && p.position) prev.position = p.position;
+      }
+    }
+  }
+  const aggregated = Array.from(agg.values());
+  three65TeamPlayersCache.set(teamId, { dateUtc3: todayUtc3, data: aggregated });
+  return aggregated;
 }
 
 async function fetchEspnScoreboardCached(
@@ -9959,14 +10077,21 @@ async function runDailyFunnel(
     if (fotmobCircuitBreaker.canAttempt()) {
       const seenLeagueIds = new Set<number>();
       const candidateEntries: FotMobLeagueSeed[] = [];
-      for (const fx of [...state.fixtures, ...incomingFixtures]) {
+      // Prioritize leagues that actually have TODAY's active/upcoming fixtures so dead past slates never steal slots
+      const activePool = [...incomingFixtures, ...state.fixtures].filter(
+        (fx) =>
+          (fx.matchStatus === 'SCHEDULED' || fx.matchStatus === 'LIVE') &&
+          formatUtc3Date(fx.kickoffIso) === todayUtc3
+      );
+      const warmupPool = activePool.length > 0 ? activePool : [...incomingFixtures, ...state.fixtures];
+      for (const fx of warmupPool) {
         const entry = resolveFotMobLeagueEntry(fx.competition);
         if (!entry || seenLeagueIds.has(entry.id)) continue;
         seenLeagueIds.add(entry.id);
         candidateEntries.push(entry);
       }
       candidateEntries.sort((a, b) => a.priority - b.priority);
-      for (const entry of candidateEntries.slice(0, 6)) {
+      for (const entry of candidateEntries.slice(0, 14)) {
         if (!fotmobCircuitBreaker.canAttempt()) break;
         const leagueData = await fetchFotMobLeagueCached(entry, todayUtc3);
         if (!leagueData) continue;
@@ -10234,10 +10359,12 @@ async function runDailyFunnel(
           let updated = false;
           if (quote.over25Odds && (fx.over25Odds == null || fx.oddsSource !== 'The Odds API')) {
             fx.over25Odds = quote.over25Odds;
+            if (quote.under25Odds) fx.under25Odds = quote.under25Odds;
             updated = true;
           }
           if (quote.bttsYesOdds && (fx.bttsYesOdds == null || fx.oddsSource !== 'The Odds API')) {
             fx.bttsYesOdds = quote.bttsYesOdds;
+            if (quote.bttsNoOdds) fx.bttsNoOdds = quote.bttsNoOdds;
             updated = true;
           }
           if (updated) {
@@ -10327,7 +10454,7 @@ async function runDailyFunnel(
     });
     const singleMarketCandidates = selectBestGoalsMarketPerFixture(inBandCandidates);
     const shortlisted = selectBalancedShortlist(singleMarketCandidates, {
-      maxShortlist: 36,
+      maxShortlist: 48,
       perWindowGuarantee: 4,
       perTierGuarantee: 4,
       softPerLeagueOnPass1: 3,
@@ -10379,7 +10506,7 @@ async function runDailyFunnel(
     const newTasks: AgentTaskRecord[] = [];
     let verifiedCount = 0;
     let rejectedCount = 0;
-    const MAX_LIVE_LLM_SHORTLIST = 12;
+    const MAX_LIVE_LLM_SHORTLIST = 16;
     const aaBudgetRef = {
       spent: 0,
       max: state.apiAnything?.maxCallsPerRun ?? 12,
@@ -10394,9 +10521,15 @@ async function runDailyFunnel(
       if (fx) {
         const refreshedOdds =
           cand.market === 'OVER_2_5' ? fx.over25Odds : fx.bttsYesOdds;
+        const oppositeOdds =
+          cand.market === 'OVER_2_5' ? fx.under25Odds : fx.bttsNoOdds;
         if (refreshedOdds && refreshedOdds >= 1.05) {
           cand.decimalOdds = Number(refreshedOdds.toFixed(2));
           cand.hasLiveBookmakerOdds = true;
+          const devig = computeDeviggedTwoSidedProb(cand.decimalOdds, oppositeOdds);
+          cand.fairImpliedProbability = devig ? devig.fairProb : Number((1 / cand.decimalOdds).toFixed(4));
+          cand.marketOverround = devig ? devig.overround : null;
+          cand.fairEdgeValue = Number((cand.selectedProbability - cand.fairImpliedProbability).toFixed(4));
           cand.edgeValue = cand.selectedProbability * cand.decimalOdds - 1.0;
           cand.dataSource = fx.oddsSource || fx.source;
         }
@@ -10558,6 +10691,7 @@ async function runDailyFunnel(
         hasLiveBookmakerOdds: hasRealBookmakerLine,
         edgeValue: cand.edgeValue,
         minEdge,
+        fairImpliedProbability: cand.fairImpliedProbability ?? (1 / Math.max(1.01, cand.decimalOdds)),
         sampleSizeMatches: fx?.sampleSizeMatches ?? 0,
         statsBasis: fx?.statsBasis ?? cand.statsBasis,
         competitionTier: fx?.competitionTier ?? cand.competitionTier ?? 4,
@@ -10611,14 +10745,19 @@ async function runDailyFunnel(
       }
 
       // 7 & 8. Statistical Judge & Risk Compliance Judge Consensus
-      // Strictly enforces live bookmaker odds, EV >= +1%, Post-Mortem BLOCK rules, and >= 7/10 distinct critic checks
+      // Value-first law: live bookmaker odds + positive EV edge (>= +1%) + beating fair devigged probability
+      // Arbitrary percentage cutoffs (e.g. 58%) do NOT block genuine positive-EV bets.
       const minCriticBar = Math.max(7, Math.min(8, pmStructured.recommendedMinCriticPasses ?? 7));
       const meetsMinCritics = criticPasses >= minCriticBar;
+      const fairImpliedRef = cand.fairImpliedProbability ?? (1 / Math.max(1.01, cand.decimalOdds));
       const passesEdgeCheck = hasRealBookmakerLine && cand.edgeValue >= minEdge;
+      const passesValueOrPrior = hasRealBookmakerLine
+        ? effectiveProb >= fairImpliedRef
+        : effectiveProb >= minMarketThreshold;
       const passesPoissonValue =
         !riskGate.hardBlocked &&
         !distinctEval.hardFailed &&
-        effectiveProb >= minMarketThreshold &&
+        passesValueOrPrior &&
         passesEdgeCheck;
       const isVerified =
         cand.verificationStatus !== 'REJECTED' &&
@@ -10655,6 +10794,8 @@ async function runDailyFunnel(
         contradictoryEvidence: contradictingClaims.map((c) => `${c.claim} [${c.source}]`).join(' '),
         criticPasses,
         criticCount: criticTotal,
+        statsBasis: cand.statsBasis,
+        dataSampleSize: fx?.sampleSizeMatches ?? 0,
         homeFormation: intelBundle?.tacticalContext?.homeFormation ?? null,
         awayFormation: intelBundle?.tacticalContext?.awayFormation ?? null,
         tacticalSummary: intelBundle?.tacticalContext?.tacticalDigest ?? null,
@@ -10670,12 +10811,15 @@ async function runDailyFunnel(
       });
     }
 
-    // Merge today's predictions while preserving historical settled predictions, pruning out-of-band or invalid <14:00 UTC+3 today pending picks
+    // Merge today's predictions while preserving historical settled predictions, pruning out-of-band, negative-EV, or invalid <14:00 UTC+3 today pending picks
     const byId = new Map<string, MatchPrediction>(
       state.predictions
         .filter((p) => {
           if (p.settlementStatus !== 'PENDING') return true;
           if (!isWithinOddsBand(p.decimalOdds)) return false;
+          if (p.hasLiveBookmakerOdds && (!Number.isFinite(p.edgeValue) || p.edgeValue <= 0)) {
+            return false;
+          }
           const koDate = formatUtc3Date(p.kickoffIso);
           if (koDate === todayUtc3 && !isAllowedKickoffTimeUtc3(p.kickoffIso, todayUtc3)) {
             return false;
@@ -10695,22 +10839,6 @@ async function runDailyFunnel(
 
     // Enrich verified predictions & fixtures with official API-Football club crests without touching player reserve
     await hydrateCrestsWithApiFootball(state, secrets, 2, quotaLedger);
-
-    // 9. Build Special 2/3/5/10 combinations strictly from TODAY's 14:00–23:59 UTC+3 elite picks
-    const verifiedPendingToday = state.predictions.filter(
-      (p) =>
-        p.verificationStatus === 'VERIFIED' &&
-        p.settlementStatus === 'PENDING' &&
-        isAllowedKickoffTimeUtc3(p.kickoffIso, todayUtc3)
-    );
-    const aboveThresholdPending = verifiedPendingToday.filter(
-      (p) => p.isAboveThreshold === true || (typeof p.thresholdMargin === 'number' && p.thresholdMargin > 0)
-    );
-    const specialCombinations = generateSpecialCombinations(aboveThresholdPending);
-    const settledHistoricalCombos = state.combinations.filter(
-      (c) => c.settlementStatus !== 'PENDING' && isSpecialCombination(c)
-    );
-    state.combinations = [...specialCombinations, ...settledHistoricalCombos];
 
     // 10. Full multi-agent Player Markets pipeline (To Be Carded + Score or Assist + 2+ Shots on Target)
     // Pass ALL fused state.fixtures (selection engine prioritizes shortlisted matches + major league fixtures)
@@ -10831,6 +10959,10 @@ async function runDailyFunnel(
     state.settings.nextScheduledRunIso = computeNextMidnightUtc3Iso();
     state.lastScheduledRunDateUtc3 = todayUtc3;
     await recordMistralShadowVotes(state, todayUtc3, secrets).catch(() => {});
+
+    // Attach voter summaries, data sample sizes, and multi-signal Highly Recommended flags before building Special slips
+    const specialCombinations = syncPredictionSignalsAndSpecials(state, todayUtc3);
+
     saveState(state);
     void hydrateAssetsWithApiAnything365Scores(state, { maxTeams: 30, maxPlayers: 45 }).catch(() => {});
     void runCohereMonitorsCycle(state, secrets, `PIPELINE_${triggerLabel}`).catch(() => {});
@@ -10927,6 +11059,13 @@ async function runSettlementPass(state: ServerState, secrets: ServerSecrets) {
 
     const predById = new Map<string, MatchPrediction>(state.predictions.map((p) => [p.id, p]));
     state.combinations = state.combinations.map((c) => settleCombination(c, predById));
+    if (
+      !state.combinations.some(
+        (c) => c.settlementStatus === 'PENDING' && isSpecialCombination(c)
+      )
+    ) {
+      syncPredictionSignalsAndSpecials(state, todayUtc3);
+    }
     const sharedCaches = createFixtureSettlementCaches();
     const settledCardsCount = await settlePlayerCardPredictions(state, secrets, sharedCaches).catch(
       () => 0
@@ -11077,13 +11216,18 @@ function triggerAutoRunIfNeeded(
   const lastRunMs = state.settings.lastRunIso ? Date.parse(state.settings.lastRunIso) : 0;
   const sinceLastRunMs = Number.isFinite(lastRunMs) && lastRunMs > 0 ? now - lastRunMs : Infinity;
 
+  const needsValueFirstRefresh =
+    publicVisibleUpcoming.length > 0 &&
+    !publicVisibleUpcoming.some((p) => typeof p.fairImpliedProbability === 'number');
+
   if (
     !pipelineRunning &&
+    !settlementRunning &&
     state.settings.automationEnabled &&
     hasConfiguredFixtureProvider(state, secrets)
   ) {
-    if (!alreadyRanToday || publicVisibleUpcoming.length === 0) {
-      if (!alreadyRanToday) {
+    if (!alreadyRanToday || publicVisibleUpcoming.length === 0 || needsValueFirstRefresh) {
+      if (!alreadyRanToday || needsValueFirstRefresh) {
         if (now - lastAutoBootstrapMs > 5 * 60_000 && sinceLastRunMs > 5 * 60_000) {
           lastAutoBootstrapMs = now;
           void runDailyFunnel(triggerLabel, state, secrets).catch(() => {});
@@ -11327,6 +11471,10 @@ async function startServer() {
     }
 
     const todayUtc3Public = getTodayDateUtc3();
+    const voterSummaryById = buildMatchVoterSummaryMap(state.shadowVotes ?? []);
+    const fixtureSampleById = new Map<string, number>(
+      state.fixtures.map((f) => [f.id, f.sampleSizeMatches])
+    );
     const verifiedPredictions: MatchPrediction[] = dedupePendingPredictionsByFixture(
       state.predictions.filter(
         (p) =>
@@ -11343,6 +11491,14 @@ async function startServer() {
         const grid5x5 = fullMatrix.slice(0, 5).map((row) =>
           row.slice(0, 5).map((v) => Number(v.toFixed(4)))
         );
+        const dataSampleSize = p.dataSampleSize ?? fixtureSampleById.get(p.fixtureId) ?? 0;
+        const voterSummary = voterSummaryById.get(p.id) ?? p.voterSummary;
+        const enrichedForRec: MatchPrediction = {
+          ...p,
+          dataSampleSize,
+          voterSummary,
+        };
+        const recEval = evaluateHighlyRecommendedPick(enrichedForRec);
         return {
           id: p.id,
           fixtureId: p.fixtureId,
@@ -11361,6 +11517,9 @@ async function startServer() {
           decimalOdds: p.decimalOdds,
           hasLiveBookmakerOdds: Boolean(p.hasLiveBookmakerOdds),
           edgeValue: p.edgeValue,
+          fairImpliedProbability: p.fairImpliedProbability ?? null,
+          fairEdgeValue: p.fairEdgeValue ?? null,
+          marketOverround: p.marketOverround ?? null,
           confidenceScore: p.confidenceScore,
           modelVersion: p.modelVersion,
           dataSource: p.dataSource,
@@ -11381,6 +11540,10 @@ async function startServer() {
           })),
           criticPasses: p.criticPasses,
           criticCount: p.criticCount,
+          voterSummary,
+          dataSampleSize,
+          highlyRecommended: recEval.isRecommended,
+          recommendationReasons: recEval.reasons,
           verificationStatus: 'VERIFIED' as const,
           settlementStatus: p.settlementStatus,
           actualHomeGoals: p.actualHomeGoals ?? null,
@@ -11564,16 +11727,33 @@ async function startServer() {
         awayCrestUrl: f.awayCrestUrl || getCachedTeamCrest(state, f.awayTeam),
       }));
     const allowedPendingPredIds = new Set(
-      verifiedPredictions.filter((p) => p.settlementStatus === 'PENDING').map((p) => p.id)
+      verifiedPredictions.filter((p) => isSpecialsQualifiedPick(p)).map((p) => p.id)
     );
-    const specialCombinationsOnly = state.combinations.filter(
+    let specialCombinationsOnly = state.combinations.filter(
       (c) =>
         isSpecialCombination(c) &&
         (c.settlementStatus !== 'PENDING' ||
           (Array.isArray(c.selections) &&
-            c.selections.length > 0 &&
+            c.selections.length >= 2 &&
             c.selections.every((leg) => allowedPendingPredIds.has(leg.predictionId))))
     );
+    if (
+      allowedPendingPredIds.size >= 2 &&
+      !specialCombinationsOnly.some((c) => c.settlementStatus === 'PENDING')
+    ) {
+      const rebuilt = syncPredictionSignalsAndSpecials(state, todayUtc3Public);
+      if (rebuilt.length > 0) {
+        saveState(state);
+        specialCombinationsOnly = state.combinations.filter(
+          (c) =>
+            isSpecialCombination(c) &&
+            (c.settlementStatus !== 'PENDING' ||
+              (Array.isArray(c.selections) &&
+                c.selections.length >= 2 &&
+                c.selections.every((leg) => allowedPendingPredIds.has(leg.predictionId))))
+        );
+      }
+    }
     const performance = evaluatePerformance(
       verifiedPredictions,
       specialCombinationsOnly,
@@ -13051,8 +13231,45 @@ async function startServer() {
       repairNonChatAssignments(state.agents, state.models);
       saveState(state);
 
-      triggerAutoRunIfNeeded('STARTUP_AUTO_SYNC', state, secrets);
-      triggerSettlementIfDue(state, secrets);
+      void (async () => {
+        const nowBoot = Date.now();
+        const isBootDue = (item: { verificationStatus: string; settlementStatus: string; kickoffIso: string }) =>
+          item.verificationStatus === 'VERIFIED' &&
+          item.settlementStatus === 'PENDING' &&
+          parseIsoEpochOrZero(item.kickoffIso) > 0 &&
+          nowBoot - parseIsoEpochOrZero(item.kickoffIso) > 115 * 60_000;
+        if (
+          state.predictions.some(isBootDue) ||
+          (state.cardPredictions ?? []).some(isBootDue) ||
+          (state.attackerPredictions ?? []).some(isBootDue)
+        ) {
+          lastAutoSettleMs = nowBoot;
+          await runSettlementPass(state, secrets).catch(() => {});
+        }
+        const bootTodayUtc3 = getTodayDateUtc3();
+        const qualifiedBootPicks = state.predictions.filter(
+          (p) => isSpecialsQualifiedPick(p) && isAllowedKickoffTimeUtc3(p.kickoffIso, bootTodayUtc3)
+        );
+        const pendingBootCombos = state.combinations.filter(
+          (c) => c.settlementStatus === 'PENDING' && isSpecialCombination(c)
+        );
+        const voterMapBoot = buildMatchVoterSummaryMap(state.shadowVotes ?? []);
+        const needsVoterBackfill = qualifiedBootPicks.some(
+          (p) =>
+            !voterMapBoot.has(p.id) ||
+            !(state.shadowVotes ?? []).some(
+              (v) => v.targetId === p.id && typeof v.note === 'string' && v.note.includes('sample=')
+            )
+        );
+        if (qualifiedBootPicks.length > 0 && (needsVoterBackfill || (qualifiedBootPicks.length >= 2 && pendingBootCombos.length === 0))) {
+          if (needsVoterBackfill) {
+            await recordMistralShadowVotes(state, bootTodayUtc3, secrets).catch(() => {});
+          }
+          syncPredictionSignalsAndSpecials(state, bootTodayUtc3);
+          saveState(state);
+        }
+        triggerAutoRunIfNeeded('STARTUP_AUTO_SYNC', state, secrets);
+      })();
 
       // Catch up 2-season calibration profile automatically when missing
       if (!state.twoSeasonCalibration?.totalMatches) {
@@ -13083,6 +13300,71 @@ async function startServer() {
   });
 }
 
+function buildMatchVoterSummaryMap(
+  shadowVotes: ShadowVoteRecord[]
+): Map<string, MatchVoterSummary> {
+  const map = new Map<string, MatchVoterSummary>();
+  const seen = new Set<string>();
+  for (const vote of shadowVotes) {
+    if (vote.targetType !== 'MATCH' || !vote.targetId) continue;
+    const key = `${vote.subAgentId}::${vote.targetId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const cur = map.get(vote.targetId) ?? {
+      approvals: 0,
+      cautions: 0,
+      rejections: 0,
+      totalVotes: 0,
+    };
+    if (vote.verdict === 'APPROVE') cur.approvals += 1;
+    else if (vote.verdict === 'REJECT') cur.rejections += 1;
+    else cur.cautions += 1;
+    cur.totalVotes += 1;
+    map.set(vote.targetId, cur);
+  }
+  return map;
+}
+
+function syncPredictionSignalsAndSpecials(
+  state: ServerState,
+  todayUtc3: string
+): OddsCombination[] {
+  const voterSummaryById = buildMatchVoterSummaryMap(state.shadowVotes ?? []);
+  const fixtureSampleById = new Map<string, number>(
+    state.fixtures.map((f) => [f.id, f.sampleSizeMatches])
+  );
+  state.predictions = state.predictions.map((p) => {
+    if (p.settlementStatus !== 'PENDING' || p.verificationStatus !== 'VERIFIED') {
+      return p;
+    }
+    const dataSampleSize = p.dataSampleSize ?? fixtureSampleById.get(p.fixtureId) ?? 0;
+    const voterSummary = voterSummaryById.get(p.id) ?? p.voterSummary;
+    const enriched: MatchPrediction = {
+      ...p,
+      dataSampleSize,
+      voterSummary,
+    };
+    const recEval = evaluateHighlyRecommendedPick(enriched);
+    return {
+      ...enriched,
+      highlyRecommended: recEval.isRecommended,
+      recommendationReasons: recEval.reasons,
+    };
+  });
+
+  const verifiedPendingToday = state.predictions.filter(
+    (p) =>
+      isSpecialsQualifiedPick(p) &&
+      isAllowedKickoffTimeUtc3(p.kickoffIso, todayUtc3)
+  );
+  const specialCombinations = generateSpecialCombinations(verifiedPendingToday);
+  const settledHistoricalCombos = state.combinations.filter(
+    (c) => c.settlementStatus !== 'PENDING' && isSpecialCombination(c)
+  );
+  state.combinations = [...specialCombinations, ...settledHistoricalCombos];
+  return specialCombinations;
+}
+
 async function recordMistralShadowVotes(
   state: ServerState,
   todayUtc3: string,
@@ -13093,8 +13375,8 @@ async function recordMistralShadowVotes(
   const nowIso = new Date().toISOString();
   const votes: ShadowVoteRecord[] = [];
   const todayPreds = state.predictions
-    .filter((p) => p.matchDateUtc3 === todayUtc3 && p.verificationStatus === 'VERIFIED')
-    .slice(0, 12);
+    .filter((p) => p.matchDateUtc3 === todayUtc3 && p.verificationStatus === 'VERIFIED' && p.settlementStatus === 'PENDING')
+    .slice(0, 24);
   const todayCards = selectStrongestCardTabContenders(
     state.cardPredictions ?? [],
     state.attackerPredictions ?? [],
@@ -13158,24 +13440,56 @@ async function recordMistralShadowVotes(
         casted++;
       }
     } else {
-      for (const p of todayPreds.slice(0, 4)) {
+      const fixtureSampleById = new Map<string, number>(
+        state.fixtures.map((f) => [f.id, f.sampleSizeMatches])
+      );
+      const roleBucket = i % 3;
+      for (const p of todayPreds) {
         const lgPrior = lookupLeaguePrior(state.twoSeasonCalibration, p.competition);
+        const sampleSize = p.dataSampleSize ?? fixtureSampleById.get(p.fixtureId) ?? 0;
+        const claimsCount = p.supportingClaims?.length ?? 0;
+        const hasRealBasis =
+          p.hasLiveBookmakerOdds &&
+          (!p.statsBasis ||
+            p.statsBasis === 'LEAGUE_STANDINGS' ||
+            p.statsBasis === 'TEAM_STATS_API' ||
+            p.statsBasis === 'CROSS_COMP_CACHE' ||
+            p.statsBasis === 'RECENT_FORM') &&
+          claimsCount >= 2;
+        const hasStrongFairValue =
+          p.hasLiveBookmakerOdds &&
+          p.edgeValue >= 0.05 &&
+          (p.fairEdgeValue != null ? p.fairEdgeValue >= 0.05 : p.edgeValue >= 0.08);
+        const hasDeepSample = sampleSize >= 12 && claimsCount >= 4;
+        const hasStrongConviction =
+          (p.criticPasses ?? 0) >= 7 && p.confidenceScore >= 0.74 && p.edgeValue >= 0.04;
+
         let verdict: 'APPROVE' | 'CAUTION' | 'REJECT' =
-          !p.hasLiveBookmakerOdds
-            ? 'CAUTION'
-            : p.selectedProbability >= 0.56 && p.edgeValue > 0
-              ? 'APPROVE'
-              : 'CAUTION';
+          !p.hasLiveBookmakerOdds || !Number.isFinite(p.edgeValue) || p.edgeValue <= 0
+            ? 'REJECT'
+            : !hasRealBasis
+              ? 'CAUTION'
+              : roleBucket === 0
+                ? hasStrongFairValue
+                  ? 'APPROVE'
+                  : 'CAUTION'
+                : roleBucket === 1
+                  ? hasDeepSample
+                    ? 'APPROVE'
+                    : 'CAUTION'
+                  : hasStrongConviction
+                    ? 'APPROVE'
+                    : 'CAUTION';
         let modeTag = '[DETERMINISTIC]';
         let detailNote = lgPrior
-          ? `2S ${lgPrior.code}: avg ${lgPrior.totalAvgGoals}g, O2.5 ${(lgPrior.over25Rate * 100).toFixed(0)}%`
-          : `${p.competition} edge ${(p.edgeValue * 100).toFixed(1)}%`;
+          ? `2S ${lgPrior.code}: avg ${lgPrior.totalAvgGoals}g, sample=${sampleSize}, edge ${(p.edgeValue * 100).toFixed(1)}%`
+          : `${p.competition} sample=${sampleSize}, edge ${(p.edgeValue * 100).toFixed(1)}% (${p.criticPasses ?? 0}/10)`;
         if (casted === 0 && mistralProvider && mistralKey && assignedMistral) {
           const llmRes = await invokeModelText(
             mistralProvider,
             assignedMistral,
             mistralKey,
-            `Role: ${sub.name}. Audit match pick: ${p.homeTeam} vs ${p.awayTeam} (${p.competition}) ${p.market} @ ${p.decimalOdds} prob ${(p.selectedProbability * 100).toFixed(1)}% edge ${(p.edgeValue * 100).toFixed(1)}%. ${detailNote}. Reply strictly with APPROVE, CAUTION, or REJECT, followed by a hyphen and <=12 words.`,
+            `Role: ${sub.name}. Audit match pick: ${p.homeTeam} vs ${p.awayTeam} (${p.competition}) ${p.market} @ ${p.decimalOdds} (+${(p.edgeValue * 100).toFixed(1)}% EV, ${p.criticPasses ?? 0}/10 critics, sample=${sampleSize}). ${detailNote}. Reply strictly with APPROVE, CAUTION, or REJECT, followed by a hyphen and <=12 words.`,
             state,
             64,
             secrets
@@ -13184,7 +13498,7 @@ async function recordMistralShadowVotes(
             const m = llmRes.text.trim().match(/^(APPROVE|CAUTION|REJECT)\b[-:\s]*(.*)/i);
             if (m) {
               verdict = m[1].toUpperCase() as 'APPROVE' | 'CAUTION' | 'REJECT';
-              detailNote = (m[2] || detailNote).slice(0, 120);
+              detailNote = `sample=${sampleSize} · ${(m[2] || detailNote).slice(0, 100)}`;
               modeTag = '[LIVE_LLM]';
             }
           }
@@ -13196,7 +13510,7 @@ async function recordMistralShadowVotes(
           targetType: 'MATCH',
           targetId: p.id,
           verdict,
-          confidence: Math.min(0.92, Math.max(0.5, p.selectedProbability)),
+          confidence: Math.min(0.92, Math.max(0.52, p.confidenceScore || p.selectedProbability)),
           note: `${modeTag} ${detailNote}`,
           createdAt: nowIso,
         });
@@ -13213,7 +13527,16 @@ async function recordMistralShadowVotes(
         : 'STANDBY';
     sub.updatedAt = nowIso;
   }
-  state.shadowVotes = [...votes, ...(state.shadowVotes ?? [])].slice(0, 200);
+  const dedupedVotes: ShadowVoteRecord[] = [];
+  const seenKeys = new Set<string>();
+  for (const v of [...votes, ...(state.shadowVotes ?? [])]) {
+    const key = `${v.subAgentId}::${v.targetType}::${v.targetId}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    dedupedVotes.push(v);
+    if (dedupedVotes.length >= 400) break;
+  }
+  state.shadowVotes = dedupedVotes;
 }
 
 async function runPastCardsAuditAndRepair(

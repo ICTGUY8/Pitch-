@@ -55,6 +55,10 @@ export interface Parsed365ScoresPlayerCandidate {
   assists: number;
   yellowCards: number;
   redCards: number;
+  position?: string;
+  foulsMade?: number;
+  shotsOnTarget?: number;
+  appearances?: number;
 }
 
 /**
@@ -394,7 +398,9 @@ export function parse365ScoresStandings(rawJsonText: string): {
 }
 
 /**
- * Extracts real goal scorers & card-prone players from `365scores getGame` historical game JSON.
+ * Extracts real goal scorers, assisters, foul counts, shots on target, and card-prone players
+ * from both `365scores getGame` live payloads (`data.game.members` + `lineups.members` + `events`)
+ * and legacy simplified payloads (`data.players`).
  */
 export function parse365ScoresGamePlayerCandidates(rawJsonText: string): Parsed365ScoresPlayerCandidate[] {
   let parsed: unknown;
@@ -403,28 +409,104 @@ export function parse365ScoresGamePlayerCandidates(rawJsonText: string): Parsed3
   } catch {
     return [];
   }
-  const game = (parsed as { data?: any })?.data;
-  if (!game || typeof game !== 'object') return [];
+  const rawData = (parsed as { data?: any })?.data ?? parsed;
+  if (!rawData || typeof rawData !== 'object') return [];
+  const game = rawData?.game && typeof rawData.game === 'object' ? rawData.game : rawData;
 
   const byId = new Map<string, Parsed365ScoresPlayerCandidate>();
-  const players: any[] = Array.isArray(game.players) ? game.players : [];
-  for (const p of players) {
+  const playersList: any[] = [
+    ...(Array.isArray(game.players) ? game.players : []),
+    ...(Array.isArray(game.members) ? game.members : []),
+  ];
+  for (const p of playersList) {
     const pid = String(p?.id ?? '').trim();
     const name = String(p?.name ?? '').trim();
     const teamId = String(p?.competitorId ?? '').trim();
-    if (!pid || !name || name.length < 2) continue;
-    byId.set(pid, { name, teamId, goals: 0, assists: 0, yellowCards: 0, redCards: 0 });
+    if (!pid || !name || name.length < 2 || byId.has(pid)) continue;
+    byId.set(pid, {
+      name,
+      teamId,
+      goals: 0,
+      assists: 0,
+      yellowCards: 0,
+      redCards: 0,
+      foulsMade: 0,
+      shotsOnTarget: 0,
+      appearances: 0,
+    });
+  }
+
+  // Merge real lineups positions & match stats (Fouls Made, Shots On Target, Goals, Assists)
+  const lineupMembers: Array<{ compId: string; m: any }> = [];
+  const homeCompId = String(game.homeCompetitor?.id ?? '');
+  const awayCompId = String(game.awayCompetitor?.id ?? '');
+  for (const m of Array.isArray(game.homeCompetitor?.lineups?.members) ? game.homeCompetitor.lineups.members : []) {
+    lineupMembers.push({ compId: homeCompId, m });
+  }
+  for (const m of Array.isArray(game.awayCompetitor?.lineups?.members) ? game.awayCompetitor.lineups.members : []) {
+    lineupMembers.push({ compId: awayCompId, m });
+  }
+  for (const { compId, m } of lineupMembers) {
+    const pid = String(m?.id ?? '').trim();
+    const cand = byId.get(pid);
+    if (!cand) continue;
+    if (!cand.teamId && compId) cand.teamId = compId;
+    const statusText = String(m?.statusText ?? '').toLowerCase();
+    const rawPos = String(m?.formation?.shortName || m?.formation?.name || m?.position?.name || '').trim();
+    if (rawPos) cand.position = rawPos;
+    const hasStats = Array.isArray(m?.stats) && m.stats.length > 0;
+    if (statusText.includes('starting') || hasStats) {
+      cand.appearances = 1;
+    }
+    if (Array.isArray(m?.stats)) {
+      for (const st of m.stats) {
+        const stName = String(st?.name ?? '').toLowerCase();
+        const val = Number.parseFloat(String(st?.value ?? ''));
+        if (!Number.isFinite(val)) continue;
+        if (stName === 'goals') cand.goals = Math.max(cand.goals, val);
+        else if (stName === 'assists') cand.assists = Math.max(cand.assists, val);
+        else if (stName === 'fouls made') cand.foulsMade = Math.max(cand.foulsMade ?? 0, val);
+        else if (stName === 'shots on target') cand.shotsOnTarget = Math.max(cand.shotsOnTarget ?? 0, val);
+        else if (stName === 'yellow cards') cand.yellowCards = Math.max(cand.yellowCards, val);
+        else if (stName === 'red cards') cand.redCards = Math.max(cand.redCards, val);
+      }
+    }
   }
 
   const events: any[] = Array.isArray(game.events) ? game.events : [];
+  const evGoals = new Map<string, number>();
+  const evAssists = new Map<string, number>();
+  const evYellows = new Map<string, number>();
+  const evReds = new Map<string, number>();
   for (const ev of events) {
     const pid = String(ev?.playerId ?? '').trim();
-    const cand = byId.get(pid);
-    if (!cand) continue;
     const typeName = String(ev?.eventType?.name ?? '').toLowerCase();
-    if (typeName.includes('goal') && !typeName.includes('own')) cand.goals += 1;
-    else if (typeName.includes('yellow')) cand.yellowCards += 1;
-    else if (typeName.includes('red')) cand.redCards += 1;
+    if (pid && byId.has(pid)) {
+      if (typeName.includes('goal') && !typeName.includes('own')) {
+        evGoals.set(pid, (evGoals.get(pid) ?? 0) + 1);
+      } else if (typeName.includes('yellow')) {
+        evYellows.set(pid, (evYellows.get(pid) ?? 0) + 1);
+      } else if (typeName.includes('red')) {
+        evReds.set(pid, (evReds.get(pid) ?? 0) + 1);
+      }
+    }
+    if (typeName.includes('goal') && !typeName.includes('own') && Array.isArray(ev?.extraPlayers)) {
+      for (const apid of ev.extraPlayers) {
+        const assistId = String(apid ?? '').trim();
+        if (assistId && byId.has(assistId)) {
+          evAssists.set(assistId, (evAssists.get(assistId) ?? 0) + 1);
+        }
+      }
+    }
+  }
+  for (const [pid, cand] of byId.entries()) {
+    cand.goals = Math.max(cand.goals, evGoals.get(pid) ?? 0);
+    cand.assists = Math.max(cand.assists, evAssists.get(pid) ?? 0);
+    cand.yellowCards = Math.max(cand.yellowCards, evYellows.get(pid) ?? 0);
+    cand.redCards = Math.max(cand.redCards, evReds.get(pid) ?? 0);
+    if (!cand.appearances && (cand.goals > 0 || cand.assists > 0 || cand.yellowCards > 0 || cand.redCards > 0)) {
+      cand.appearances = 1;
+    }
   }
 
   return Array.from(byId.values());

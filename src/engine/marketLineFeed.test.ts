@@ -2,10 +2,12 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   MARKET_LINE_FEED_LABEL,
+  computeDeviggedTwoSidedProb,
   matchFixtureToMarketLine,
   parseMarketLineEventsResponse,
   scrubConfidentialFeedStrings,
 } from './marketLineFeed';
+import { mapFotMobPositionId } from './fotmobParser';
 
 describe('Confidential Market Line Feed', () => {
   const samplePayload = {
@@ -113,5 +115,25 @@ describe('Confidential Market Line Feed', () => {
     const serialized = JSON.stringify(clean);
     assert.ok(!/bet\s*pawa/i.test(serialized));
     assert.ok(serialized.includes(MARKET_LINE_FEED_LABEL));
+  });
+
+  it('devigs two-sided bookmaker odds accurately and maps FotMob positionId roles', () => {
+    const devig = computeDeviggedTwoSidedProb(1.63, 2.24);
+    assert.ok(devig);
+    assert.equal(devig?.isTwoSided, true);
+    assert.ok(Math.abs((devig?.fairProb ?? 0) - 0.5788) < 0.002);
+    assert.ok((devig?.overround ?? 0) > 0.05);
+
+    const single = computeDeviggedTwoSidedProb(2.0, null);
+    assert.ok(single);
+    assert.equal(single?.isTwoSided, false);
+    assert.equal(single?.fairProb, 0.5);
+
+    assert.equal(mapFotMobPositionId(11), 'Goalkeeper');
+    assert.equal(mapFotMobPositionId(35), 'Defender');
+    assert.equal(mapFotMobPositionId(64), 'Midfielder');
+    assert.equal(mapFotMobPositionId(85), 'Attacking Midfielder');
+    assert.equal(mapFotMobPositionId(115), 'Forward');
+    assert.equal(mapFotMobPositionId(null), 'Starter');
   });
 });

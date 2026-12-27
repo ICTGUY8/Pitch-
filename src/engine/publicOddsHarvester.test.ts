@@ -148,4 +148,53 @@ test('365scores JSON parsers extract games, standings, and recent match player c
   assert.equal(players.length, 1);
   assert.equal(players[0].goals, 1);
   assert.equal(players[0].yellowCards, 1);
+
+  const livePlayers = parse365ScoresGamePlayerCandidates(
+    JSON.stringify({
+      data: {
+        game: {
+          homeCompetitor: {
+            id: 104,
+            lineups: {
+              members: [
+                {
+                  id: 3070470,
+                  statusText: 'Starting',
+                  position: { id: 2, name: 'Defender' },
+                  formation: { shortName: 'Centre Back' },
+                  stats: [
+                    { name: 'Fouls Made', value: '2' },
+                    { name: 'Shots On Target', value: '1' },
+                  ],
+                },
+                {
+                  id: 3135414,
+                  statusText: 'Starting',
+                  position: { id: 3, name: 'Midfielder' },
+                  formation: { shortName: 'Central Midfielder' },
+                  stats: [{ name: 'Fouls Made', value: '1' }],
+                },
+              ],
+            },
+          },
+          members: [
+            { id: 3070470, competitorId: 104, name: 'Gabriel Magalhaes' },
+            { id: 3135414, competitorId: 104, name: 'Martin Zubimendi' },
+          ],
+          events: [
+            { playerId: 3070470, extraPlayers: [3135414], eventType: { name: 'Goal' } },
+            { playerId: 3070470, eventType: { name: 'Yellow Card' } },
+          ],
+        },
+      },
+    })
+  );
+  assert.equal(livePlayers.length, 2);
+  const gabriel = livePlayers.find((p) => p.name === 'Gabriel Magalhaes');
+  const zubi = livePlayers.find((p) => p.name === 'Martin Zubimendi');
+  assert.equal(gabriel?.position, 'Centre Back');
+  assert.equal(gabriel?.yellowCards, 1);
+  assert.equal(gabriel?.foulsMade, 2);
+  assert.equal(gabriel?.shotsOnTarget, 1);
+  assert.equal(zubi?.assists, 1);
 });

@@ -75,43 +75,158 @@ function toSpecialCombination(
 
 export const SPECIAL_ODDS_TIERS: Array<'2' | '3' | '5' | '10'> = ['2', '3', '5', '10'];
 
+const SPECIAL_DATA_BACKED_BASES = new Set([
+  'LEAGUE_STANDINGS',
+  'TEAM_STATS_API',
+  'CROSS_COMP_CACHE',
+  'RECENT_FORM',
+]);
+
 /**
- * Generates elite Special Accumulator slips strictly from picks exceeding
- * the active market threshold, targeting 2x, 3x, 5x, and 10x multipliers.
+ * Strict Specials eligibility law:
+ * Only picks that are VERIFIED, PENDING, priced by live bookmaker odds,
+ * strictly positive value (edgeValue > 0), passed 7+ critics (7/10+),
+ * and backed by real verified statistics & supporting claims may enter Specials.
+ */
+export function isSpecialsQualifiedPick(p: MatchPrediction): boolean {
+  if (p.verificationStatus !== 'VERIFIED' || p.settlementStatus !== 'PENDING') return false;
+  if (p.decimalOdds < MIN_PUBLIC_ODDS || p.decimalOdds > MAX_PUBLIC_ODDS) return false;
+  if (p.hasLiveBookmakerOdds !== true) return false;
+  if (!Number.isFinite(p.edgeValue) || p.edgeValue <= 0) return false;
+  if ((p.criticPasses ?? 0) < 7 || (p.criticCount ?? 10) < 7) return false;
+  const hasRealBasis = !p.statsBasis || SPECIAL_DATA_BACKED_BASES.has(p.statsBasis);
+  if (p.statsBasis && !hasRealBasis) return false;
+  const claimsCount = Array.isArray(p.supportingClaims) ? p.supportingClaims.length : 0;
+  const hasEvidenceText = typeof p.supportingEvidence === 'string' && p.supportingEvidence.trim().length >= 30;
+  if (claimsCount < 2 && !hasEvidenceText) return false;
+  return true;
+}
+
+export type SpecialCriticTier = 'ELITE' | 'STANDARD' | 'EXCLUDED';
+
+export function getSpecialCriticTier(p: MatchPrediction): SpecialCriticTier {
+  const passes = p.criticPasses ?? 0;
+  if (passes >= 8) return 'ELITE';
+  if (passes === 7) return 'STANDARD';
+  return 'EXCLUDED';
+}
+
+export interface HighlyRecommendedEvaluation {
+  isRecommended: boolean;
+  convictionScore: number;
+  reasons: string[];
+}
+
+/**
+ * Multi-signal "Highly Recommended" evaluation:
+ * Critics matter, agent/judge backing matters, sub-agent votes matter, and fetched real data matters —
+ * NOT locked to an arbitrary critic ratio like 8/10 or 10/10. A 7/10 pick can still earn Highly Recommended
+ * when real fetched stats, judge confidence, live bookmaker +EV, and sub-agent voters align.
+ */
+export function evaluateHighlyRecommendedPick(
+  p: MatchPrediction
+): HighlyRecommendedEvaluation {
+  if (!isSpecialsQualifiedPick(p)) {
+    return { isRecommended: false, convictionScore: 0, reasons: [] };
+  }
+
+  const reasons: string[] = [];
+  const passes = p.criticPasses ?? 0;
+  const claimsCount = Array.isArray(p.supportingClaims) ? p.supportingClaims.length : 0;
+  const hasRealDataSample =
+    (p.dataSampleSize == null || p.dataSampleSize >= 8) &&
+    (!p.statsBasis || SPECIAL_DATA_BACKED_BASES.has(p.statsBasis)) &&
+    (claimsCount >= 3 ||
+      (claimsCount >= 2 &&
+        typeof p.supportingEvidence === 'string' &&
+        p.supportingEvidence.trim().length >= 60));
+
+  if (!hasRealDataSample) {
+    return { isRecommended: false, convictionScore: 0, reasons: [] };
+  }
+  reasons.push(
+    p.dataSampleSize && p.dataSampleSize > 0
+      ? `Real stats sample (${p.dataSampleSize} matches)`
+      : 'Verified team & league data'
+  );
+
+  const hasFairEdge =
+    p.fairEdgeValue != null ? p.fairEdgeValue >= 0.055 : p.edgeValue >= 0.08;
+  const hasStrongValue = p.edgeValue >= 0.06 && hasFairEdge;
+  const hasStrongJudging = p.confidenceScore >= 0.74;
+  if (!hasStrongValue || !hasStrongJudging) {
+    return { isRecommended: false, convictionScore: 0, reasons: [] };
+  }
+  reasons.push(`+${(p.edgeValue * 100).toFixed(1)}% EV with judge consensus`);
+
+  const votes = p.voterSummary;
+  if (votes && votes.totalVotes > 0) {
+    const approvalRatio = votes.approvals / votes.totalVotes;
+    const voterSignalOk =
+      votes.rejections === 0 && votes.approvals >= 5 && approvalRatio >= 0.75;
+    if (!voterSignalOk) {
+      return { isRecommended: false, convictionScore: 0, reasons: [] };
+    }
+    reasons.push(`Voters ${votes.approvals}/${votes.totalVotes} approved`);
+  } else {
+    // Fallback when voter tallies are absent (standalone evaluation): require rich multi-source evidence
+    const fallbackOk = claimsCount >= 4 && p.edgeValue >= 0.06 && p.confidenceScore >= 0.76;
+    if (!fallbackOk) {
+      return { isRecommended: false, convictionScore: 0, reasons: [] };
+    }
+    reasons.push(`${passes}/10 critic checks + ${claimsCount} evidence signals`);
+  }
+
+  const voterScore =
+    votes && votes.totalVotes > 0 ? votes.approvals / votes.totalVotes : p.confidenceScore;
+  const convictionScore = Number(
+    (
+      Math.min(0.25, p.edgeValue) * 2.2 +
+      p.confidenceScore * 0.45 +
+      (passes / Math.max(1, p.criticCount ?? 10)) * 0.25 +
+      voterScore * 0.3
+    ).toFixed(4)
+  );
+
+  return { isRecommended: true, convictionScore, reasons };
+}
+
+export function isHighlyRecommendedPick(p: MatchPrediction): boolean {
+  return evaluateHighlyRecommendedPick(p).isRecommended;
+}
+
+/**
+ * Generates elite Special Accumulator slips strictly from verified 7+/10 value picks
+ * with live bookmaker pricing and verified data backing, prioritizing Highly Recommended and 8-10/10 picks first.
  */
 export function generateSpecialCombinations(
-  aboveThresholdPredictions: MatchPrediction[],
+  candidatePredictions: MatchPrediction[],
   maxPerTarget = 2,
   maxLegsPerSlip = 6
 ): OddsCombination[] {
-  const eligible = aboveThresholdPredictions
-    .filter(
-      (p) =>
-        p.verificationStatus === 'VERIFIED' &&
-        p.settlementStatus === 'PENDING' &&
-        p.decimalOdds >= MIN_PUBLIC_ODDS &&
-        p.decimalOdds <= MAX_PUBLIC_ODDS &&
-        (p.isAboveThreshold === true || (typeof p.thresholdMargin === 'number' && p.thresholdMargin > 0))
-    )
-    .sort((a, b) => {
-      const marginA = typeof a.thresholdMargin === 'number' ? a.thresholdMargin : 0;
-      const marginB = typeof b.thresholdMargin === 'number' ? b.thresholdMargin : 0;
-      return (
-        marginB * 0.5 +
-        b.selectedProbability * 0.3 +
-        Math.max(0, b.edgeValue) * 0.2 -
-        (marginA * 0.5 + a.selectedProbability * 0.3 + Math.max(0, a.edgeValue) * 0.2)
-      );
-    });
+  const rankScore = (p: MatchPrediction): number => {
+    const recBoost = isHighlyRecommendedPick(p) ? 0.12 : 0;
+    const tierBoost = (p.criticPasses ?? 0) >= 8 ? 0.05 : 0;
+    return (
+      recBoost +
+      tierBoost +
+      Math.max(0, p.edgeValue) * 0.5 +
+      Math.max(0, p.fairEdgeValue ?? 0) * 0.2 +
+      p.confidenceScore * 0.2 +
+      p.selectedProbability * 0.1
+    );
+  };
+
+  const eligible = candidatePredictions
+    .filter(isSpecialsQualifiedPick)
+    .sort((a, b) => rankScore(b) - rankScore(a));
 
   if (eligible.length < 2) return [];
 
   const byFixture = new Map<string, MatchPrediction>();
   for (const pred of eligible) {
     const cur = byFixture.get(pred.fixtureId);
-    const margin = typeof pred.thresholdMargin === 'number' ? pred.thresholdMargin : 0;
-    const curMargin = cur && typeof cur.thresholdMargin === 'number' ? cur.thresholdMargin : -1;
-    if (!cur || margin > curMargin || (margin === curMargin && pred.selectedProbability > cur.selectedProbability)) {
+    if (!cur || pred.edgeValue > cur.edgeValue || (pred.edgeValue === cur.edgeValue && pred.confidenceScore > cur.confidenceScore)) {
       byFixture.set(pred.fixtureId, pred);
     }
   }

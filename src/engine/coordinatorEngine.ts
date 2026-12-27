@@ -410,12 +410,19 @@ export function selectBalancedShortlist(
           : c.statsBasis === 'RECENT_FORM'
             ? 0.02
             : 0;
+    const safeEdge = Number.isFinite(c.edgeValue) ? Math.max(-0.1, Math.min(0.28, c.edgeValue)) : 0;
+    const safeFairEdge = Number.isFinite(c.fairEdgeValue ?? NaN)
+      ? Math.max(-0.1, Math.min(0.25, c.fairEdgeValue as number))
+      : 0;
+    const liveOddsBonus = c.hasLiveBookmakerOdds ? 0.05 : -0.025;
     return (
-      c.edgeValue * 0.35 +
-      c.selectedProbability * 0.35 +
-      c.confidenceScore * 0.25 +
+      safeEdge * 0.45 +
+      safeFairEdge * 0.2 +
+      c.confidenceScore * 0.2 +
+      c.selectedProbability * 0.15 +
       tierBonus +
-      statsBonus
+      statsBonus +
+      liveOddsBonus
     );
   };
 

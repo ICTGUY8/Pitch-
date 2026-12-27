@@ -257,6 +257,20 @@ describe('Balanced Win/Loss Post-Mortem Calibration & Risk Gates', () => {
     const playerGate = evaluatePlayerPostMortemRiskGate('Cold Booking League', 0.62, mem);
     assert.equal(playerGate.hardBlocked, true);
 
+    const eplAttackers = Array.from({ length: 12 }, (_, i) => ({
+      id: `att_epl_${i}`,
+      competition: 'ENGLAND: Premier League',
+      marketType: 'SCORE_OR_ASSIST' as const,
+      verificationStatus: 'VERIFIED' as const,
+      publishedBeforeKickoff: true,
+      lineupStatus: 'CONFIRMED' as const,
+      settlementStatus: 'LOST' as const,
+    })) as unknown as Parameters<typeof computePostMortemMemoryStats>[2];
+    const memIsolated = computePostMortemMemoryStats(goals, [], eplAttackers);
+    const eplCardGate = evaluatePlayerPostMortemRiskGate('ENGLAND: Premier League', 0.59, memIsolated, 'PLAYER_CARD');
+    assert.equal(eplCardGate.hardBlocked, false);
+    assert.equal(eplCardGate.totalPenalty, 0);
+
     const diag = buildDiagnosticPostMortemLesson({
       marketLabel: 'Over 2.5 Goals',
       competition: 'Premier League',

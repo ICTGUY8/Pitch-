@@ -2,6 +2,7 @@ import type { FootballFixture, MatchPrediction, SourcedClaim } from '../types/pi
 import { formatUtc3Date } from '../utils/formatting';
 import { formatStatsBasisLabel } from './coordinatorEngine.ts';
 import { shrinkRateTowardPrior } from './hardeningEngines.ts';
+import { computeDeviggedTwoSidedProb } from './marketLineFeed.ts';
 
 const MAX_GOALS = 10;
 const HOME_ADVANTAGE_FACTOR = 1.08;
@@ -243,20 +244,32 @@ export function buildCandidatePredictions(
     market: 'OVER_2_5' | 'BTTS_YES',
     prob: number,
     odds: number | null | undefined,
+    oppositeOdds: number | null | undefined,
     threshold: number
   ) => {
-    if (prob < threshold) return;
-
     const hasRealOdds = odds != null && odds >= 1.01;
     const rawImpliedOdds = Number((0.99 / Math.max(0.45, Math.min(0.685, prob))).toFixed(2));
     const impliedMarketOdds = Math.min(MAX_PUBLIC_ODDS, Math.max(MIN_PUBLIC_ODDS, rawImpliedOdds));
     const effectiveOdds = hasRealOdds ? Number(odds.toFixed(2)) : impliedMarketOdds;
 
-    // Exclude heavy sub-1.44 favorites (e.g. 1.10-1.39) and out-of-band >2.20 prices
+    // Exclude heavy sub-1.44 favorites and out-of-band >2.20 prices
     if (hasRealOdds && !isWithinOddsBand(effectiveOdds)) return;
     if (!hasRealOdds && !isWithinOddsBand(impliedMarketOdds)) return;
 
+    const devig = hasRealOdds ? computeDeviggedTwoSidedProb(effectiveOdds, oppositeOdds) : null;
+    const fairImpliedProb = devig ? devig.fairProb : Number((1 / effectiveOdds).toFixed(4));
     const edge = prob * effectiveOdds - 1.0;
+    const fairEdge = Number((prob - fairImpliedProb).toFixed(4));
+
+    // Value-first gate: when live bookmaker odds exist, accept positive-EV/fair-value candidates
+    // regardless of arbitrary 58% probability cutoffs ("percentage doesn't play football").
+    // When no live odds exist (model-only fallback), retain threshold discipline.
+    if (hasRealOdds) {
+      if (edge < 0.005 && fairEdge < 0.01) return;
+    } else {
+      if (prob < threshold) return;
+    }
+
     const stale = fixture.oddsAgeMinutes > maxOddsAgeMinutes;
     const missingData = !hasRealBasis;
     const rejectedReason = stale
@@ -265,8 +278,13 @@ export function buildCandidatePredictions(
         ? `Rejected by QA: Insufficient match sample`
         : null;
 
-    const shortReason =
-      market === 'OVER_2_5'
+    const fairPct = (fairImpliedProb * 100).toFixed(1);
+    const edgePct = (edge * 100).toFixed(1);
+    const shortReason = hasRealOdds
+      ? market === 'OVER_2_5'
+        ? `Value pick: ${(prob * 100).toFixed(1)}% vs ${fairPct}% fair implied (${edge >= 0 ? '+' : ''}${edgePct}% EV, ${calc.expectedTotalGoals.toFixed(2)} xG).`
+        : `Value pick: ${(prob * 100).toFixed(1)}% vs ${fairPct}% fair implied (${edge >= 0 ? '+' : ''}${edgePct}% EV, BTTS).`
+      : market === 'OVER_2_5'
         ? `Projected ${calc.expectedTotalGoals.toFixed(2)} combined xG (${fixture.homeAvgGoalsScored.toFixed(1)} home / ${fixture.awayAvgGoalsScored.toFixed(1)} away scoring rate).`
         : `Mutual scoring projection at ${(calc.bttsProbability * 100).toFixed(0)}% backed by ${fixture.homeAvgGoalsScored.toFixed(1)}H and ${fixture.awayAvgGoalsScored.toFixed(1)}A goal splits.`;
 
@@ -288,6 +306,9 @@ export function buildCandidatePredictions(
       decimalOdds: effectiveOdds,
       hasLiveBookmakerOdds: hasRealOdds,
       edgeValue: edge,
+      fairImpliedProbability: fairImpliedProb,
+      fairEdgeValue: fairEdge,
+      marketOverround: devig ? devig.overround : null,
       confidenceScore: calc.confidenceScore,
       modelVersion,
       dataSource: hasRealOdds ? fixture.oddsSource || fixture.source : `${fixture.source} (Fair Model)`,
@@ -295,7 +316,7 @@ export function buildCandidatePredictions(
       h2hSummary: defaultH2h,
       homeForm,
       awayForm,
-      agentVerdictSummary: 'Under independent tactical & market risk verification.',
+      agentVerdictSummary: 'Under independent tactical & value risk verification.',
       supportingEvidence: calc.supportingEvidence,
       contradictoryEvidence: calc.contradictoryEvidence,
       supportingClaims: calc.supportingClaims,
@@ -315,14 +336,24 @@ export function buildCandidatePredictions(
     });
   };
 
-  buildForMarket('OVER_2_5', calc.over25Probability, fixture.over25Odds, over25Threshold);
-  buildForMarket('BTTS_YES', calc.bttsProbability, fixture.bttsYesOdds, bttsThreshold);
+  buildForMarket('OVER_2_5', calc.over25Probability, fixture.over25Odds, fixture.under25Odds, over25Threshold);
+  buildForMarket('BTTS_YES', calc.bttsProbability, fixture.bttsYesOdds, fixture.bttsNoOdds, bttsThreshold);
 
   if (candidates.length <= 1) return candidates;
+  // Choose the single best VALUE market per fixture (Over 2.5 vs BTTS Yes), prioritizing EV & devigged edge
   const scoreCand = (c: MatchPrediction): number => {
-    const liveBonus = c.hasLiveBookmakerOdds ? 0.045 : -0.02;
-    const safeEdge = Number.isFinite(c.edgeValue) ? Math.max(-0.1, Math.min(0.25, c.edgeValue)) : 0;
-    return c.selectedProbability * 0.4 + safeEdge * 0.35 + c.confidenceScore * 0.25 + liveBonus;
+    const liveBonus = c.hasLiveBookmakerOdds ? 0.05 : -0.025;
+    const safeEdge = Number.isFinite(c.edgeValue) ? Math.max(-0.1, Math.min(0.28, c.edgeValue)) : 0;
+    const safeFairEdge = Number.isFinite(c.fairEdgeValue ?? NaN)
+      ? Math.max(-0.1, Math.min(0.25, c.fairEdgeValue as number))
+      : 0;
+    return (
+      safeEdge * 0.45 +
+      safeFairEdge * 0.2 +
+      c.confidenceScore * 0.2 +
+      c.selectedProbability * 0.15 +
+      liveBonus
+    );
   };
   candidates.sort((a, b) => scoreCand(b) - scoreCand(a) || b.edgeValue - a.edgeValue);
   return [candidates[0]];

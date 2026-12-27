@@ -137,6 +137,9 @@ service cloud.firestore {
           'expectedTotalGoals',
           'decimalOdds',
           'hasLiveBookmakerOdds',
+          'fairImpliedProbability',
+          'fairEdgeValue',
+          'marketOverround',
           'edgeValue',
           'confidenceScore',
           'modelVersion',
@@ -203,7 +206,10 @@ service cloud.firestore {
         && (!('thresholdMargin' in data) || (data.thresholdMargin is number && data.thresholdMargin >= -1 && data.thresholdMargin <= 1))
         && (!('isAboveThreshold' in data) || data.isAboveThreshold is bool)
         && (!('statsBasis' in data) || data.statsBasis == null || data.statsBasis in ['LEAGUE_STANDINGS', 'CROSS_COMP_CACHE', 'RECENT_FORM', 'TEAM_STATS_API', 'API_FOOTBALL', 'LEAGUE_PRIOR_WITH_NEWS', 'NONE', 'UNKNOWN'])
-        && (!('competitionTier' in data) || data.competitionTier == null || (data.competitionTier is number && data.competitionTier >= 1 && data.competitionTier <= 5));
+        && (!('competitionTier' in data) || data.competitionTier == null || (data.competitionTier is number && data.competitionTier >= 1 && data.competitionTier <= 5))
+        && (!('fairImpliedProbability' in data) || data.fairImpliedProbability == null || (data.fairImpliedProbability is number && data.fairImpliedProbability >= 0 && data.fairImpliedProbability <= 1))
+        && (!('fairEdgeValue' in data) || data.fairEdgeValue == null || (data.fairEdgeValue is number && data.fairEdgeValue >= -1 && data.fairEdgeValue <= 1))
+        && (!('marketOverround' in data) || data.marketOverround == null || (data.marketOverround is number && data.marketOverround >= 0.8 && data.marketOverround <= 1.5));
     }
 
     function isValidCardPrediction(data) {

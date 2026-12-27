@@ -285,4 +285,30 @@ export const ShotsOnTargetIcon: React.FC<IconProps> = ({ className = 'w-4 h-4' }
   </svg>
 );
 
-
+/**
+ * Precision verdict tag icon for Highly Recommended predictions backed by data, judges, critics & voters.
+ */
+export const HighlyRecommendedTagIcon: React.FC<IconProps> = ({ className = 'w-4 h-4' }) => (
+  <svg
+    data-testid="highly-recommended-tag-icon"
+    viewBox="0 0 24 24"
+    fill="none"
+    className={className}
+    aria-hidden="true"
+  >
+    <path
+      d="M11.6 3.2H5.4C4.2 3.2 3.2 4.2 3.2 5.4V11.6C3.2 12.2 3.45 12.8 3.9 13.25L10.75 20.1C11.65 21 13.1 21 14 20.1L20.1 14C21 13.1 21 11.65 20.1 10.75L13.25 3.9C12.8 3.45 12.2 3.2 11.6 3.2Z"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinejoin="round"
+    />
+    <circle cx="7.4" cy="7.4" r="1.25" fill="currentColor" />
+    <path
+      d="M10.4 13.4L12.1 15.1L15.8 11.4"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);

@@ -67,6 +67,47 @@ function validOdd(v: unknown): number | null {
   return Number(n.toFixed(2));
 }
 
+export interface DeviggedMarketResult {
+  fairProb: number;
+  rawImpliedProb: number;
+  overround: number;
+  isTwoSided: boolean;
+}
+
+/**
+ * Computes margin-free (devigged) fair implied probability from a bookmaker's
+ * two-sided market quotes (e.g., Over 2.5 + Under 2.5, or BTTS Yes + BTTS No).
+ * When only the single offered price exists, returns raw implied probability
+ * marked `isTwoSided: false` so downstream checks stay transparent.
+ */
+export function computeDeviggedTwoSidedProb(
+  yesOdds: number | null | undefined,
+  noOdds: number | null | undefined
+): DeviggedMarketResult | null {
+  if (typeof yesOdds !== 'number' || !Number.isFinite(yesOdds) || yesOdds < 1.01) {
+    return null;
+  }
+  const rawYes = 1 / yesOdds;
+  if (typeof noOdds === 'number' && Number.isFinite(noOdds) && noOdds >= 1.01) {
+    const rawNo = 1 / noOdds;
+    const sum = rawYes + rawNo;
+    if (sum > 0.9 && sum < 1.35) {
+      return {
+        fairProb: Number((rawYes / sum).toFixed(4)),
+        rawImpliedProb: Number(rawYes.toFixed(4)),
+        overround: Number((sum - 1).toFixed(4)),
+        isTwoSided: true,
+      };
+    }
+  }
+  return {
+    fairProb: Number(rawYes.toFixed(4)),
+    rawImpliedProb: Number(rawYes.toFixed(4)),
+    overround: 0,
+    isTwoSided: false,
+  };
+}
+
 /**
  * Parses live events array from the sportsbook v4 `/events/lists/by-queries` response.
  * Verified market type IDs:
