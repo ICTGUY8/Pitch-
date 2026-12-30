@@ -114,6 +114,21 @@ export async function updateAdminPasscodeApi(payload: {
   return data as AdminDashboardPayload;
 }
 
+export async function updateCronSecretApi(payload: {
+  cronSecret?: string;
+  resetToEnvSecret?: boolean;
+}): Promise<AdminDashboardPayload> {
+  const resp = await fetch('/api/admin/security/cron-secret', {
+    method: 'POST',
+    headers: adminHeaders(true),
+    credentials: 'include',
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Failed to save cron secret.');
+  return data as AdminDashboardPayload;
+}
+
 export async function fetchAdminState(): Promise<AdminDashboardPayload> {
   const resp = await fetch('/api/admin/state', {
     headers: adminHeaders(false),

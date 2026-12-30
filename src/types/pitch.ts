@@ -501,6 +501,9 @@ export interface PipelineSettings {
   automationEnabled: boolean;
   activeModelVersion: string;
   lastRunIso: string | null;
+  lastGoalsRunIso?: string | null;
+  lastPlayerRunIso?: string | null;
+  lastScheduledRunDateUtc3?: string | null;
   lastSettlementIso: string | null;
   nextScheduledRunIso: string;
   coverageNote: string;
@@ -759,6 +762,9 @@ export interface PublicDashboardPayload {
   performance: PerformanceSummary;
   metadata: {
     lastRunIso: string | null;
+    lastGoalsRunIso?: string | null;
+    lastPlayerRunIso?: string | null;
+    lastScheduledRunDateUtc3?: string | null;
     nextScheduledRunIso: string;
     scheduleTimeUtc3: string;
     slateDateUtc3?: string;
@@ -848,4 +854,15 @@ export interface AdminDashboardPayload {
     lockedWarnings?: string[];
   };
   modelLocksUpdatedAt?: string | null;
+  hasCronSecret?: boolean;
+  cronSecretSource?: 'custom' | 'env' | 'none';
+  cronSecretUpdatedAt?: string | null;
+  lastScheduledRunDateUtc3?: string | null;
+  authBackoffProviderIds?: string[];
+  missedSlateAlert?: {
+    missedDateUtc3: string;
+    fixtureCount: number;
+    reason: string;
+  } | null;
+  overdueScheduledFixturesCount?: number;
 }

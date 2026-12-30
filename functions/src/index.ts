@@ -12,29 +12,34 @@ initializeApp();
  */
 export const pitchiqDailyMidnightRun = onSchedule(
   {
-    schedule: '0 0 * * *',
-    timeZone: 'Africa/Kampala', // UTC+3
+    schedule: '5 0 * * *',
+    timeZone: 'Africa/Kampala', // 00:05 UTC+3
     memory: '512MiB',
     timeoutSeconds: 300,
   },
   async () => {
-    const db = getFirestore();
-    const backendUrl = process.env.PITCHIQ_PIPELINE_WEBHOOK_URL;
-    const adminPasscode = process.env.ADMIN_PASSCODE;
+    const db = getFirestore('ai-studio-pitch-11027f33-7ad3-4bfa-8988-67ef1afa3ad6');
+    const backendUrl = process.env.PITCHIQ_PIPELINE_WEBHOOK_URL?.trim();
+    const cronSecret = process.env.CRON_SECRET?.trim();
 
-    if (backendUrl && adminPasscode) {
-      await fetch(`${backendUrl.replace(/\/+$/, '')}/api/cron/midnight-run`, {
+    if (backendUrl && cronSecret) {
+      const resp = await fetch(`${backendUrl.replace(/\/+$/, '')}/api/cron/midnight-run`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-admin-passcode': adminPasscode,
+          'x-cron-secret': cronSecret,
         },
+        signal: AbortSignal.timeout(240_000),
       });
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => '');
+        throw new Error(`Midnight cron webhook failed (${resp.status}): ${body.slice(0, 160)}`);
+      }
     } else {
       await db.collection('public_metadata').doc('schedule_heartbeat').set(
         {
           lastScheduledUtc3Trigger: new Date().toISOString(),
-          schedule: '00:00 UTC+3',
+          schedule: '00:05 UTC+3',
         },
         { merge: true }
       );

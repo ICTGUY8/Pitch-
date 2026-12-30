@@ -338,6 +338,9 @@
       "type": "object",
       "properties": {
         "lastRunIso": { "type": "string", "maxLength": 64 },
+        "lastGoalsRunIso": { "type": "string", "maxLength": 64 },
+        "lastPlayerRunIso": { "type": "string", "maxLength": 64 },
+        "lastScheduledRunDateUtc3": { "type": "string", "maxLength": 32 },
         "nextRunUtc3": { "type": "string", "maxLength": 64 },
         "scheduleTimeUtc3": { "type": "string", "maxLength": 64 },
         "coverageNote": { "type": "string", "maxLength": 512 },

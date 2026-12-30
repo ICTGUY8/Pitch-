@@ -3,10 +3,12 @@ import {
   Activity,
   AlertTriangle,
   Brain,
+  Check,
   CheckCircle2,
   Cloud,
   CloudDownload,
   CloudUpload,
+  Copy,
   Cpu,
   Database,
   Download,
@@ -28,6 +30,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { isEligibleChatModelRecord } from '../engine/providerHelpers';
+import { classifyProviderAuthWarning } from '../engine/pipelineReliability';
 import type { User } from 'firebase/auth';
 import type {
   AdminDashboardPayload,
@@ -73,6 +76,7 @@ import {
   triggerPostMortemRunApi,
   updateAdminPasscodeApi,
   updateAgentAssignmentApi,
+  updateCronSecretApi,
   updatePipelineSettingsApi,
 } from '../services/apiClient';
 import {
@@ -151,9 +155,11 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
   const [vaultPasscodeDraft, setVaultPasscodeDraft] = useState('');
   const [lastVaultSyncIso, setLastVaultSyncIso] = useState<string | null>(null);
 
-  // Passcode Management State
+  // Passcode & Cron Secret Management State (ephemeral in-memory only)
   const [currentPasscodeDraft, setCurrentPasscodeDraft] = useState('');
   const [newPasscodeDraft, setNewPasscodeDraft] = useState('');
+  const [cronSecretDraft, setCronSecretDraft] = useState('');
+  const [copiedCronUrl, setCopiedCronUrl] = useState(false);
 
   // Add Provider Form
   const [showAddProvider, setShowAddProvider] = useState(false);
@@ -520,14 +526,21 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
     }
 
     if (prov.status === 'ERROR') {
+      const inBackoff = Boolean(adminData?.authBackoffProviderIds?.includes(prov.id));
+      const authWarn = classifyProviderAuthWarning(prov);
       return (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono-num">
           <span className="inline-flex items-center gap-1 font-bold text-[#e11d48]">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-            <span>Error</span>
+            <span>{inBackoff ? 'Auth Backoff' : 'Error'}</span>
           </span>
           <span aria-hidden="true" className="text-[var(--text-muted)]">·</span>
           <span className="text-[var(--text-secondary)]">{sourceLabel}</span>
+          {authWarn && (
+            <span className="w-full text-[10px] font-sans text-amber-700 dark:text-amber-300 mt-0.5">
+              {authWarn}
+            </span>
+          )}
         </div>
       );
     }
@@ -1199,6 +1212,149 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
             )}
           </div>
         </div>
+
+        {/* Scheduled Midnight Cron Webhook Secret */}
+        <div
+          className="pt-4 mt-2 space-y-3 border-t"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-display font-bold text-[var(--text-primary)]">
+                Scheduled Midnight Cron Key (x-cron-secret)
+              </div>
+              <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                Paste the exact key you configured in cron-job.org under header{' '}
+                <span className="font-mono-num text-[var(--text-secondary)]">x-cron-secret</span>.
+                Stored only as a one-way server hash and never shown again.
+              </p>
+            </div>
+            <div className="text-[11px] font-mono-num text-[var(--text-muted)]">
+              {adminData?.cronSecretSource === 'custom'
+                ? `Custom scrypt cron key active${
+                    adminData.cronSecretUpdatedAt
+                      ? ` (${formatLocalDateTime(adminData.cronSecretUpdatedAt)})`
+                      : ''
+                  }`
+                : adminData?.cronSecretSource === 'env'
+                  ? 'Using AI Studio Secret (CRON_SECRET)'
+                  : 'Not configured yet'}
+            </div>
+          </div>
+
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl"
+            style={{ background: 'var(--surface-subtle)' }}
+          >
+            <div className="min-w-0 flex-1">
+              <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                Webhook URL (POST)
+              </div>
+              <div className="text-xs font-mono-num text-[var(--text-primary)] truncate">
+                https://pitch-iq.ai.studio/api/cron/midnight-run
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(
+                    'https://pitch-iq.ai.studio/api/cron/midnight-run'
+                  );
+                  setCopiedCronUrl(true);
+                  setTimeout(() => setCopiedCronUrl(false), 2000);
+                } catch {
+                  setBanner('Copy failed — select https://pitch-iq.ai.studio/api/cron/midnight-run manually.');
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+              style={{ background: 'var(--surface-card)' }}
+            >
+              {copiedCronUrl ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  Copy URL
+                </>
+              )}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
+            <input
+              type="password"
+              autoComplete="new-password"
+              value={cronSecretDraft}
+              onChange={(e) => setCronSecretDraft(e.target.value)}
+              placeholder="Paste your x-cron-secret key (min 12 chars, no spaces)"
+              className="sm:col-span-8 px-3.5 py-2 rounded-xl text-xs text-[var(--text-primary)]"
+              style={{ background: 'var(--surface-subtle)' }}
+            />
+            <div className="sm:col-span-4 flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={
+                  busyAction !== null ||
+                  cronSecretDraft.trim().length < 12 ||
+                  /\s/.test(cronSecretDraft.trim())
+                }
+                onClick={async () => {
+                  setBusyAction('cron_secret');
+                  try {
+                    const res = await updateCronSecretApi({ cronSecret: cronSecretDraft.trim() });
+                    syncFromPayload(res);
+                    setCronSecretDraft('');
+                    setBanner(
+                      'Cron key saved securely on the server. Also add it as CRON_SECRET in AI Studio Settings → Secrets to keep it across full redeploys.'
+                    );
+                  } catch (err: unknown) {
+                    showError(err, 'Cron key save failed');
+                  } finally {
+                    setBusyAction(null);
+                  }
+                }}
+                className="flex-1 px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
+                style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+              >
+                Save Cron Key
+              </button>
+
+              {adminData?.cronSecretSource === 'custom' && (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={async () => {
+                    setBusyAction('reset_cron_secret');
+                    try {
+                      const res = await updateCronSecretApi({ resetToEnvSecret: true });
+                      syncFromPayload(res);
+                      setCronSecretDraft('');
+                      setBanner('Cleared custom cron key (falls back to AI Studio Secret CRON_SECRET if set).');
+                    } catch (err: unknown) {
+                      showError(err, 'Cron key clear failed');
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                  className="px-3 py-2 rounded-xl text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+                  style={{ background: 'var(--surface-subtle)' }}
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
+
+          <p className="text-[11px] text-[var(--text-muted)]">
+            For persistence across full redeploys, also set{' '}
+            <span className="font-mono-num text-[var(--text-secondary)]">CRON_SECRET</span> in AI
+            Studio Settings → Secrets.
+          </p>
+        </div>
       </section>
 
       {/* Automation Schedule & Quota Meters */}
@@ -1252,7 +1408,65 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                   : '00:00'}
               </div>
             </div>
+            <div
+              className="rounded-2xl p-3"
+              style={{ background: 'var(--surface-subtle)' }}
+            >
+              <div className="text-[var(--text-muted)]">Goals Checkpointed</div>
+              <div className="font-mono-num font-bold text-[var(--text-primary)] mt-1">
+                {adminData?.settings.lastGoalsRunIso
+                  ? formatLocalDateTime(adminData.settings.lastGoalsRunIso)
+                  : 'Pending run'}
+              </div>
+            </div>
+            <div
+              className="rounded-2xl p-3"
+              style={{ background: 'var(--surface-subtle)' }}
+            >
+              <div className="text-[var(--text-muted)]">Player Sync / Slate</div>
+              <div className="font-mono-num font-bold text-[var(--text-primary)] mt-1">
+                {adminData?.settings.lastPlayerRunIso
+                  ? formatLocalDateTime(adminData.settings.lastPlayerRunIso)
+                  : 'Pending'}
+                {adminData?.lastScheduledRunDateUtc3 ? ` · ${adminData.lastScheduledRunDateUtc3}` : ''}
+              </div>
+            </div>
           </div>
+
+          {(adminData?.missedSlateAlert ||
+            (adminData?.authBackoffProviderIds?.length ?? 0) > 0 ||
+            (adminData?.overdueScheduledFixturesCount ?? 0) > 0) && (
+            <div className="rounded-2xl p-3.5 bg-amber-500/10 text-xs space-y-1.5 text-amber-800 dark:text-amber-200">
+              {adminData?.missedSlateAlert && (
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <div>
+                    <span className="font-bold">Missed Slate ({adminData.missedSlateAlert.missedDateUtc3}): </span>
+                    <span>{adminData.missedSlateAlert.reason}</span>
+                  </div>
+                </div>
+              )}
+              {(adminData?.authBackoffProviderIds?.length ?? 0) > 0 && (
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <div>
+                    <span className="font-bold">Auth Backoff Active: </span>
+                    <span>
+                      {(adminData?.authBackoffProviderIds ?? [])
+                        .map((id) => adminData?.providers.find((p) => p.id === id)?.name || id)
+                        .join(', ')}{' '}
+                      skipped until keys are updated or re-tested.
+                    </span>
+                  </div>
+                </div>
+              )}
+              {(adminData?.overdueScheduledFixturesCount ?? 0) > 0 && (
+                <div className="text-[11px] font-mono-num">
+                  Overdue un-settled fixtures past 18h window: {adminData?.overdueScheduledFixturesCount}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="space-y-3 pt-1">
             <div>

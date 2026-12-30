@@ -108,6 +108,14 @@ import {
   mergeMatchIntelligenceBundle,
 } from './src/engine/intelligenceHub.ts';
 import {
+  computeAuthBackoffCooldownMs,
+  detectMissedSlateAlert,
+  findStaleScheduledFixtures,
+  isProviderAuthFailureStatus,
+  mergeRunMetadata,
+  shouldRunPlayerMarketsBackfill,
+} from './src/engine/pipelineReliability.ts';
+import {
   type EspnMatchSummaryIntel,
   type EspnTeamNewsItem,
   type Three65GameTacticalParsed,
@@ -310,6 +318,8 @@ interface ServerSecrets {
   vaultMasterKeyHex: string;
   passcodeHash?: string | null;
   passcodeUpdatedAt?: string | null;
+  cronSecretHash?: string | null;
+  cronSecretUpdatedAt?: string | null;
   providerKeys: Record<string, EncryptedSecretBlob | string>;
 }
 
@@ -718,6 +728,9 @@ function loadSecrets(): ServerSecrets {
           passcodeHash: typeof parsed.passcodeHash === 'string' ? parsed.passcodeHash : null,
           passcodeUpdatedAt:
             typeof parsed.passcodeUpdatedAt === 'string' ? parsed.passcodeUpdatedAt : null,
+          cronSecretHash: typeof parsed.cronSecretHash === 'string' ? parsed.cronSecretHash : null,
+          cronSecretUpdatedAt:
+            typeof parsed.cronSecretUpdatedAt === 'string' ? parsed.cronSecretUpdatedAt : null,
           providerKeys: encryptedKeys,
         };
         if (migrated) saveSecrets(loaded);
@@ -745,6 +758,8 @@ function loadSecrets(): ServerSecrets {
     vaultMasterKeyHex: derivedVaultHex,
     passcodeHash: null,
     passcodeUpdatedAt: null,
+    cronSecretHash: null,
+    cronSecretUpdatedAt: null,
     providerKeys: {},
   };
   saveSecrets(fresh);
@@ -1639,9 +1654,33 @@ async function hydrateStateFromPublicFirestore(state: ServerState): Promise<{
   }
 
   const metaCurrent = cloudMeta.find((m) => m.id === 'current') || cloudMeta[0];
-  if (metaCurrent && typeof metaCurrent.lastRunIso === 'string' && metaCurrent.lastRunIso) {
-    if (!state.settings.lastRunIso || metaCurrent.lastRunIso > state.settings.lastRunIso) {
-      state.settings.lastRunIso = metaCurrent.lastRunIso;
+  let runMetaRestored = false;
+  if (metaCurrent) {
+    const metaMerge = mergeRunMetadata(
+      {
+        lastRunIso: state.settings.lastRunIso,
+        lastGoalsRunIso: state.settings.lastGoalsRunIso ?? null,
+        lastPlayerRunIso: state.settings.lastPlayerRunIso ?? null,
+        lastScheduledRunDateUtc3: state.lastScheduledRunDateUtc3,
+      },
+      {
+        lastRunIso: typeof metaCurrent.lastRunIso === 'string' ? metaCurrent.lastRunIso : null,
+        lastGoalsRunIso:
+          typeof metaCurrent.lastGoalsRunIso === 'string' ? metaCurrent.lastGoalsRunIso : null,
+        lastPlayerRunIso:
+          typeof metaCurrent.lastPlayerRunIso === 'string' ? metaCurrent.lastPlayerRunIso : null,
+        lastScheduledRunDateUtc3:
+          typeof metaCurrent.lastScheduledRunDateUtc3 === 'string'
+            ? metaCurrent.lastScheduledRunDateUtc3
+            : null,
+      }
+    );
+    if (metaMerge.changed) {
+      state.settings.lastRunIso = metaMerge.merged.lastRunIso;
+      state.settings.lastGoalsRunIso = metaMerge.merged.lastGoalsRunIso;
+      state.settings.lastPlayerRunIso = metaMerge.merged.lastPlayerRunIso;
+      state.lastScheduledRunDateUtc3 = metaMerge.merged.lastScheduledRunDateUtc3;
+      runMetaRestored = true;
     }
   }
 
@@ -1672,6 +1711,7 @@ async function hydrateStateFromPublicFirestore(state: ServerState): Promise<{
 
   const nextSettledPredCount = state.predictions.filter((p) => p.settlementStatus !== 'PENDING').length;
   if (
+    runMetaRestored ||
     state.predictions.length !== prevPredCount ||
     nextSettledPredCount !== prevSettledPredCount ||
     (state.cardPredictions?.length ?? 0) !== prevCardCount ||
@@ -2730,6 +2770,13 @@ async function invokeModelText(
     if (!apiKey && provider.providerType !== 'CUSTOM_OPENAI') {
       return { success: false, text: '', error: `Missing key for ${provider.name}` };
     }
+    if ((providerAuthBackoffUntil.get(provider.id) ?? 0) > Date.now()) {
+      return {
+        success: false,
+        text: '',
+        error: `${provider.name} paused on auth backoff until key is updated or re-tested.`,
+      };
+    }
 
     const tryBases = base.endsWith('/v1') ? [base] : [base, `${base}/v1`];
     const variants: Array<'default' | 'max_completion_tokens' | 'no_temperature'> = [
@@ -2756,6 +2803,7 @@ async function invokeModelText(
           signal: AbortSignal.timeout(built.isStreaming ? 22_000 : 14_000),
         });
         if (resp.ok) {
+          providerAuthBackoffUntil.delete(provider.id);
           if (activeBase !== base) provider.endpoint = activeBase;
           const ctype = (resp.headers.get('content-type') || '').toLowerCase();
           if (built.isStreaming || ctype.includes('text/event-stream')) {
@@ -2769,6 +2817,16 @@ async function invokeModelText(
         }
         const errBody = await resp.text().catch(() => '');
         lastError = `HTTP ${resp.status}: ${errBody.slice(0, 120)}`;
+        const authCooldown = computeAuthBackoffCooldownMs(resp.status, errBody);
+        if (authCooldown > 0) {
+          providerAuthBackoffUntil.set(provider.id, Date.now() + authCooldown);
+          provider.status = 'ERROR';
+          provider.lastError = redactSensitiveText(
+            `${provider.name} ${lastError}`,
+            secrets
+          );
+          return { success: false, text: '', error: lastError };
+        }
         if (resp.status === 404 && activeBase !== tryBases[tryBases.length - 1]) {
           break; // Retry with /v1 appended
         }
@@ -3174,7 +3232,11 @@ async function resolveApiFootballFixtureMeta(
     let inflight = afDailyFixturesInFlight.get(dateStr);
     if (!inflight) {
       inflight = (async () => {
-        if (getRemainingQuota(state, 'api_football') < 6 || !consumeQuota(state, 'api_football', 1)) {
+        if (
+          (providerAuthBackoffUntil.get(afProvider.id) ?? 0) > Date.now() ||
+          getRemainingQuota(state, 'api_football') < 6 ||
+          !consumeQuota(state, 'api_football', 1)
+        ) {
           return [];
         }
         try {
@@ -7579,6 +7641,9 @@ async function fetchFromApiFootball(
     existingFixtures?: FootballFixture[];
   } = {}
 ): Promise<FootballFixture[]> {
+  if ((providerAuthBackoffUntil.get(provider.id) ?? 0) > Date.now()) {
+    return [];
+  }
   if (!consumeQuota(state, 'api_football', 1)) {
     provider.lastError = 'API-Football daily quota (100/day) reached.';
     return [];
@@ -7618,8 +7683,13 @@ async function fetchFromApiFootball(
     const errText = await resp.text().catch(() => '');
     provider.status = 'ERROR';
     provider.lastError = `API-Football HTTP ${resp.status}: ${errText.slice(0, 140) || 'Request failed'}`;
+    const authCooldown = computeAuthBackoffCooldownMs(resp.status, errText);
+    if (authCooldown > 0) {
+      providerAuthBackoffUntil.set(provider.id, Date.now() + authCooldown);
+    }
     return [];
   }
+  providerAuthBackoffUntil.delete(provider.id);
   const root = await resp.json();
   const apiErr = formatApiFootballErrors(root?.errors);
   if (apiErr) {
@@ -7940,6 +8010,9 @@ async function fetchShortlistOddsOncePerGroup(
   if (shortlistedFixtures.length === 0) {
     return [];
   }
+  if ((providerAuthBackoffUntil.get(provider.id) ?? 0) > Date.now()) {
+    return [];
+  }
   if (state.oddsCacheDateUtc3 !== today) {
     state.oddsCacheDateUtc3 = today;
     state.oddsFetchedSportKeysUtc3 = [];
@@ -7954,7 +8027,18 @@ async function fetchShortlistOddsOncePerGroup(
         redirect: 'error',
         signal: AbortSignal.timeout(10_000),
       });
+      if (!sResp.ok && isProviderAuthFailureStatus(sResp.status)) {
+        const errBody = await sResp.text().catch(() => '');
+        provider.status = 'ERROR';
+        provider.lastError = `The Odds API HTTP ${sResp.status}: ${errBody.slice(0, 120) || 'Unauthorized key'}`;
+        providerAuthBackoffUntil.set(
+          provider.id,
+          Date.now() + computeAuthBackoffCooldownMs(sResp.status, errBody)
+        );
+        return [];
+      }
       if (sResp.ok) {
+        providerAuthBackoffUntil.delete(provider.id);
         const sArr = safeJsonParse<any[]>(await sResp.text());
         if (Array.isArray(sArr)) {
           const activeKeys = new Set<string>(
@@ -10840,6 +10924,14 @@ async function runDailyFunnel(
     // Enrich verified predictions & fixtures with official API-Football club crests without touching player reserve
     await hydrateCrestsWithApiFootball(state, secrets, 2, quotaLedger);
 
+    // CHECKPOINT SAVE #1: Persist verified goal picks, Special slips, and run date BEFORE slow player markets/LLM voting
+    syncPredictionSignalsAndSpecials(state, todayUtc3);
+    state.settings.lastGoalsRunIso = nowIso;
+    state.settings.lastRunIso = nowIso;
+    state.settings.nextScheduledRunIso = computeNextMidnightUtc3Iso();
+    state.lastScheduledRunDateUtc3 = todayUtc3;
+    saveState(state);
+
     // 10. Full multi-agent Player Markets pipeline (To Be Carded + Score or Assist + 2+ Shots on Target)
     // Pass ALL fused state.fixtures (selection engine prioritizes shortlisted matches + major league fixtures)
     const playerPipelineRes = await runPlayerMarketsPipeline(state, secrets, state.fixtures).catch(
@@ -10888,6 +10980,10 @@ async function runDailyFunnel(
     state.attackerPredictions = Array.from(attMap.values())
       .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
       .slice(0, 400);
+
+    // CHECKPOINT SAVE #2: Persist player market results before shadow votes / monitor cycles
+    state.settings.lastPlayerRunIso = new Date().toISOString();
+    saveState(state);
 
     const providerErrors = [fdProvider?.lastError, afProvider?.lastError, playerPipelineRes.errorNote]
       .map((s) => (typeof s === 'string' ? s.trim() : ''))
@@ -11137,6 +11233,7 @@ async function runPlayerMarketsRefresh(
         ...state.agentTasks,
       ].slice(0, 200);
     }
+    state.settings.lastPlayerRunIso = new Date().toISOString();
     saveState(state);
     void hydrateAssetsWithApiAnything365Scores(state, { maxTeams: 25, maxPlayers: 45 }).catch(() => {});
   } finally {
@@ -11244,8 +11341,16 @@ function triggerAutoRunIfNeeded(
         }
       }
     } else if (lineupWindowDue || missingPlayerMarketsToday) {
-      const playerCooldownMs = lineupWindowDue ? 5 * 60_000 : 15 * 60_000;
-      if (now - lastPlayerRefreshMs > playerCooldownMs) {
+      if (
+        shouldRunPlayerMarketsBackfill({
+          nowMs: now,
+          lastGoalsRunIso: state.settings.lastGoalsRunIso ?? null,
+          lastRunIso: state.settings.lastRunIso,
+          lastPlayerRunIso: state.settings.lastPlayerRunIso ?? null,
+          lastPlayerRefreshMs,
+          lineupWindowDue,
+        })
+      ) {
         lastPlayerRefreshMs = now;
         void runPlayerMarketsRefresh(
           lineupWindowDue ? 'LINEUP_WINDOW_REFRESH' : 'PLAYER_MARKETS_BACKFILL',
@@ -11778,6 +11883,9 @@ async function startServer() {
       performance,
       metadata: {
         lastRunIso: state.settings.lastRunIso,
+        lastGoalsRunIso: state.settings.lastGoalsRunIso ?? null,
+        lastPlayerRunIso: state.settings.lastPlayerRunIso ?? null,
+        lastScheduledRunDateUtc3: state.lastScheduledRunDateUtc3 ?? null,
         nextScheduledRunIso: computeNextMidnightUtc3Iso(),
         scheduleTimeUtc3: state.settings.scheduleTimeUtc3 || '00:05',
         slateDateUtc3: todayUtc3Public,
@@ -11897,6 +12005,32 @@ async function startServer() {
     });
   });
 
+  app.post('/api/admin/security/cron-secret', requireAdmin, (req, res) => {
+    const { cronSecret, resetToEnvSecret } = req.body ?? {};
+    if (resetToEnvSecret === true) {
+      secrets.cronSecretHash = null;
+      secrets.cronSecretUpdatedAt = new Date().toISOString();
+      saveSecrets(secrets);
+      return res.json(buildAdminPayload());
+    }
+
+    if (typeof cronSecret !== 'string') {
+      return res.status(400).json({ error: 'Cron key must be a text string.' });
+    }
+    const nextSecret = cronSecret.trim();
+    if (nextSecret.length < 12 || nextSecret.length > 256) {
+      return res.status(400).json({ error: 'Cron key must be 12 to 256 characters.' });
+    }
+    if (/\s/.test(nextSecret)) {
+      return res.status(400).json({ error: 'Cron key must not contain spaces or newlines.' });
+    }
+
+    secrets.cronSecretHash = hashPasscodeScrypt(nextSecret);
+    secrets.cronSecretUpdatedAt = new Date().toISOString();
+    saveSecrets(secrets);
+    return res.json(buildAdminPayload());
+  });
+
   // ---------------- ADMIN PROTECTED ENDPOINTS ----------------
   const testProviderConnection = async (
     provider: ProviderConfig
@@ -11991,8 +12125,13 @@ async function startServer() {
             `API-Football HTTP ${resp.status}: ${body.slice(0, 140) || 'Invalid API key'}`,
             secrets
           );
+          const afCooldown = computeAuthBackoffCooldownMs(resp.status, body);
+          if (afCooldown > 0) {
+            providerAuthBackoffUntil.set(provider.id, Date.now() + afCooldown);
+          }
           return { success: false, status: 'ERROR', latencyMs, message: provider.lastError };
         }
+        providerAuthBackoffUntil.delete(provider.id);
         const parsed = safeJsonParse<any>(body || '{}') || {};
         const apiErr = formatApiFootballErrors(parsed?.errors);
         if (apiErr) {
@@ -12040,8 +12179,13 @@ async function startServer() {
             `The Odds API HTTP ${resp.status}: ${body.slice(0, 120) || 'Unauthorized key'}`,
             secrets
           );
+          const oddsCooldown = computeAuthBackoffCooldownMs(resp.status, body);
+          if (oddsCooldown > 0) {
+            providerAuthBackoffUntil.set(provider.id, Date.now() + oddsCooldown);
+          }
           return { success: false, status: 'ERROR', latencyMs, message: provider.lastError };
         }
+        providerAuthBackoffUntil.delete(provider.id);
         const rem = resp.headers.get('x-requests-remaining');
         provider.status = 'CONNECTED';
         provider.lastError = null;
@@ -12210,6 +12354,13 @@ async function startServer() {
       adminSecretPath: ADMIN_SECRET_PATH,
       hasCustomPasscode: Boolean(secrets.passcodeHash),
       passcodeUpdatedAt: secrets.passcodeUpdatedAt ?? null,
+      hasCronSecret: Boolean(secrets.cronSecretHash || process.env.CRON_SECRET?.trim()),
+      cronSecretSource: secrets.cronSecretHash
+        ? 'custom'
+        : process.env.CRON_SECRET?.trim()
+          ? 'env'
+          : 'none',
+      cronSecretUpdatedAt: secrets.cronSecretUpdatedAt ?? null,
       postMortem: state.postMortem ?? buildDefaultPostMortemState(),
       storedProviderKeysCount: Object.keys(secrets.providerKeys || {}).length,
       coordinatorSummary: state.coordinatorSummary ?? null,
@@ -12233,6 +12384,18 @@ async function startServer() {
         lastRepairIso: state.lastCardsRepairIso ?? null,
       },
       modelLocksUpdatedAt: buildModelLocksSnapshot(state.providers, state.models, state.agents).updatedAt,
+      lastScheduledRunDateUtc3: state.lastScheduledRunDateUtc3 ?? null,
+      authBackoffProviderIds: Array.from(providerAuthBackoffUntil.entries())
+        .filter(([, untilMs]) => untilMs > Date.now())
+        .map(([id]) => id),
+      missedSlateAlert: detectMissedSlateAlert({
+        todayUtc3: getTodayDateUtc3(),
+        predictions: state.predictions,
+        fixtures: state.fixtures,
+        lastScheduledRunDateUtc3: state.lastScheduledRunDateUtc3,
+        lastGoalsRunIso: state.settings.lastGoalsRunIso ?? null,
+      }),
+      overdueScheduledFixturesCount: findStaleScheduledFixtures(state.fixtures, Date.now()).length,
     };
   };
 
@@ -13106,13 +13269,17 @@ async function startServer() {
     return res.json(buildAdminPayload());
   });
 
-  // Cloud Function / GitHub Actions 00:05 UTC+3 Webhook (accepts Admin session OR CRON_SECRET header)
+  // Cloud Function / External Scheduler 00:05 UTC+3 Webhook (accepts Admin session, hashed custom key, OR CRON_SECRET env)
   app.post('/api/cron/midnight-run', async (req, res) => {
-    const cronSecret = process.env.CRON_SECRET?.trim();
+    const envCronSecret = process.env.CRON_SECRET?.trim();
     const headerSecret = String(req.headers['x-cron-secret'] || '').trim();
-    const hasCronAuth = Boolean(
-      cronSecret && headerSecret && timingSafeStringMatch(headerSecret, cronSecret)
+    const matchesCustomHash = Boolean(
+      secrets.cronSecretHash && headerSecret && verifyScryptHash(headerSecret, secrets.cronSecretHash)
     );
+    const matchesEnvSecret = Boolean(
+      envCronSecret && headerSecret && timingSafeStringMatch(headerSecret, envCronSecret)
+    );
+    const hasCronAuth = matchesCustomHash || matchesEnvSecret;
     if (!hasCronAuth) {
       const token = extractAdminToken(req);
       if (!verifySessionToken(token, secrets.sessionSigningSecret)) {

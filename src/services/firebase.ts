@@ -775,6 +775,15 @@ export async function syncPublicDashboardToFirestore(
     id: 'current',
     data: {
       lastRunIso: payload.metadata.lastRunIso ? clampStr(payload.metadata.lastRunIso, 64) : null,
+      lastGoalsRunIso: payload.metadata.lastGoalsRunIso
+        ? clampStr(payload.metadata.lastGoalsRunIso, 64)
+        : null,
+      lastPlayerRunIso: payload.metadata.lastPlayerRunIso
+        ? clampStr(payload.metadata.lastPlayerRunIso, 64)
+        : null,
+      lastScheduledRunDateUtc3: payload.metadata.lastScheduledRunDateUtc3
+        ? clampStr(payload.metadata.lastScheduledRunDateUtc3, 32)
+        : null,
       nextRunUtc3: clampStr(payload.metadata.nextScheduledRunIso, 64, nowIso),
       scheduleTimeUtc3: clampStr(payload.metadata.scheduleTimeUtc3, 64, '00:00'),
       coverageNote: clampStr(sanitizePublicCopy(payload.metadata.coverageNote), 512),
@@ -867,6 +876,10 @@ function buildPublicMetadataFromDoc(metaDoc: Record<string, unknown> | undefined
   if (!metaDoc) return undefined;
   return {
     lastRunIso: typeof metaDoc.lastRunIso === 'string' ? metaDoc.lastRunIso : null,
+    lastGoalsRunIso: typeof metaDoc.lastGoalsRunIso === 'string' ? metaDoc.lastGoalsRunIso : null,
+    lastPlayerRunIso: typeof metaDoc.lastPlayerRunIso === 'string' ? metaDoc.lastPlayerRunIso : null,
+    lastScheduledRunDateUtc3:
+      typeof metaDoc.lastScheduledRunDateUtc3 === 'string' ? metaDoc.lastScheduledRunDateUtc3 : null,
     nextScheduledRunIso:
       typeof metaDoc.nextRunUtc3 === 'string' ? metaDoc.nextRunUtc3 : new Date().toISOString(),
     scheduleTimeUtc3:

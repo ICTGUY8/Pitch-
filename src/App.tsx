@@ -22,6 +22,7 @@ import {
   testFirestoreConnection,
 } from './services/firebase';
 import { mergePublicCollectionsPreferSettled } from './engine/persistenceHelpers';
+import { mergeRunMetadata } from './engine/pipelineReliability';
 import { evaluatePerformance } from './engine/performanceEvaluator';
 import {
   isAllowedKickoffTimeUtc3,
@@ -342,13 +343,18 @@ function mergeSources(
   for (const f of fsData?.fixtures ?? []) fixMap.set(f.id, f);
   for (const f of apiData?.fixtures ?? []) fixMap.set(f.id, f);
 
-  const effectiveLastRun =
-    fsLastRun && (!apiLastRun || fsLastRun > apiLastRun)
-      ? fsLastRun
-      : apiLastRun || cached.lastRunIso || null;
+  const mergedRunMeta = mergeRunMetadata(
+    {
+      lastRunIso: cached.lastRunIso || null,
+    },
+    mergeRunMetadata(fsData?.metadata, apiData?.metadata).merged
+  ).merged;
 
   const fallbackMeta = {
-    lastRunIso: effectiveLastRun,
+    lastRunIso: mergedRunMeta.lastRunIso,
+    lastGoalsRunIso: mergedRunMeta.lastGoalsRunIso,
+    lastPlayerRunIso: mergedRunMeta.lastPlayerRunIso,
+    lastScheduledRunDateUtc3: mergedRunMeta.lastScheduledRunDateUtc3,
     nextScheduledRunIso:
       apiData?.metadata?.nextScheduledRunIso ||
       fsData?.metadata?.nextScheduledRunIso ||
@@ -617,13 +623,25 @@ export const App: React.FC = () => {
         return fsArchiveRef.current;
       };
 
-      const [apiData, fsData] = await Promise.all([
-        fetchPublicDashboard().catch((err) => {
-          apiErr = err;
-          return null;
-        }),
-        loadCloud(),
-      ]);
+      const apiPromise = fetchPublicDashboard().catch((err) => {
+        apiErr = err;
+        return null;
+      });
+      const cloudPromise = loadCloud();
+
+      // Paint fast server-backed picks immediately instead of blocking on full Firestore hydration
+      const apiData = await apiPromise;
+      if (apiData) {
+        const fastMerged = mergeSources(apiData, fsArchiveRef.current);
+        if (fastMerged) {
+          savePublicHistoryCache(fastMerged);
+          setDashboard(fastMerged);
+          setLoadError(null);
+          setLoading(false);
+        }
+      }
+
+      const fsData = await cloudPromise;
       const merged = mergeSources(apiData, fsData);
       if (merged) {
         savePublicHistoryCache(merged);

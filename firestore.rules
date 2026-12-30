@@ -481,6 +481,9 @@ service cloud.firestore {
       return data.keys().hasAll(['coverageNote', 'syncedAtIso', 'ownerUid', 'syncedAt'])
         && data.keys().hasOnly([
           'lastRunIso',
+          'lastGoalsRunIso',
+          'lastPlayerRunIso',
+          'lastScheduledRunDateUtc3',
           'nextRunUtc3',
           'scheduleTimeUtc3',
           'coverageNote',
@@ -500,6 +503,9 @@ service cloud.firestore {
         && data.ownerUid == request.auth.uid
         && data.syncedAt is timestamp
         && (!('lastRunIso' in data) || data.lastRunIso == null || strBound(data.lastRunIso, 64))
+        && (!('lastGoalsRunIso' in data) || data.lastGoalsRunIso == null || strBound(data.lastGoalsRunIso, 64))
+        && (!('lastPlayerRunIso' in data) || data.lastPlayerRunIso == null || strBound(data.lastPlayerRunIso, 64))
+        && (!('lastScheduledRunDateUtc3' in data) || data.lastScheduledRunDateUtc3 == null || strBound(data.lastScheduledRunDateUtc3, 32))
         && (!('nextRunUtc3' in data) || strBound(data.nextRunUtc3, 64))
         && (!('scheduleTimeUtc3' in data) || strBound(data.scheduleTimeUtc3, 64))
         && (!('activeModelVersion' in data) || strBound(data.activeModelVersion, 64));
