@@ -391,7 +391,7 @@ service cloud.firestore {
         && strBound(data.playerTeam, 128)
         && strBound(data.position, 64)
         && (!('attackerRole' in data) || strBound(data.attackerRole, 64))
-        && data.marketType in ['SCORE_OR_ASSIST', 'SHOTS_ON_TARGET_2_PLUS']
+        && data.marketType in ['SHOTS_ON_TARGET_2_PLUS']
         && (!('playerPhotoUrl' in data) || data.playerPhotoUrl == null || strBound(data.playerPhotoUrl, 512))
         && (!('apiPlayerId' in data) || data.apiPlayerId == null || data.apiPlayerId is number)
         && (!('shotsOnTargetAvg' in data) || data.shotsOnTargetAvg == null || data.shotsOnTargetAvg is number)
@@ -418,7 +418,7 @@ service cloud.firestore {
         && (!('awayCrestUrl' in data) || data.awayCrestUrl == null || strBound(data.awayCrestUrl, 512))
         && data.verificationStatus == 'VERIFIED'
         && data.settlementStatus in ['PENDING', 'WON', 'LOST', 'VOID', 'POSTPONED', 'UNVERIFIED']
-        && (!('settledOutcomeType' in data) || data.settledOutcomeType == null || data.settledOutcomeType in ['GOAL', 'ASSIST', 'GOAL_AND_ASSIST', 'TWO_PLUS_SOT', 'NONE'])
+        && (!('settledOutcomeType' in data) || data.settledOutcomeType == null || data.settledOutcomeType in ['TWO_PLUS_SOT', 'NONE'])
         && (!('publishedBeforeKickoff' in data) || data.publishedBeforeKickoff is bool)
         && (!('publishedAtIso' in data) || data.publishedAtIso == null || strBound(data.publishedAtIso, 64))
         && strBound(data.ownerUid, 128)

@@ -8,6 +8,12 @@ import type {
 } from '../types/pitch';
 import { isEligibleVerifiedPlayerPick } from '../engine/performanceEvaluator';
 import {
+  isAllowedYellowCardCompetition,
+  isOnOrAfterPublicEpoch,
+  PUBLIC_ACCOUNTING_START_DATE,
+  resolveUtc3DateKey,
+} from '../engine/dailyWindowAndCardRules';
+import {
   formatLocalDate,
   formatLocalDateReadable,
   formatLocalTime,
@@ -15,7 +21,6 @@ import {
 } from '../utils/formatting';
 import {
   PlayerCardIcon,
-  ScoreAssistIcon,
   ShotsOnTargetIcon,
   VerifiedLedgerIcon,
 } from '../components/PitchIcons';
@@ -43,52 +48,76 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
     p.publishedBeforeKickoff !== false &&
     !(typeof p.agentVerdictSummary === 'string' && p.agentVerdictSummary.startsWith('Settled from '));
 
-  const settledByDate = useMemo(() => {
+  const settledMatches = useMemo(() => {
     if (!data) return [];
-    const settled = data.predictions
+    return data.predictions
       .filter(
         (p) =>
           p.verificationStatus === 'VERIFIED' &&
           p.settlementStatus !== 'PENDING' &&
-          isGenuinePreKickoff(p)
+          isGenuinePreKickoff(p) &&
+          isOnOrAfterPublicEpoch(p.matchDateUtc3, p.kickoffIso, p.createdAt)
       )
       .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
-
-    const map = new Map<string, MatchPrediction[]>();
-    for (const pred of settled) {
-      const dateKey = formatLocalDate(pred.kickoffIso) || pred.matchDateUtc3;
-      const list = map.get(dateKey) ?? [];
-      list.push(pred);
-      map.set(dateKey, list);
-    }
-    return Array.from(map.entries());
   }, [data]);
 
   const settledCards = useMemo(
     () =>
       (data?.cardPredictions ?? [])
-        .filter((c) => isEligibleVerifiedPlayerPick(c) && c.settlementStatus !== 'PENDING')
+        .filter(
+          (c) =>
+            isEligibleVerifiedPlayerPick(c) &&
+            isAllowedYellowCardCompetition(c.competition) &&
+            c.settlementStatus !== 'PENDING' &&
+            isOnOrAfterPublicEpoch(c.matchDateUtc3, c.kickoffIso, c.createdAt)
+        )
         .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso)),
     [data?.cardPredictions]
   );
 
-  const settledAttackers = useMemo(
+  const settledShotsOnTarget = useMemo(
     () =>
       (data?.attackerPredictions ?? [])
-        .filter((a) => isEligibleVerifiedPlayerPick(a) && a.settlementStatus !== 'PENDING')
+        .filter(
+          (a) =>
+            isEligibleVerifiedPlayerPick(a) &&
+            a.marketType === 'SHOTS_ON_TARGET_2_PLUS' &&
+            a.settlementStatus !== 'PENDING' &&
+            isOnOrAfterPublicEpoch(a.matchDateUtc3, a.kickoffIso, a.createdAt)
+        )
         .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso)),
     [data?.attackerPredictions]
   );
 
-  const settledScoreAssist = useMemo(
-    () => settledAttackers.filter((a) => a.marketType !== 'SHOTS_ON_TARGET_2_PLUS'),
-    [settledAttackers]
-  );
+  // Unified date-grouped ledger (2026-12-27 onward) so days with only Cards/SoT (e.g. Mon 28 Dec) always appear
+  const unifiedByDate = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        matches: MatchPrediction[];
+        cards: PlayerCardPrediction[];
+        shots: PlayerAttackerPrediction[];
+      }
+    >();
+    const ensure = (key: string) => {
+      let bucket = map.get(key);
+      if (!bucket) {
+        bucket = { matches: [], cards: [], shots: [] };
+        map.set(key, bucket);
+      }
+      return bucket;
+    };
+    const keyFor = (item: { matchDateUtc3?: string | null; kickoffIso?: string | null; createdAt?: string | null }) =>
+      resolveUtc3DateKey(item.matchDateUtc3, item.kickoffIso, item.createdAt) ||
+      formatLocalDate(item.kickoffIso || '') ||
+      PUBLIC_ACCOUNTING_START_DATE;
 
-  const settledShotsOnTarget = useMemo(
-    () => settledAttackers.filter((a) => a.marketType === 'SHOTS_ON_TARGET_2_PLUS'),
-    [settledAttackers]
-  );
+    for (const m of settledMatches) ensure(keyFor(m)).matches.push(m);
+    for (const c of settledCards) ensure(keyFor(c)).cards.push(c);
+    for (const s of settledShotsOnTarget) ensure(keyFor(s)).shots.push(s);
+
+    return Array.from(map.entries()).sort((a, b) => b[0].localeCompare(a[0]));
+  }, [settledMatches, settledCards, settledShotsOnTarget]);
 
   const weeklyMonSun = useMemo(() => {
     const now = new Date();
@@ -98,26 +127,44 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
     const labels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
     const todayKey = getLocalDateKey();
 
-    const byDate = new Map<string, Array<{ settlementStatus: string }>>();
+    const byDate = new Map<string, Array<{ settlementStatus: string; kind: 'match' | 'player' }>>();
     for (const p of data?.predictions ?? []) {
-      if (p.verificationStatus !== 'VERIFIED' || !isGenuinePreKickoff(p)) continue;
-      const d = formatLocalDate(p.kickoffIso) || p.matchDateUtc3;
+      if (
+        p.verificationStatus !== 'VERIFIED' ||
+        !isGenuinePreKickoff(p) ||
+        !isOnOrAfterPublicEpoch(p.matchDateUtc3, p.kickoffIso, p.createdAt)
+      ) {
+        continue;
+      }
+      const d = resolveUtc3DateKey(p.matchDateUtc3, p.kickoffIso, p.createdAt) || formatLocalDate(p.kickoffIso);
       const list = byDate.get(d) ?? [];
-      list.push(p);
+      list.push({ settlementStatus: p.settlementStatus, kind: 'match' });
       byDate.set(d, list);
     }
     for (const c of data?.cardPredictions ?? []) {
-      if (!isEligibleVerifiedPlayerPick(c)) continue;
-      const d = formatLocalDate(c.kickoffIso) || c.matchDateUtc3;
+      if (
+        !isEligibleVerifiedPlayerPick(c) ||
+        !isAllowedYellowCardCompetition(c.competition) ||
+        !isOnOrAfterPublicEpoch(c.matchDateUtc3, c.kickoffIso, c.createdAt)
+      ) {
+        continue;
+      }
+      const d = resolveUtc3DateKey(c.matchDateUtc3, c.kickoffIso, c.createdAt) || formatLocalDate(c.kickoffIso);
       const list = byDate.get(d) ?? [];
-      list.push(c);
+      list.push({ settlementStatus: c.settlementStatus, kind: 'player' });
       byDate.set(d, list);
     }
     for (const a of data?.attackerPredictions ?? []) {
-      if (!isEligibleVerifiedPlayerPick(a)) continue;
-      const d = formatLocalDate(a.kickoffIso) || a.matchDateUtc3;
+      if (
+        !isEligibleVerifiedPlayerPick(a) ||
+        a.marketType !== 'SHOTS_ON_TARGET_2_PLUS' ||
+        !isOnOrAfterPublicEpoch(a.matchDateUtc3, a.kickoffIso, a.createdAt)
+      ) {
+        continue;
+      }
+      const d = resolveUtc3DateKey(a.matchDateUtc3, a.kickoffIso, a.createdAt) || formatLocalDate(a.kickoffIso);
       const list = byDate.get(d) ?? [];
-      list.push(a);
+      list.push({ settlementStatus: a.settlementStatus, kind: 'player' });
       byDate.set(d, list);
     }
 
@@ -132,6 +179,8 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
       const won = list.filter((p) => p.settlementStatus === 'WON').length;
       const lost = list.filter((p) => p.settlementStatus === 'LOST').length;
       const pending = list.filter((p) => p.settlementStatus === 'PENDING').length;
+      const matchPending = list.filter((p) => p.settlementStatus === 'PENDING' && p.kind === 'match').length;
+      const playerPending = list.filter((p) => p.settlementStatus === 'PENDING' && p.kind === 'player').length;
       return {
         label,
         dateIso,
@@ -140,6 +189,8 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
         won,
         lost,
         pending,
+        matchPending,
+        playerPending,
         total: list.length,
       };
     });
@@ -209,8 +260,11 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                 Results History
               </h1>
               <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
-                Every pre-kickoff match, booking, Score or Assist, and 2+ Shots on Target pick graded
-                automatically from official full-time results.
+                Every pre-kickoff match, booking, and 2+ Shots on Target pick graded automatically
+                from official full-time results.
+              </p>
+              <p className="text-[11px] font-mono-num font-semibold text-[var(--text-muted)]">
+                Accounting since 27 Dec 2026
               </p>
             </div>
 
@@ -247,20 +301,6 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                 <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)] mt-0.5">
                   {perf && (perf.cardSettledCount ?? 0) > 0
                     ? `${perf.cardHitRate ?? 0}%`
-                    : '0%'}
-                </div>
-              </div>
-
-              <div
-                className="rounded-2xl px-3.5 py-3 shadow-xs"
-                style={{ background: 'var(--surface-subtle)' }}
-              >
-                <div className="text-[11px] font-semibold text-[var(--text-muted)]">
-                  Score / Assist
-                </div>
-                <div className="font-mono-num text-lg font-extrabold text-[var(--text-primary)] mt-0.5">
-                  {perf && (perf.attackerSettledCount ?? 0) > 0
-                    ? `${perf.attackerHitRate ?? 0}%`
                     : '0%'}
                 </div>
               </div>
@@ -424,7 +464,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
             </span>
           </div>
 
-          <div className="grid grid-cols-7 gap-2 items-end">
+          <div className="grid grid-cols-7 gap-1 sm:gap-2 items-end min-w-0">
             {weeklyMonSun.map((day) => {
               const hasDaySettled = day.won + day.lost > 0;
               const volume = day.won + day.lost + day.pending;
@@ -433,14 +473,21 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
               return (
                 <div
                   key={day.dateIso}
-                  className="rounded-2xl p-2.5 text-center transition-transform hover:-translate-y-0.5 flex flex-col items-center gap-1.5"
+                  title={
+                    hasDaySettled
+                      ? `${day.won} won, ${day.lost} lost${day.pending > 0 ? `, ${day.pending} pending` : ''}`
+                      : day.pending > 0
+                        ? `${day.matchPending} match + ${day.playerPending} player picks pending`
+                        : 'No picks'
+                  }
+                  className="rounded-xl sm:rounded-2xl p-1 sm:p-2.5 min-w-0 text-center transition-transform hover:-translate-y-0.5 flex flex-col items-center gap-1 sm:gap-1.5 overflow-hidden"
                   style={{
                     background: day.isToday ? 'var(--accent-soft)' : 'var(--surface-subtle)',
                   }}
                 >
-                  <div className="relative h-12 w-full flex items-end justify-center">
+                  <div className="relative h-10 sm:h-12 w-full flex items-end justify-center">
                     <div
-                      className="w-3.5 sm:w-4 rounded-full transition-all duration-500"
+                      className="w-2.5 sm:w-4 rounded-full transition-all duration-500"
                       style={{
                         height: `${barPct}%`,
                         background: hasDaySettled
@@ -453,20 +500,20 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                     />
                   </div>
 
-                  <div>
-                    <div className="text-[10px] font-bold uppercase text-[var(--text-muted)]">
+                  <div className="min-w-0 w-full">
+                    <div className="text-[9px] sm:text-[10px] font-bold uppercase text-[var(--text-muted)]">
                       {day.label}
                     </div>
-                    <div className="font-mono-num text-xs font-extrabold text-[var(--text-primary)]">
+                    <div className="font-mono-num text-[11px] sm:text-xs font-extrabold text-[var(--text-primary)]">
                       {day.dayNum}
                     </div>
-                    <div className="font-mono-num text-[10px] font-bold mt-0.5">
+                    <div className="font-mono-num text-[9px] sm:text-[10px] font-bold mt-0.5 leading-tight truncate">
                       {hasDaySettled ? (
                         <span className="text-[var(--accent)]">
-                          {day.won}W/{day.lost}L
+                          {day.won}/{day.lost}
                         </span>
                       ) : day.pending > 0 ? (
-                        <span className="text-[var(--text-secondary)]">{day.pending} open</span>
+                        <span className="text-[var(--text-secondary)]">{day.pending}</span>
                       ) : (
                         <span className="text-[var(--text-muted)]">0</span>
                       )}
@@ -487,10 +534,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
         </div>
       )}
 
-      {!loading &&
-        settledByDate.length === 0 &&
-        settledCards.length === 0 &&
-        settledAttackers.length === 0 && (
+      {!loading && unifiedByDate.length === 0 && (
         <div className="pitch-glass-card rounded-3xl p-10 text-center space-y-2.5">
           <div
             className="w-11 h-11 rounded-2xl mx-auto flex items-center justify-center"
@@ -501,261 +545,190 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
           <h2 className="font-display font-bold text-lg text-[var(--text-primary)]">
             {data?.metadata?.pipelineUpdating
               ? 'Grading Completed Fixtures'
-              : 'No settled results yet'}
+              : 'No settled results since 27 Dec 2026 yet'}
           </h2>
           <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto">
             {data?.metadata?.pipelineUpdating
               ? 'Updating official full-time scores from recent fixtures.'
-              : 'Completed pre-kickoff match, booking, Score or Assist, and 2+ Shots on Target picks appear here after full-time results post.'}
+              : 'Completed pre-kickoff match, booking, and 2+ Shots on Target picks from 27 Dec 2026 onward appear here after full-time results post.'}
           </p>
         </div>
       )}
 
       {!loading &&
-        settledByDate.map(([dateKey, items]) => (
-          <section key={dateKey} className="space-y-3">
-            <div className="flex items-center justify-between px-1">
-              <h2 className="font-display font-bold text-base text-[var(--text-primary)] flex items-center gap-2">
-                <Calendar className="w-4 h-4 text-[var(--accent)]" />
-                {formatLocalDateReadable(dateKey)}
-              </h2>
-              <span className="font-mono-num text-xs font-semibold text-[var(--text-muted)]">
-                {items.filter((i) => i.settlementStatus === 'WON').length}W ·{' '}
-                {items.filter((i) => i.settlementStatus === 'LOST').length}L
-              </span>
-            </div>
+        unifiedByDate.map(([dateKey, bucket]) => {
+          const allItems = [...bucket.matches, ...bucket.cards, ...bucket.shots];
+          const dayWon = allItems.filter((i) => i.settlementStatus === 'WON').length;
+          const dayLost = allItems.filter((i) => i.settlementStatus === 'LOST').length;
+          return (
+            <section key={dateKey} className="space-y-3">
+              <div className="flex items-center justify-between px-1 gap-2">
+                <h2 className="font-display font-bold text-base text-[var(--text-primary)] flex items-center gap-2 min-w-0">
+                  <Calendar className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                  <span className="truncate">{formatLocalDateReadable(dateKey)}</span>
+                </h2>
+                <span className="font-mono-num text-xs font-semibold text-[var(--text-muted)] shrink-0">
+                  {dayWon}W · {dayLost}L
+                </span>
+              </div>
 
-            <div className="pitch-glass-card rounded-2xl p-2 space-y-1">
-              {items.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => onSelectPrediction(item)}
-                  className="w-full text-left rounded-xl px-3.5 py-3 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex flex-wrap items-center justify-between gap-3 cursor-pointer"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
-                      <span className="font-mono-num">{formatLocalTime(item.kickoffIso)}</span>
-                      <span>·</span>
-                      <span className="truncate">{item.competition}</span>
-                    </div>
-                    <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate mt-0.5">
-                      {item.homeTeam} vs {item.awayTeam}
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-3 shrink-0">
-                    <div className="text-right">
-                      <div className="text-xs font-bold text-[var(--accent)]">
-                        {item.market === 'OVER_2_5' ? 'Over 2.5' : 'BTTS Yes'}
-                      </div>
-                      <div className="font-mono-num text-[11px] text-[var(--text-muted)]">
-                        {item.actualHomeGoals != null && item.actualAwayGoals != null
-                          ? `FT ${item.actualHomeGoals} to ${item.actualAwayGoals}`
-                          : 'Awaiting FT'}{' '}
-                        · @ {item.decimalOdds.toFixed(2)}
-                      </div>
-                    </div>
-
-                    <span
-                      style={statusStyle(item.settlementStatus)}
-                      className="px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center"
-                    >
-                      {item.settlementStatus}
-                    </span>
-                  </div>
-                </button>
-              ))}
-            </div>
-          </section>
-        ))}
-
-      {!loading && settledCards.length > 0 && (
-        <section className="space-y-3">
-          <div className="flex items-center justify-between px-1">
-            <h2 className="font-display font-bold text-base text-[var(--text-primary)] flex items-center gap-2">
-              <PlayerCardIcon className="w-4 h-4 text-[var(--accent)]" />
-              Player Card Outcomes
-            </h2>
-            <span className="font-mono-num text-xs font-semibold text-[var(--text-muted)]">
-              {settledCards.filter((c) => c.settlementStatus === 'WON').length}W ·{' '}
-              {settledCards.filter((c) => c.settlementStatus === 'LOST').length}L
-            </span>
-          </div>
-          <div className="pitch-glass-card rounded-2xl p-2 space-y-1">
-            {settledCards.map((card) => {
-              const crestUrl =
-                card.playerTeam === card.homeTeam
-                  ? card.homeCrestUrl
-                  : card.playerTeam === card.awayTeam
-                    ? card.awayCrestUrl
-                    : undefined;
-              return (
-                <button
-                  key={card.id}
-                  type="button"
-                  onClick={() => onSelectCard?.(card)}
-                  className="w-full text-left rounded-xl px-3.5 py-3 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex items-center justify-between gap-3 cursor-pointer"
-                >
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <PlayerAvatar
-                      playerName={card.playerName}
-                      playerTeam={card.playerTeam}
-                      photoUrl={card.playerPhotoUrl}
-                      crestUrl={crestUrl}
-                      size="sm"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
-                        {card.playerName}{' '}
-                        <span className="font-normal text-[var(--text-muted)]">· {card.playerTeam}</span>
-                      </div>
-                      <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
-                        {card.homeTeam} vs {card.awayTeam}
-                        {card.settledCardType && card.settledCardType !== 'NONE'
-                          ? ` · ${card.settledCardType}`
-                          : ''}
-                      </div>
-                    </div>
-                  </div>
-                  <span
-                    style={statusStyle(card.settlementStatus)}
-                    className="px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center shrink-0"
+              <div className="pitch-glass-card rounded-2xl p-2 space-y-1.5">
+                {bucket.matches.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => onSelectPrediction(item)}
+                    className="w-full text-left rounded-xl px-3.5 py-3 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex flex-wrap items-center justify-between gap-3 cursor-pointer"
                   >
-                    {card.settlementStatus}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
-      {!loading && settledScoreAssist.length > 0 && (
-        <section className="space-y-3">
-          <div className="flex items-center justify-between px-1">
-            <h2 className="font-display font-bold text-base text-[var(--text-primary)] flex items-center gap-2">
-              <ScoreAssistIcon className="w-4 h-4 text-[var(--accent)]" />
-              Score or Assist Outcomes
-            </h2>
-            <span className="font-mono-num text-xs font-semibold text-[var(--text-muted)]">
-              {settledScoreAssist.filter((a) => a.settlementStatus === 'WON').length}W ·{' '}
-              {settledScoreAssist.filter((a) => a.settlementStatus === 'LOST').length}L
-            </span>
-          </div>
-          <div className="pitch-glass-card rounded-2xl p-2 space-y-1">
-            {settledScoreAssist.map((attacker) => {
-              const crestUrl =
-                attacker.playerTeam === attacker.homeTeam
-                  ? attacker.homeCrestUrl
-                  : attacker.playerTeam === attacker.awayTeam
-                    ? attacker.awayCrestUrl
-                    : undefined;
-              return (
-                <button
-                  key={attacker.id}
-                  type="button"
-                  onClick={() => onSelectAttacker?.(attacker)}
-                  className="w-full text-left rounded-xl px-3.5 py-3 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex items-center justify-between gap-3 cursor-pointer"
-                >
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <PlayerAvatar
-                      playerName={attacker.playerName}
-                      playerTeam={attacker.playerTeam}
-                      photoUrl={attacker.playerPhotoUrl}
-                      crestUrl={crestUrl}
-                      size="sm"
-                    />
                     <div className="min-w-0 flex-1">
-                      <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
-                        {attacker.playerName}{' '}
-                        <span className="font-normal text-[var(--text-muted)]">
-                          · {attacker.playerTeam}
-                        </span>
+                      <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                        <span className="font-mono-num">{formatLocalTime(item.kickoffIso)}</span>
+                        <span>·</span>
+                        <span className="truncate">{item.competition}</span>
                       </div>
-                      <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
-                        {attacker.homeTeam} vs {attacker.awayTeam}
-                        {attacker.settledOutcomeType && attacker.settledOutcomeType !== 'NONE'
-                          ? ` · ${attacker.settledOutcomeType}`
-                          : ''}
+                      <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate mt-0.5">
+                        {item.homeTeam} vs {item.awayTeam}
                       </div>
                     </div>
-                  </div>
-                  <span
-                    style={statusStyle(attacker.settlementStatus)}
-                    className="px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center shrink-0"
-                  >
-                    {attacker.settlementStatus}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      )}
 
-      {!loading && settledShotsOnTarget.length > 0 && (
-        <section className="space-y-3">
-          <div className="flex items-center justify-between px-1">
-            <h2 className="font-display font-bold text-base text-[var(--text-primary)] flex items-center gap-2">
-              <ShotsOnTargetIcon className="w-4 h-4 text-[var(--accent)]" />
-              2+ Shots on Target Outcomes
-            </h2>
-            <span className="font-mono-num text-xs font-semibold text-[var(--text-muted)]">
-              {settledShotsOnTarget.filter((a) => a.settlementStatus === 'WON').length}W ·{' '}
-              {settledShotsOnTarget.filter((a) => a.settlementStatus === 'LOST').length}L
-            </span>
-          </div>
-          <div className="pitch-glass-card rounded-2xl p-2 space-y-1">
-            {settledShotsOnTarget.map((shooter) => {
-              const crestUrl =
-                shooter.playerTeam === shooter.homeTeam
-                  ? shooter.homeCrestUrl
-                  : shooter.playerTeam === shooter.awayTeam
-                    ? shooter.awayCrestUrl
-                    : undefined;
-              return (
-                <button
-                  key={shooter.id}
-                  type="button"
-                  onClick={() => onSelectAttacker?.(shooter)}
-                  className="w-full text-left rounded-xl px-3.5 py-3 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex items-center justify-between gap-3 cursor-pointer"
-                >
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <PlayerAvatar
-                      playerName={shooter.playerName}
-                      playerTeam={shooter.playerTeam}
-                      photoUrl={shooter.playerPhotoUrl}
-                      crestUrl={crestUrl}
-                      size="sm"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
-                        {shooter.playerName}{' '}
-                        <span className="font-normal text-[var(--text-muted)]">
-                          · {shooter.playerTeam}
-                        </span>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <div className="text-right">
+                        <div className="text-xs font-bold text-[var(--accent)]">
+                          {item.market === 'OVER_2_5' ? 'Over 2.5' : 'BTTS Yes'}
+                        </div>
+                        <div className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                          {item.actualHomeGoals != null && item.actualAwayGoals != null
+                            ? `FT ${item.actualHomeGoals} to ${item.actualAwayGoals}`
+                            : 'Awaiting FT'}{' '}
+                          · @ {item.decimalOdds.toFixed(2)}
+                        </div>
                       </div>
-                      <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
-                        {shooter.homeTeam} vs {shooter.awayTeam}
-                        {typeof shooter.actualShotsOnTarget === 'number'
-                          ? ` · ${shooter.actualShotsOnTarget} SoT recorded`
-                          : ''}
-                      </div>
+
+                      <span
+                        style={statusStyle(item.settlementStatus)}
+                        className="px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center"
+                      >
+                        {item.settlementStatus}
+                      </span>
                     </div>
+                  </button>
+                ))}
+
+                {bucket.cards.length > 0 && (
+                  <div className="pt-1 space-y-1">
+                    {bucket.matches.length > 0 && (
+                      <div className="px-3 pt-1.5 text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)] flex items-center gap-1.5">
+                        <PlayerCardIcon className="w-3.5 h-3.5 text-[var(--accent)]" />
+                        Player Card Outcomes ({bucket.cards.length})
+                      </div>
+                    )}
+                    {bucket.cards.map((card) => {
+                      const crestUrl =
+                        card.playerTeam === card.homeTeam
+                          ? card.homeCrestUrl
+                          : card.playerTeam === card.awayTeam
+                            ? card.awayCrestUrl
+                            : undefined;
+                      return (
+                        <button
+                          key={card.id}
+                          type="button"
+                          onClick={() => onSelectCard?.(card)}
+                          className="w-full text-left rounded-xl px-3.5 py-3 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex items-center justify-between gap-3 cursor-pointer"
+                        >
+                          <div className="flex items-center gap-3 min-w-0 flex-1">
+                            <PlayerAvatar
+                              playerName={card.playerName}
+                              playerTeam={card.playerTeam}
+                              photoUrl={card.playerPhotoUrl}
+                              crestUrl={crestUrl}
+                              size="sm"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
+                                {card.playerName}{' '}
+                                <span className="font-normal text-[var(--text-muted)]">· {card.playerTeam}</span>
+                              </div>
+                              <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
+                                {card.homeTeam} vs {card.awayTeam} · Any Card
+                                {card.settledCardType && card.settledCardType !== 'NONE'
+                                  ? ` · ${card.settledCardType}`
+                                  : ''}
+                              </div>
+                            </div>
+                          </div>
+                          <span
+                            style={statusStyle(card.settlementStatus)}
+                            className="px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center shrink-0"
+                          >
+                            {card.settlementStatus}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
-                  <span
-                    style={statusStyle(shooter.settlementStatus)}
-                    className="px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center shrink-0"
-                  >
-                    {shooter.settlementStatus}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      )}
+                )}
+
+                {bucket.shots.length > 0 && (
+                  <div className="pt-1 space-y-1">
+                    {(bucket.matches.length > 0 || bucket.cards.length > 0) && (
+                      <div className="px-3 pt-1.5 text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)] flex items-center gap-1.5">
+                        <ShotsOnTargetIcon className="w-3.5 h-3.5 text-[var(--accent)]" />
+                        2+ Shots on Target ({bucket.shots.length})
+                      </div>
+                    )}
+                    {bucket.shots.map((shooter) => {
+                      const crestUrl =
+                        shooter.playerTeam === shooter.homeTeam
+                          ? shooter.homeCrestUrl
+                          : shooter.playerTeam === shooter.awayTeam
+                            ? shooter.awayCrestUrl
+                            : undefined;
+                      return (
+                        <button
+                          key={shooter.id}
+                          type="button"
+                          onClick={() => onSelectAttacker?.(shooter)}
+                          className="w-full text-left rounded-xl px-3.5 py-3 min-h-[44px] hover:bg-[var(--surface-subtle)] transition-colors flex items-center justify-between gap-3 cursor-pointer"
+                        >
+                          <div className="flex items-center gap-3 min-w-0 flex-1">
+                            <PlayerAvatar
+                              playerName={shooter.playerName}
+                              playerTeam={shooter.playerTeam}
+                              photoUrl={shooter.playerPhotoUrl}
+                              crestUrl={crestUrl}
+                              size="sm"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
+                                {shooter.playerName}{' '}
+                                <span className="font-normal text-[var(--text-muted)]">
+                                  · {shooter.playerTeam}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
+                                {shooter.homeTeam} vs {shooter.awayTeam} · 2+ Shots OT
+                                {typeof shooter.actualShotsOnTarget === 'number'
+                                  ? ` · ${shooter.actualShotsOnTarget} SoT`
+                                  : ''}
+                              </div>
+                            </div>
+                          </div>
+                          <span
+                            style={statusStyle(shooter.settlementStatus)}
+                            className="px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-bold uppercase min-w-[66px] text-center shrink-0"
+                          >
+                            {shooter.settlementStatus}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </section>
+          );
+        })}
 
       {/* Disclaimer Footer — displayed exclusively on Results tab */}
       <footer className="pt-2">

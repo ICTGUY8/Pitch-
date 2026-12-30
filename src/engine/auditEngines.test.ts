@@ -318,10 +318,10 @@ describe('performanceEvaluator', () => {
       playerName: 'Bukayo Saka',
       playerTeam: 'Arsenal',
       position: 'Forward',
-      marketType: 'SCORE_OR_ASSIST',
+      marketType: 'SHOTS_ON_TARGET_2_PLUS',
       confirmedStarter: true,
       lineupStatus: 'CONFIRMED',
-      flairAngle: 'Key winger involvement.',
+      flairAngle: 'Key winger shot volume.',
       goalAssistProbability: 0.65,
       verificationStatus: 'VERIFIED',
       settlementStatus: 'WON',
@@ -332,7 +332,7 @@ describe('performanceEvaluator', () => {
     } as PlayerAttackerPrediction & { wasRetroactiveReplay?: boolean };
 
     const perf = evaluatePerformance([settledMatch], [], [cardNoProb], [retroactiveAttacker]);
-    assert.equal(perf.attackerSettledCount, 0, 'Retroactive attacker replay must be excluded');
+    assert.equal(perf.shotsSettledCount, 0, 'Retroactive 2+ SoT replay must be excluded');
     // Only settledMatch (prob 0.8, outcome 1.0) contributes to Brier/calibrationError -> |0.8 - 1.0| = 0.2
     assert.ok(Math.abs(perf.calibrationError - 0.2) < 1e-6);
 
@@ -443,8 +443,6 @@ describe('footballDataHelpers', () => {
         bttsLossWarnings: [],
         cardsWinSignals: [],
         cardsLossWarnings: [],
-        attackerWinSignals: [],
-        attackerLossWarnings: [],
         lessons: [mergedLessons[1]],
         calibrationHistory: [],
         providerContributions: [],

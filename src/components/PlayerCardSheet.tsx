@@ -24,7 +24,7 @@ import {
 import { TeamCrestBadge } from './TeamCrestBadge';
 import { PlayerAvatar } from './PlayerAvatar';
 import { ConfidenceRing } from './ConfidenceRing';
-import { PlayerCardIcon, ScoreAssistIcon, TacticalShieldIcon } from './PitchIcons';
+import { PlayerCardIcon, TacticalShieldIcon } from './PitchIcons';
 
 interface PlayerCardSheetProps {
   card: PlayerCardPrediction | null;
@@ -49,30 +49,13 @@ function settledCardLabel(type?: CardSettlementType | null): string {
 
 function settledAttackerLabel(
   type?: AttackerSettlementType | null,
-  isShotsMarket = false,
   actualShotsOnTarget?: number | null
 ): string {
-  if (isShotsMarket) {
-    const sotSuffix =
-      typeof actualShotsOnTarget === 'number' ? ` (${actualShotsOnTarget} SoT)` : '';
-    if (type === 'TWO_PLUS_SOT') return `2+ Shots on Target${sotSuffix}`;
-    if (type === 'NONE') return `Under 2 Shots on Target${sotSuffix}`;
-    return 'Awaiting Full Time';
-  }
-  switch (type) {
-    case 'GOAL_AND_ASSIST':
-      return 'Goal & Assist';
-    case 'GOAL':
-      return 'Scored a Goal';
-    case 'ASSIST':
-      return 'Registered an Assist';
-    case 'TWO_PLUS_SOT':
-      return '2+ Shots on Target';
-    case 'NONE':
-      return 'No Goal or Assist';
-    default:
-      return 'Awaiting Full Time';
-  }
+  const sotSuffix =
+    typeof actualShotsOnTarget === 'number' ? ` (${actualShotsOnTarget} SoT)` : '';
+  if (type === 'TWO_PLUS_SOT') return `2+ Shots on Target${sotSuffix}`;
+  if (type === 'NONE') return `Under 2 Shots on Target${sotSuffix}`;
+  return 'Awaiting Full Time';
 }
 
 function formatLineupStatus(pick: {
@@ -108,9 +91,7 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
   if (!card && !attacker) return null;
 
   const isAttackerMode = Boolean(attacker && !card);
-  const isShotsMarket = Boolean(
-    isAttackerMode && attacker?.marketType === 'SHOTS_ON_TARGET_2_PLUS'
-  );
+  const isShotsMarket = isAttackerMode;
   const active = (isAttackerMode ? attacker : card)!;
   const isSettled = active.settlementStatus !== 'PENDING';
   const isWon = active.settlementStatus === 'WON';
@@ -144,7 +125,7 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
   const statItems: Array<{ label: string; value: string }> = [];
   if (typeof modelProb === 'number') {
     statItems.push({
-      label: isShotsMarket ? '2+ SoT Prob' : isAttackerMode ? 'G/A Prob' : 'Booking Prob',
+      label: isAttackerMode ? '2+ SoT Prob' : 'Booking Prob',
       value: `${Math.round(Math.min(1, Math.max(0, modelProb)) * 100)}%`,
     });
   }
@@ -171,11 +152,29 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
       statItems.push({ label: 'Actual SoT', value: `${attacker.actualShotsOnTarget}` });
     }
   } else if (card) {
+    if (card.roleTier) {
+      statItems.push({
+        label: 'Role Tier',
+        value: card.roleTier === 'PRIMARY' ? 'Primary' : 'Secondary Pivot',
+      });
+    }
     if (typeof card.yellowCardsSeason === 'number') {
       statItems.push({ label: 'Season Yellows', value: `${card.yellowCardsSeason}` });
     }
     if (typeof card.foulsAvg === 'number') {
       statItems.push({ label: 'Fouls / Game', value: card.foulsAvg.toFixed(2) });
+    }
+    if (typeof card.tacklesAvg === 'number') {
+      statItems.push({ label: 'Tackles', value: `${card.tacklesAvg}` });
+    }
+    if (typeof card.duelsWonAvg === 'number') {
+      statItems.push({ label: 'Duels Won', value: `${card.duelsWonAvg}` });
+    }
+    if (card.heatmapZoneLabel || card.tacticalZoneSummary) {
+      statItems.push({
+        label: 'Pitch Zone',
+        value: card.heatmapZoneLabel || card.tacticalZoneSummary || card.position,
+      });
     }
   }
 
@@ -185,7 +184,7 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
       style={{ background: 'var(--backdrop)' }}
       role="dialog"
       aria-modal="true"
-      aria-label={`${active.playerName} ${isShotsMarket ? '2+ shots on target' : isAttackerMode ? 'goal or assist' : 'booking'} preview`}
+      aria-label={`${active.playerName} ${isAttackerMode ? '2+ shots on target' : 'booking'} preview`}
       onClick={onClose}
     >
       <div
@@ -203,19 +202,15 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
             />
             <div className="space-y-1 min-w-0">
               <div className="inline-flex items-center gap-1.5 text-[11px] font-bold tracking-wider text-[var(--accent)]">
-                {isShotsMarket ? (
+                {isAttackerMode ? (
                   <Target className="w-3.5 h-3.5 shrink-0" />
-                ) : isAttackerMode ? (
-                  <ScoreAssistIcon className="w-3.5 h-3.5 shrink-0" />
                 ) : (
                   <PlayerCardIcon className="w-3.5 h-3.5 shrink-0" />
                 )}
                 <span>
-                  {isShotsMarket
+                  {isAttackerMode
                     ? '2+ Shots on Target · Shot Volume'
-                    : isAttackerMode
-                      ? 'Score or Assist · Key Attacker'
-                      : 'To Be Carded · Any Card Counts'}
+                    : 'To Be Carded · Any Card Counts'}
                 </span>
               </div>
               <h2 className="font-display font-extrabold text-2xl text-[var(--text-primary)] tracking-tight truncate">
@@ -340,11 +335,7 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
           style={{ background: 'var(--surface-subtle)' }}
         >
           <div className="text-[11px] font-bold tracking-wider text-[var(--text-muted)]">
-            {isShotsMarket
-              ? 'Shooting Volume & Shot Angle'
-              : isAttackerMode
-                ? 'Attacking & Flair Note'
-                : 'Match Note'}
+            {isAttackerMode ? 'Shooting Volume & Shot Angle' : 'Match Note'}
           </div>
           <p className="text-sm leading-relaxed text-[var(--text-primary)]">
             {sanitizePublicCopy(primaryNote)}
@@ -502,7 +493,6 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
                 {isAttackerMode
                   ? settledAttackerLabel(
                       (attacker as PlayerAttackerPrediction).settledOutcomeType,
-                      isShotsMarket,
                       (attacker as PlayerAttackerPrediction).actualShotsOnTarget
                     )
                   : settledCardLabel((card as PlayerCardPrediction).settledCardType)}
@@ -510,11 +500,7 @@ export const PlayerCardSheet: React.FC<PlayerCardSheetProps> = ({
             </div>
           </div>
           <span className="text-[11px] font-medium text-[var(--text-muted)] text-right">
-            {isShotsMarket
-              ? '2+ Shots on Target'
-              : isAttackerMode
-                ? 'Goal, Assist, or Both'
-                : 'Yellow, 2nd Yellow, or Red'}
+            {isAttackerMode ? '2+ Shots on Target' : 'Yellow, 2nd Yellow, or Red'}
           </span>
         </div>
       </div>

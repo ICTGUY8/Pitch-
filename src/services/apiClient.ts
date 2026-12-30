@@ -143,7 +143,6 @@ export async function updatePipelineSettingsApi(payload: {
   over25Threshold?: number;
   bttsThreshold?: number;
   cardsThreshold?: number;
-  attackerThreshold?: number;
   shotsThreshold?: number;
   automationEnabled?: boolean;
   postMortemProviderId?: string | null;
@@ -380,7 +379,7 @@ export async function manualSettlePredictionApi(payload: {
   attackerPredictionId?: string;
   outcomeStatus?: 'WON' | 'LOST' | 'VOID' | 'POSTPONED';
   settledCardType?: 'YELLOW' | 'SECOND_YELLOW' | 'RED' | 'NONE';
-  settledOutcomeType?: 'GOAL' | 'ASSIST' | 'GOAL_AND_ASSIST' | 'TWO_PLUS_SOT' | 'NONE';
+  settledOutcomeType?: 'TWO_PLUS_SOT' | 'NONE';
   homeGoals?: number;
   awayGoals?: number;
   matchStatus?: 'FINISHED' | 'POSTPONED' | 'CANCELLED';
@@ -403,7 +402,6 @@ export async function triggerPostMortemRunApi(): Promise<
       over25Threshold: number;
       bttsThreshold: number;
       cardsThreshold?: number;
-      attackerThreshold?: number;
       shotsThreshold?: number;
       summary: string;
     };
@@ -422,7 +420,6 @@ export async function triggerPostMortemRunApi(): Promise<
       over25Threshold: number;
       bttsThreshold: number;
       cardsThreshold?: number;
-      attackerThreshold?: number;
       shotsThreshold?: number;
       summary: string;
     };
@@ -435,7 +432,6 @@ export async function fetchPostMortemMemoryApi(): Promise<{
     over25Threshold: number;
     bttsThreshold: number;
     cardsThreshold: number;
-    attackerThreshold: number;
     shotsThreshold?: number;
   };
 }> {
@@ -451,7 +447,6 @@ export async function fetchPostMortemMemoryApi(): Promise<{
       over25Threshold: number;
       bttsThreshold: number;
       cardsThreshold: number;
-      attackerThreshold: number;
       shotsThreshold?: number;
     };
   };
@@ -463,7 +458,6 @@ export async function mergePostMortemMemoryApi(payload: {
     over25Threshold?: number;
     bttsThreshold?: number;
     cardsThreshold?: number;
-    attackerThreshold?: number;
     shotsThreshold?: number;
   };
 }): Promise<AdminDashboardPayload> {

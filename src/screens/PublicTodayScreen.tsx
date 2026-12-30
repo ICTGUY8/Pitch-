@@ -19,9 +19,9 @@ import {
 import { isEligibleVerifiedPlayerPick } from '../engine/performanceEvaluator';
 import {
   isAllowedKickoffTimeUtc3,
-  isMajorCardLeague,
   resolveActiveSlateDateUtc3,
 } from '../engine/dailyWindowAndCardRules';
+import { selectStrongestCardTabContenders } from '../engine/cardContenderScreener';
 import { classifyCompetitionTier } from '../engine/coordinatorEngine';
 const ThreeCompetitionOrbitHero = lazy(() => import('../components/ThreeCompetitionOrbitHero').then((module) => ({ default: module.ThreeCompetitionOrbitHero }))); 
 import {
@@ -93,35 +93,31 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
       });
   }, [data, activeSlateUtc3]);
 
-  const featuredCards = useMemo(() => {
+  const screenedPlayerTab = useMemo(() => {
     const minKickoffMs = nowMs - 3 * 3_600_000;
-    const seenTeams = new Set<string>();
-    return (data?.cardPredictions ?? [])
-      .filter((c) => {
-        if (!isEligibleVerifiedPlayerPick(c)) return false;
-        if (c.settlementStatus !== 'PENDING') return false;
-        if (!isAllowedKickoffTimeUtc3(c.kickoffIso, activeSlateUtc3)) return false;
-        if (!isMajorCardLeague(c.competition)) return false;
-        const koMs = Date.parse(c.kickoffIso);
-        return !Number.isFinite(koMs) || koMs >= minKickoffMs;
-      })
-      .sort((a, b) => {
-        const ta = classifyCompetitionTier(a.competition).tier;
-        const tb = classifyCompetitionTier(b.competition).tier;
-        if (ta !== tb) return ta - tb;
-        const pa = a.bookingProbability ?? 0;
-        const pb = b.bookingProbability ?? 0;
-        if (Math.abs(pb - pa) > 0.01) return pb - pa;
-        return a.kickoffIso.localeCompare(b.kickoffIso);
-      })
-      .filter((c) => {
-        const teamKey = `${c.matchDateUtc3}__${(c.playerTeam || c.homeTeam).toLowerCase().trim()}`;
-        if (seenTeams.has(teamKey)) return false;
-        seenTeams.add(teamKey);
-        return true;
-      })
-      .slice(0, 4);
-  }, [data?.cardPredictions, activeSlateUtc3, nowMs]);
+    const eligibleCards = (data?.cardPredictions ?? []).filter((c) =>
+      isEligibleVerifiedPlayerPick(c)
+    );
+    const eligibleShots = (data?.attackerPredictions ?? []).filter(
+      (a) =>
+        isEligibleVerifiedPlayerPick(a) && a.marketType === 'SHOTS_ON_TARGET_2_PLUS'
+    );
+    return selectStrongestCardTabContenders(eligibleCards, eligibleShots, {
+      todayUtc3: activeSlateUtc3,
+      minKickoffMs,
+      maxPerTeamPerMatchday: 1,
+      maxCardsPerDay: 5,
+      maxCardsPerFixture: 1,
+      requireStrictStats: true,
+    });
+  }, [data?.cardPredictions, data?.attackerPredictions, activeSlateUtc3, nowMs]);
+
+  const activePlayerPickCount = screenedPlayerTab.cards.length + screenedPlayerTab.shots.length;
+
+  const featuredCards = useMemo(
+    () => screenedPlayerTab.cards.slice(0, 4),
+    [screenedPlayerTab.cards]
+  );
 
   const parsedCompetitions = useMemo(
     () => parseTrackedCompetitions(data?.metadata?.supportedLeagues),
@@ -203,6 +199,15 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
                     todayPredictions.length
                   )}
                 </div>
+                {!loading && activePlayerPickCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab('cards')}
+                    className="mt-1 text-[11px] font-semibold text-[var(--accent)] hover:underline cursor-pointer"
+                  >
+                    +{activePlayerPickCount} in Cards
+                  </button>
+                )}
               </div>
 
               <button
@@ -440,7 +445,7 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
               onClick={() => onNavigateTab('cards')}
               className="text-xs font-semibold text-[var(--accent)] hover:opacity-80 cursor-pointer"
             >
-              View all cards &amp; attackers
+              View all cards &amp; 2+ shots
             </button>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">

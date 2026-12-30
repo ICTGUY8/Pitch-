@@ -1,5 +1,4 @@
 import type {
-  AttackerSettlementType,
   CardSettlementType,
   PlayerLineupStatus,
 } from '../types/pitch';
@@ -138,37 +137,6 @@ export function classifyCardEventOutcome(
   return cardType;
 }
 
-export function classifyAttackerEventOutcome(
-  events: any[],
-  playerName: string,
-  playerTeam?: string | null
-): AttackerSettlementType {
-  let scored = false;
-  let assisted = false;
-
-  for (const ev of events) {
-    if (String(ev?.type || '').toLowerCase() !== 'goal') continue;
-    const detail = String(ev?.detail || '').toLowerCase();
-    if (detail.includes('own goal') || detail.includes('missed penalty')) continue;
-
-    const evTeam = String(ev?.team?.name || '').trim();
-    const scorerName = String(ev?.player?.name || '').trim();
-    const assistName = String(ev?.assist?.name || '').trim();
-
-    if (scorerName && matchPlayerIdentity(scorerName, evTeam, playerName, playerTeam)) {
-      scored = true;
-    }
-    if (assistName && matchPlayerIdentity(assistName, evTeam, playerName, playerTeam)) {
-      assisted = true;
-    }
-  }
-
-  if (scored && assisted) return 'GOAL_AND_ASSIST';
-  if (scored) return 'GOAL';
-  if (assisted) return 'ASSIST';
-  return 'NONE';
-}
-
 export function buildMatchParticipants(
   lineupsResponse: any[],
   events: any[]
@@ -255,33 +223,6 @@ export function classifyShotsOnTargetOutcome(
     return { status: 'VOID', shotsOnTarget: 0, minutesPlayed: 0 };
   }
   return { status: 'UNVERIFIED', shotsOnTarget: null, minutesPlayed: null };
-}
-
-export function isKeyAttackingCandidate(params: {
-  position: string;
-  goals?: number;
-  assists?: number;
-  shotsOnTargetAvg?: number;
-  appearances?: number;
-}): boolean {
-  const pos = String(params.position || '').toLowerCase();
-  const goals = Number.isFinite(params.goals) ? Number(params.goals) : 0;
-  const assists = Number.isFinite(params.assists) ? Number(params.assists) : 0;
-  const shotsOnAvg = Number.isFinite(params.shotsOnTargetAvg) ? Number(params.shotsOnTargetAvg) : 0;
-  const ga = goals + assists;
-
-  if (/\b(goalkeeper|keeper|gk)\b/.test(pos)) return false;
-  if (
-    /\b(forward|striker|attacker|winger|centre-forward|center-forward|attacking midfielder)\b/.test(
-      pos
-    )
-  ) {
-    return true;
-  }
-  // Allow creative midfielders or attacking wing-backs backed by real G/A or shot output
-  if (ga >= 2 || shotsOnAvg >= 0.7) return true;
-  if (/\bmidfielder\b/.test(pos) && (ga >= 1 || shotsOnAvg >= 0.55)) return true;
-  return false;
 }
 
 export function isKeyShotTargetCandidate(params: {

@@ -10,6 +10,7 @@ import {
   mergeRunMetadata,
   pickNewerIsoOrDate,
   shiftUtcDateDays,
+  shouldRetryLineupFixture,
   shouldRunPlayerMarketsBackfill,
 } from './pipelineReliability';
 
@@ -57,7 +58,7 @@ test('shouldRunPlayerMarketsBackfill suppresses duplicate backfill right after f
     false
   );
 
-  // Allows backfill once 15 minutes have passed since full run and last player refresh
+  // Allows backfill once 20 minutes have passed since full run and last player refresh
   assert.equal(
     shouldRunPlayerMarketsBackfill({
       nowMs: now + 16 * 60_000,
@@ -67,10 +68,21 @@ test('shouldRunPlayerMarketsBackfill suppresses duplicate backfill right after f
       lastPlayerRefreshMs: 0,
       lineupWindowDue: false,
     }),
+    false
+  );
+  assert.equal(
+    shouldRunPlayerMarketsBackfill({
+      nowMs: now + 21 * 60_000,
+      lastGoalsRunIso: '2026-12-30T00:50:42.190Z',
+      lastRunIso: '2026-12-30T00:50:42.190Z',
+      lastPlayerRunIso: '2026-12-30T00:53:00.000Z',
+      lastPlayerRefreshMs: 0,
+      lineupWindowDue: false,
+    }),
     true
   );
 
-  // Urgent pre-kickoff lineup window still runs on 5-minute cooldown
+  // Pre-kickoff lineup window also enforces 20-minute cooldown (no 5-minute refresh loops)
   assert.equal(
     shouldRunPlayerMarketsBackfill({
       nowMs: now,
@@ -78,17 +90,25 @@ test('shouldRunPlayerMarketsBackfill suppresses duplicate backfill right after f
       lastPlayerRefreshMs: now - 6 * 60_000,
       lineupWindowDue: true,
     }),
-    true
+    false
   );
   assert.equal(
     shouldRunPlayerMarketsBackfill({
       nowMs: now,
-      lastGoalsRunIso: '2026-12-30T00:50:42.190Z',
-      lastPlayerRefreshMs: now - 2 * 60_000,
+      lastGoalsRunIso: '2026-12-30T00:25:00.000Z',
+      lastPlayerRefreshMs: now - 21 * 60_000,
       lineupWindowDue: true,
     }),
-    false
+    true
   );
+});
+
+test('shouldRetryLineupFixture caps lineup retries at 2 attempts with 20-minute cooldown', () => {
+  const t0 = Date.parse('2026-12-30T15:00:00.000Z');
+  assert.equal(shouldRetryLineupFixture(undefined, t0), true);
+  assert.equal(shouldRetryLineupFixture({ attempts: 1, lastAttemptMs: t0 }, t0 + 5 * 60_000), false);
+  assert.equal(shouldRetryLineupFixture({ attempts: 1, lastAttemptMs: t0 }, t0 + 21 * 60_000), true);
+  assert.equal(shouldRetryLineupFixture({ attempts: 2, lastAttemptMs: t0 }, t0 + 60 * 60_000), false);
 });
 
 test('provider auth failure classification and backoff cooldown handle 400/401/403 correctly', () => {

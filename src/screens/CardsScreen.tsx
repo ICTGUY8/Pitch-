@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Clock, ShieldCheck, Sparkles, Target, UserCheck } from 'lucide-react';
+import { Clock, ShieldCheck, Target, UserCheck } from 'lucide-react';
 import type {
   PlayerAttackerPrediction,
   PlayerCardPrediction,
@@ -12,10 +12,12 @@ import {
 } from '../utils/formatting';
 import { isEligibleVerifiedPlayerPick } from '../engine/performanceEvaluator';
 import {
+  isAllowedYellowCardCompetition,
+  isOnOrAfterPublicEpoch,
   resolveActiveSlateDateUtc3,
 } from '../engine/dailyWindowAndCardRules';
 import { selectStrongestCardTabContenders } from '../engine/cardContenderScreener';
-import { PlayerCardIcon, ScoreAssistIcon } from '../components/PitchIcons';
+import { PlayerCardIcon } from '../components/PitchIcons';
 import { TeamCrestBadge } from '../components/TeamCrestBadge';
 import { PlayerAvatar } from '../components/PlayerAvatar';
 import { CardsActionReel } from '../components/CardsActionReel';
@@ -27,7 +29,7 @@ interface CardsScreenProps {
   onSelectAttacker: (attacker: PlayerAttackerPrediction) => void;
 }
 
-type CardsSubTab = 'all' | 'cards' | 'attackers' | 'shots';
+type CardsSubTab = 'all' | 'cards' | 'shots';
 
 function statusTextStyle(status: string) {
   if (status === 'WON') return { color: 'var(--accent)' };
@@ -91,27 +93,28 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
     const eligibleCards = (data?.cardPredictions ?? []).filter((c) =>
       isEligibleVerifiedPlayerPick(c)
     );
-    const eligibleAttackers = (data?.attackerPredictions ?? []).filter((a) =>
-      isEligibleVerifiedPlayerPick(a)
+    const eligibleAttackers = (data?.attackerPredictions ?? []).filter(
+      (a) =>
+        isEligibleVerifiedPlayerPick(a) && a.marketType === 'SHOTS_ON_TARGET_2_PLUS'
     );
     return selectStrongestCardTabContenders(eligibleCards, eligibleAttackers, {
       todayUtc3: activeSlateUtc3,
       minKickoffMs,
       maxPerTeamPerMatchday: 1,
-      requireStrictStats: false,
+      maxCardsPerDay: 5,
+      maxCardsPerFixture: 1,
+      requireStrictStats: true,
     });
   }, [data?.cardPredictions, data?.attackerPredictions, activeSlateUtc3, nowMs]);
 
   const verifiedCards = screenedTab.cards;
-  const verifiedScoreAssist = screenedTab.scoreAssist;
   const verifiedShots = screenedTab.shots;
 
   const activeItems = useMemo(() => {
     if (subTab === 'cards') return verifiedCards;
-    if (subTab === 'attackers') return verifiedScoreAssist;
     if (subTab === 'shots') return verifiedShots;
-    return [...verifiedCards, ...verifiedScoreAssist, ...verifiedShots];
-  }, [subTab, verifiedCards, verifiedScoreAssist, verifiedShots]);
+    return [...verifiedCards, ...verifiedShots];
+  }, [subTab, verifiedCards, verifiedShots]);
 
   const leagues = useMemo(() => {
     const unique = Array.from(new Set(activeItems.map((item) => item.competition))).sort();
@@ -123,41 +126,27 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
     return verifiedCards.filter((c) => c.competition === selectedLeague);
   }, [verifiedCards, selectedLeague]);
 
-  const visibleScoreAssist = useMemo(() => {
-    if (selectedLeague === 'ALL') return verifiedScoreAssist;
-    return verifiedScoreAssist.filter((a) => a.competition === selectedLeague);
-  }, [verifiedScoreAssist, selectedLeague]);
-
   const visibleShots = useMemo(() => {
     if (selectedLeague === 'ALL') return verifiedShots;
     return verifiedShots.filter((a) => a.competition === selectedLeague);
   }, [verifiedShots, selectedLeague]);
 
   const showCardsSection = subTab === 'all' || subTab === 'cards';
-  const showAttackersSection = subTab === 'all' || subTab === 'attackers';
   const showShotsSection = subTab === 'all' || subTab === 'shots';
 
   const settledCards = useMemo(
     () =>
       (data?.cardPredictions ?? [])
-        .filter((c) => isEligibleVerifiedPlayerPick(c) && c.settlementStatus !== 'PENDING')
-        .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-        .slice(0, 6),
-    [data?.cardPredictions]
-  );
-
-  const settledScoreAssist = useMemo(
-    () =>
-      (data?.attackerPredictions ?? [])
         .filter(
-          (a) =>
-            isEligibleVerifiedPlayerPick(a) &&
-            a.marketType !== 'SHOTS_ON_TARGET_2_PLUS' &&
-            a.settlementStatus !== 'PENDING'
+          (c) =>
+            isEligibleVerifiedPlayerPick(c) &&
+            isAllowedYellowCardCompetition(c.competition) &&
+            c.settlementStatus !== 'PENDING' &&
+            isOnOrAfterPublicEpoch(c.matchDateUtc3, c.kickoffIso, c.createdAt)
         )
         .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-        .slice(0, 6),
-    [data?.attackerPredictions]
+        .slice(0, 8),
+    [data?.cardPredictions]
   );
 
   const settledShots = useMemo(
@@ -167,29 +156,26 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
           (a) =>
             isEligibleVerifiedPlayerPick(a) &&
             a.marketType === 'SHOTS_ON_TARGET_2_PLUS' &&
-            a.settlementStatus !== 'PENDING'
+            a.settlementStatus !== 'PENDING' &&
+            isOnOrAfterPublicEpoch(a.matchDateUtc3, a.kickoffIso, a.createdAt)
         )
         .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
-        .slice(0, 6),
+        .slice(0, 8),
     [data?.attackerPredictions]
   );
 
   const heroCount =
     subTab === 'cards'
       ? verifiedCards.length
-      : subTab === 'attackers'
-        ? verifiedScoreAssist.length
-        : subTab === 'shots'
-          ? verifiedShots.length
-          : verifiedCards.length + verifiedScoreAssist.length + verifiedShots.length;
+      : subTab === 'shots'
+        ? verifiedShots.length
+        : verifiedCards.length + verifiedShots.length;
 
   const visibleTotalCount =
     (showCardsSection ? visibleCards.length : 0) +
-    (showAttackersSection ? visibleScoreAssist.length : 0) +
     (showShotsSection ? visibleShots.length : 0);
 
-  const reelVariant: 'cards' | 'attackers' =
-    subTab === 'attackers' || subTab === 'shots' ? 'attackers' : 'cards';
+  const reelVariant: 'cards' | 'attackers' = subTab === 'shots' ? 'attackers' : 'cards';
 
   return (
     <div className="space-y-8">
@@ -200,7 +186,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
           <div
             role="tablist"
             aria-label="Player market switch"
-            className="flex flex-wrap items-center p-1 rounded-2xl gap-1 w-fit"
+            className="flex flex-wrap items-center p-1 rounded-2xl gap-1 max-w-full w-fit"
             style={{ background: 'var(--surface-inset)' }}
           >
             <button
@@ -221,7 +207,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
             >
               <span>All Player Markets</span>
               <span className="font-mono-num opacity-80">
-                {verifiedCards.length + verifiedScoreAssist.length + verifiedShots.length}
+                {verifiedCards.length + verifiedShots.length}
               </span>
             </button>
 
@@ -244,27 +230,6 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
               <PlayerCardIcon className="w-3.5 h-3.5 shrink-0" />
               <span>To Be Carded</span>
               <span className="font-mono-num opacity-80">{verifiedCards.length}</span>
-            </button>
-
-            <button
-              type="button"
-              role="tab"
-              aria-selected={subTab === 'attackers'}
-              onClick={() => handleSwitchSubTab('attackers')}
-              className={`inline-flex items-center gap-2 px-3.5 sm:px-4 min-h-[40px] rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
-                subTab === 'attackers'
-                  ? 'shadow-xs'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
-              style={
-                subTab === 'attackers'
-                  ? { background: 'var(--accent)', color: 'var(--accent-contrast)' }
-                  : undefined
-              }
-            >
-              <ScoreAssistIcon className="w-3.5 h-3.5 shrink-0" />
-              <span>Score or Assist</span>
-              <span className="font-mono-num opacity-80">{verifiedScoreAssist.length}</span>
             </button>
 
             <button
@@ -297,35 +262,30 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
               <span className="text-xs font-bold uppercase tracking-wider text-[var(--text-secondary)]">
                 {subTab === 'cards'
                   ? 'Card Contenders'
-                  : subTab === 'attackers'
-                    ? 'Score or Assist Picks'
-                    : subTab === 'shots'
-                      ? '2+ Shots OT Picks'
-                      : 'Active Player Picks'}
+                  : subTab === 'shots'
+                    ? '2+ Shots OT Picks'
+                    : 'Active Player Picks'}
               </span>
               <span className="text-xs text-[var(--text-muted)] font-mono-num">
-                ({verifiedCards.length} cards · {verifiedScoreAssist.length} G/A · {verifiedShots.length} 2+ SoT)
+                ({verifiedCards.length} cards · {verifiedShots.length} 2+ SoT)
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-semibold text-[var(--accent)]">
               <span className="whitespace-nowrap">{formatUtc3DateReadable(activeSlateUtc3)}</span>
               <span aria-hidden="true">·</span>
-              <span>Confirmed &amp; Common Lineup Contenders</span>
+              <span>Strict DM/CB/FB/WB Discipline &amp; 2+ Shots OT</span>
             </div>
             <h1 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-[var(--text-primary)] leading-[1.08]">
               {subTab === 'cards'
                 ? 'To Be Carded'
-                : subTab === 'attackers'
-                  ? 'Score or Assist & 2+ Shots'
-                  : subTab === 'shots'
-                    ? '2+ Shots on Target'
-                    : 'Player Cards, Scorers & 2+ Shots'}
+                : subTab === 'shots'
+                  ? '2+ Shots on Target'
+                  : 'Player Cards & 2+ Shots'}
             </h1>
             <p className="text-sm sm:text-[15px] text-[var(--text-secondary)] leading-relaxed">
-              Screened strictly from major competitions in today&apos;s match window and
-              auto-updated once official starting XIs drop. Only the strongest player
-              contender per team is published each matchday across bookings, goal/assist,
-              and 2+ shots on target markets.
+              Yellow cards apply a strict quality bar (0 to 3 top picks/day, DM/CB/FB/WB/CM roles
+              backed by verified multi-yellow or foul rates) alongside high-volume 2+ Shots on
+              Target selections in major competitions.
             </p>
           </div>
         </div>
@@ -374,23 +334,24 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
           >
             {subTab === 'shots' ? (
               <Target className="w-6 h-6 text-[var(--accent)]" />
-            ) : subTab === 'attackers' ? (
-              <ScoreAssistIcon className="w-6 h-6 text-[var(--accent)]" />
             ) : (
               <PlayerCardIcon className="w-6 h-6 text-[var(--accent)]" />
             )}
           </div>
           <h2 className="font-display font-bold text-lg text-[var(--text-primary)]">
-            No player selections published for this filter yet
+            {subTab === 'cards'
+              ? 'No yellow-card contenders met the strict quality bar today'
+              : 'No player selections published for this filter yet'}
           </h2>
           <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto leading-relaxed">
-            Contenders appear as soon as shortlisted fixtures resolve projected lineups from club
-            squads and team news, then upgrade automatically once official XIs are announced.
+            {subTab === 'cards'
+              ? 'To Be Carded is capped at 0 to 5 picks/day (1 per fixture) across Premier League, LaLiga, Serie A, UEFA club cups, FA Cup, Carabao Cup, and World Cup — targeting exact RCM, LCB, RCB, LB, RB, CAM/AM (plus CDM/DM & LCM) roles backed by real yellow-card and foul telemetry.'
+              : 'Contenders appear only when shortlisted fixtures have verified disciplinary or shot-on-target volume stats, then upgrade automatically once official XIs confirm.'}
           </p>
         </div>
       )}
 
-      {/* 1. To Be Carded (up to 3 per match) */}
+      {/* 1. To Be Carded (0–5/day, max 1 per fixture) */}
       {!loading && showCardsSection && visibleCards.length > 0 && (
         <section aria-labelledby="section-to-be-carded" className="space-y-4">
           <div className="pitch-glass-card rounded-2xl px-4 py-3 flex flex-wrap items-baseline justify-between gap-2">
@@ -402,8 +363,8 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                 01. To Be Carded
               </h2>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                Up to 3 high-foul or tactical-duel starters per fixture · Yellow, 2nd yellow, or red
-                count
+                0–5 super-screened picks/day · 1 per fixture · RCM, LCB, RCB, LB, RB, CAM/AM (plus
+                CDM/DM &amp; LCM)
               </p>
             </div>
             <span className="font-mono-num text-xs font-bold text-[var(--accent)]">
@@ -435,6 +396,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                       </div>
                       <div className="text-xs font-medium text-[var(--text-secondary)] truncate">
                         {card.playerTeam} · {card.position}
+                        {card.roleTier === 'PRIMARY' ? ' · Primary Role' : card.roleTier === 'SECONDARY' ? ' · Pivot Role' : ''}
                       </div>
                       <div className="text-[11px] text-[var(--text-muted)] flex items-center gap-1 mt-0.5 truncate">
                         <UserCheck className="w-3 h-3 text-[var(--accent)] shrink-0" />
@@ -486,6 +448,8 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                       ? ` · ${card.yellowCardsSeason} YC`
                       : ''}
                     {typeof card.foulsAvg === 'number' ? ` · ${card.foulsAvg.toFixed(1)} fouls/g` : ''}
+                    {typeof card.tacklesAvg === 'number' ? ` · ${card.tacklesAvg.toFixed(1)} tackles` : ''}
+                    {card.heatmapZoneLabel ? ` · ${card.heatmapZoneLabel}` : ''}
                   </span>
                   <span className="font-mono-num font-semibold text-[var(--text-primary)] shrink-0">
                     {[
@@ -513,128 +477,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
         </section>
       )}
 
-      {/* 2. Score or Assist (1-2 Attackers per match) */}
-      {!loading && showAttackersSection && visibleScoreAssist.length > 0 && (
-        <section aria-labelledby="section-score-or-assist" className="space-y-4">
-          <div className="pitch-glass-card rounded-2xl px-4 py-3 flex flex-wrap items-baseline justify-between gap-2">
-            <div>
-              <h2
-                id="section-score-or-assist"
-                className="font-display font-bold text-lg sm:text-xl text-[var(--text-primary)]"
-              >
-                02. Score or Assist
-              </h2>
-              <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                Strongest qualifying forward or creator per team · Goal, assist, or both count equally
-              </p>
-            </div>
-            <span className="font-mono-num text-xs font-bold text-[var(--accent)]">
-              {visibleScoreAssist.length} attackers
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 2xl:gap-5">
-            {visibleScoreAssist.map((attacker) => (
-              <button
-                key={attacker.id}
-                type="button"
-                onClick={() => onSelectAttacker(attacker)}
-                className="pitch-glass-card rounded-2xl p-5 text-left transition-transform hover:-translate-y-0.5 cursor-pointer flex flex-col gap-3.5"
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <PlayerAvatar
-                      playerName={attacker.playerName}
-                      playerTeam={attacker.playerTeam}
-                      photoUrl={attacker.playerPhotoUrl}
-                      crestUrl={resolvePlayerTeamCrest(attacker)}
-                      size="md"
-                    />
-                    <div className="min-w-0">
-                      <div className="font-display font-extrabold text-base text-[var(--text-primary)] truncate">
-                        {attacker.playerName}
-                      </div>
-                      <div className="text-xs font-medium text-[var(--text-secondary)] truncate">
-                        {attacker.playerTeam} · {attacker.attackerRole || attacker.position}
-                      </div>
-                      <div className="text-[11px] text-[var(--text-muted)] flex items-center gap-1 mt-0.5 truncate">
-                        <UserCheck className="w-3 h-3 text-[var(--accent)] shrink-0" />
-                        <span className="truncate">{lineupLabelText(attacker)}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="text-right shrink-0 font-mono-num">
-                    <div className="text-xs font-bold text-[var(--accent)]">Goal / Assist</div>
-                    {typeof attacker.goalAssistProbability === 'number' && (
-                      <div className="text-sm font-extrabold text-[var(--text-primary)] mt-0.5">
-                        {Math.round(Math.min(1, Math.max(0, attacker.goalAssistProbability)) * 100)}%
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                <p className="text-[13px] leading-relaxed text-[var(--text-secondary)] line-clamp-3">
-                  {sanitizePublicCopy(attacker.flairAngle)}
-                </p>
-
-                <div
-                  className="pt-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-[var(--text-muted)]"
-                  style={{ borderTop: '1px solid rgba(148, 163, 184, 0.14)' }}
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <div className="flex items-center -space-x-1.5 shrink-0">
-                      <TeamCrestBadge teamName={attacker.homeTeam} crestUrl={attacker.homeCrestUrl} size="sm" />
-                      <TeamCrestBadge teamName={attacker.awayTeam} crestUrl={attacker.awayCrestUrl} size="sm" />
-                    </div>
-                    <span className="truncate font-medium text-[var(--text-secondary)]">
-                      {attacker.homeTeam} vs {attacker.awayTeam}
-                    </span>
-                  </div>
-                  <span className="inline-flex items-center gap-1 font-mono-num shrink-0">
-                    <Clock className="w-3 h-3 text-[var(--accent)]" />
-                    {formatLocalTime(attacker.kickoffIso)}
-                  </span>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-[var(--text-muted)]">
-                  <span className="truncate inline-flex items-center gap-1">
-                    <Sparkles className="w-3 h-3 text-[var(--accent)] shrink-0" />
-                    <span className="truncate">
-                      {attacker.recentFormSummary
-                        ? sanitizePublicCopy(attacker.recentFormSummary)
-                        : typeof attacker.seasonGoals === 'number'
-                          ? `${attacker.seasonGoals}G · ${attacker.seasonAssists ?? 0}A · ${attacker.competition}`
-                          : attacker.competition}
-                    </span>
-                  </span>
-                  <span className="font-mono-num font-semibold text-[var(--text-primary)] shrink-0">
-                    {[
-                      typeof attacker.confidenceScore === 'number'
-                        ? `${Math.round(Math.min(1, Math.max(0, attacker.confidenceScore)) * 100)}% index`
-                        : null,
-                      typeof attacker.criticPasses === 'number'
-                        ? `${attacker.criticPasses}/${attacker.criticCount ?? 10} checks`
-                        : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </span>
-                </div>
-
-                {attacker.supportingClaims && attacker.supportingClaims.length > 0 && (
-                  <div className="text-[11px] text-[var(--text-secondary)] leading-snug line-clamp-2">
-                    <span className="font-semibold text-[var(--accent)]">Key factor: </span>
-                    {sanitizePublicCopy(attacker.supportingClaims[0].claim)}
-                  </div>
-                )}
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
-
-      {/* 3. 2+ Shots on Target Attackers (added explicitly below!) */}
+      {/* 2. 2+ Shots on Target Attackers */}
       {!loading && showShotsSection && visibleShots.length > 0 && (
         <section aria-labelledby="section-shots-on-target" className="space-y-4">
           <div className="pitch-glass-card rounded-2xl px-4 py-3 flex flex-wrap items-baseline justify-between gap-2">
@@ -643,7 +486,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                 id="section-shots-on-target"
                 className="font-display font-bold text-lg sm:text-xl text-[var(--text-primary)]"
               >
-                03. 2+ Shots on Target
+                02. 2+ Shots on Target
               </h2>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5">
                 Strongest high-volume attacker per team projecting 2 or more shots on target
@@ -767,13 +610,12 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
       {/* Recent Settled Player Outcomes */}
       {!loading &&
         ((showCardsSection && settledCards.length > 0) ||
-          (showAttackersSection && settledScoreAssist.length > 0) ||
           (showShotsSection && settledShots.length > 0)) && (
           <section className="space-y-4 pt-2">
             <h2 className="font-display font-bold text-base text-[var(--text-primary)] px-1">
               Recent Settled Player Outcomes
             </h2>
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {settledCards.length > 0 && (
                 <div className="pitch-glass-card rounded-2xl p-3 space-y-1.5">
                   <div className="px-2 py-1 text-xs font-bold text-[var(--text-secondary)]">
@@ -808,46 +650,6 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                         style={statusTextStyle(card.settlementStatus)}
                       >
                         {card.settlementStatus}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {settledScoreAssist.length > 0 && (
-                <div className="pitch-glass-card rounded-2xl p-3 space-y-1.5">
-                  <div className="px-2 py-1 text-xs font-bold text-[var(--text-secondary)]">
-                    Score or Assist ({settledScoreAssist.length})
-                  </div>
-                  {settledScoreAssist.map((att) => (
-                    <button
-                      key={att.id}
-                      type="button"
-                      onClick={() => onSelectAttacker(att)}
-                      className="w-full text-left px-2.5 py-2 rounded-xl hover:bg-black/5 dark:hover:bg-white/[0.04] transition-colors flex items-center justify-between gap-2.5 cursor-pointer"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <PlayerAvatar
-                          playerName={att.playerName}
-                          playerTeam={att.playerTeam}
-                          photoUrl={att.playerPhotoUrl}
-                          crestUrl={resolvePlayerTeamCrest(att)}
-                          size="sm"
-                        />
-                        <div className="min-w-0">
-                          <div className="font-display font-bold text-xs text-[var(--text-primary)] truncate">
-                            {att.playerName}
-                          </div>
-                          <div className="text-[11px] text-[var(--text-muted)] truncate">
-                            {att.homeTeam} vs {att.awayTeam}
-                          </div>
-                        </div>
-                      </div>
-                      <span
-                        className="font-mono-num text-[11px] font-bold shrink-0"
-                        style={statusTextStyle(att.settlementStatus)}
-                      >
-                        {att.settlementStatus}
                       </span>
                     </button>
                   ))}

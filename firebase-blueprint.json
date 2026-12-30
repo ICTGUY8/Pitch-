@@ -218,7 +218,7 @@
     },
     "PublicAttackerPrediction": {
       "title": "PublicAttackerPrediction",
-      "description": "Verified key attacking player Score or Assist prediction record synced by the owner.",
+      "description": "Verified 2+ Shots on Target player prediction record synced by the owner.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
@@ -232,7 +232,7 @@
         "playerTeam": { "type": "string", "maxLength": 128 },
         "position": { "type": "string", "maxLength": 64 },
         "attackerRole": { "type": "string", "maxLength": 64 },
-        "marketType": { "type": "string", "enum": ["SCORE_OR_ASSIST", "SHOTS_ON_TARGET_2_PLUS"] },
+        "marketType": { "type": "string", "enum": ["SHOTS_ON_TARGET_2_PLUS"] },
         "playerPhotoUrl": { "type": "string", "maxLength": 512 },
         "apiPlayerId": { "type": "number" },
         "shotsOnTargetAvg": { "type": "number" },
@@ -264,7 +264,7 @@
         },
         "settledOutcomeType": {
           "type": "string",
-          "enum": ["GOAL", "ASSIST", "GOAL_AND_ASSIST", "TWO_PLUS_SOT", "NONE"]
+          "enum": ["TWO_PLUS_SOT", "NONE"]
         },
         "publishedBeforeKickoff": { "type": "boolean" },
         "publishedAtIso": { "type": "string", "maxLength": 64 },
@@ -461,7 +461,7 @@
     },
     "/public_attacker_predictions/{attackerId}": {
       "schema": { "$ref": "#/entities/PublicAttackerPrediction" },
-      "description": "Public verified key attacking player Score or Assist predictions."
+      "description": "Public verified 2+ Shots on Target player predictions."
     },
     "/public_combinations/{combinationId}": {
       "schema": { "$ref": "#/entities/PublicCombination" },

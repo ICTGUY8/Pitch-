@@ -243,13 +243,12 @@ const ALL_POST_MORTEM_MARKETS: PostMortemMarket[] = [
   'OVER_2_5',
   'BTTS_YES',
   'PLAYER_CARD',
-  'SCORE_OR_ASSIST',
   'SHOTS_ON_TARGET_2_PLUS',
 ];
 
 /**
- * Deduplicates and compacts Post-Mortem lessons evenly across all 5 markets so high-volume
- * match markets can never crowd out Player Cards, Score/Assist, or 2+ Shots on Target lessons.
+ * Deduplicates and compacts Post-Mortem lessons evenly across all 4 active markets so high-volume
+ * match markets can never crowd out Player Cards or 2+ Shots on Target lessons.
  */
 export function compactPostMortemLessonsBalanced(
   incoming: PostMortemLesson[],

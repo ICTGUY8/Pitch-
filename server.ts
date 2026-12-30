@@ -99,6 +99,7 @@ import {
   detectFotMobChallenge,
   mapFotMobPositionId,
   parseFotMobLeagueSsr,
+  parseFotMobMatchHeatmaps,
   parseFotMobMatchSsr,
   resolveFotMobLeagueEntry,
 } from './src/engine/fotmobParser.ts';
@@ -108,11 +109,13 @@ import {
   mergeMatchIntelligenceBundle,
 } from './src/engine/intelligenceHub.ts';
 import {
+  type LineupAttemptState,
   computeAuthBackoffCooldownMs,
   detectMissedSlateAlert,
   findStaleScheduledFixtures,
   isProviderAuthFailureStatus,
   mergeRunMetadata,
+  shouldRetryLineupFixture,
   shouldRunPlayerMarketsBackfill,
 } from './src/engine/pipelineReliability.ts';
 import {
@@ -206,12 +209,18 @@ import {
   summarizeApiAnythingOutput,
 } from './src/engine/apiAnythingAdapter.ts';
 import {
+  PUBLIC_ACCOUNTING_START_DATE,
   buildGroundedCardExplanation,
+  computeGroundedBookingProbability,
+  getYellowCardRoleTier,
+  hasStrictCardDisciplinaryEvidence,
   isAllowedKickoffTimeUtc3,
+  isAllowedYellowCardCompetition,
   isDisallowedCardPosition,
   isEligiblePendingCardPosition,
   isGenericCardExplanation,
   isMajorCardLeague,
+  isStrictCardContenderPosition,
   mergePlayerPosition,
 } from './src/engine/dailyWindowAndCardRules.ts';
 import {
@@ -244,18 +253,17 @@ import {
 } from './src/engine/persistenceHelpers.ts';
 import {
   evaluatePerformance,
+  filterPublicAccountingRecords,
   settleCombination,
   settlePrediction,
 } from './src/engine/performanceEvaluator.ts';
 import {
   buildMatchParticipants,
-  classifyAttackerEventOutcome,
   classifyCardEventOutcome,
   classifyShotsOnTargetOutcome,
   ConfirmedStarterEntry,
   didPlayerAppearInMatch,
   extractApiPlayerPhotoUrl,
-  isKeyAttackingCandidate,
   isKeyShotTargetCandidate,
   matchPlayerIdentity,
   normalizePlayerToken,
@@ -274,6 +282,7 @@ import {
   repairNonChatAssignments,
 } from './src/engine/agentFleet.ts';
 import {
+  scoreCardContender,
   selectStrongestCardTabContenders,
 } from './src/engine/cardContenderScreener.ts';
 import {
@@ -402,8 +411,6 @@ function buildDefaultPostMortemState(): PostMortemState {
     bttsLossWarnings: [],
     cardsWinSignals: [],
     cardsLossWarnings: [],
-    attackerWinSignals: [],
-    attackerLossWarnings: [],
     shotsWinSignals: [],
     shotsLossWarnings: [],
     lessons: [],
@@ -1164,7 +1171,6 @@ function loadState(secrets: ServerSecrets): ServerState {
         mergedSettings.over25Threshold = Math.min(0.58, Math.max(0.5, mergedSettings.over25Threshold));
         mergedSettings.bttsThreshold = Math.min(0.58, Math.max(0.5, mergedSettings.bttsThreshold));
         mergedSettings.cardsThreshold = Math.min(0.6, Math.max(0.48, mergedSettings.cardsThreshold ?? 0.52));
-        mergedSettings.attackerThreshold = Math.min(0.58, Math.max(0.46, mergedSettings.attackerThreshold ?? 0.5));
         mergedSettings.shotsThreshold = Math.min(0.58, Math.max(0.45, mergedSettings.shotsThreshold ?? 0.48));
       }
 
@@ -1205,10 +1211,12 @@ function loadState(secrets: ServerSecrets): ServerState {
         ...(Array.isArray(raw?.cardPredictions) ? raw.cardPredictions : []),
         ...(Array.isArray(ledger?.cardPredictions) ? ledger.cardPredictions : []),
       ]);
-      const rawAttackerPreds = prioritizePlayerPicksUnlimitedSettled([
-        ...(Array.isArray(raw?.attackerPredictions) ? raw.attackerPredictions : []),
-        ...(Array.isArray(ledger?.attackerPredictions) ? ledger.attackerPredictions : []),
-      ]);
+      const rawAttackerPreds = prioritizePlayerPicksUnlimitedSettled(
+        [
+          ...(Array.isArray(raw?.attackerPredictions) ? raw.attackerPredictions : []),
+          ...(Array.isArray(ledger?.attackerPredictions) ? ledger.attackerPredictions : []),
+        ].filter((a) => a?.marketType === 'SHOTS_ON_TARGET_2_PLUS')
+      );
       const referencedFixtureIds = new Set<string>([
         ...cleanedPredictions.map((p) => p.fixtureId),
         ...rawCardPreds.map((c) => c.fixtureId),
@@ -1469,7 +1477,9 @@ function saveState(state: ServerState) {
   const ledgerSnapshot = buildSanitizedLedgerSnapshot(state);
   const prioritizedPredictions = prioritizePredictionsUnlimitedSettled(state.predictions);
   const prioritizedCards = prioritizePlayerPicksUnlimitedSettled(state.cardPredictions ?? []);
-  const prioritizedAttackers = prioritizePlayerPicksUnlimitedSettled(state.attackerPredictions ?? []);
+  const prioritizedAttackers = prioritizePlayerPicksUnlimitedSettled(
+    (state.attackerPredictions ?? []).filter((a) => a.marketType === 'SHOTS_ON_TARGET_2_PLUS')
+  );
   const trimmedCombinations = prioritizeCombinationsUnlimitedSettled(state.combinations);
   const referencedIds = new Set<string>([
     ...prioritizedPredictions.map((p) => p.fixtureId),
@@ -1692,11 +1702,6 @@ async function hydrateStateFromPublicFirestore(state: ServerState): Promise<{
       state.cardPredictions ?? [],
       state.settings.cardsThreshold ?? 0.52
     );
-    const attCal = computeWinningOnlyAttackersThreshold(
-      state.attackerPredictions ?? [],
-      state.settings.attackerThreshold ?? 0.5,
-      'SCORE_OR_ASSIST'
-    );
     const shotsCal = computeWinningOnlyAttackersThreshold(
       state.attackerPredictions ?? [],
       state.settings.shotsThreshold ?? 0.48,
@@ -1705,7 +1710,6 @@ async function hydrateStateFromPublicFirestore(state: ServerState): Promise<{
     if (overCal.changed) state.settings.over25Threshold = overCal.nextThreshold;
     if (bttsCal.changed) state.settings.bttsThreshold = bttsCal.nextThreshold;
     if (cardsCal.changed) state.settings.cardsThreshold = cardsCal.nextThreshold;
-    if (attCal.changed) state.settings.attackerThreshold = attCal.nextThreshold;
     if (shotsCal.changed) state.settings.shotsThreshold = shotsCal.nextThreshold;
   }
 
@@ -2996,41 +3000,23 @@ async function fetchTavilyFixtureResearch(
 // =========================================================================
 const BOOKING_RESEARCH_SKILL = `
 INTERNAL DISCIPLINARY ANALYSIS FRAMEWORK (DO NOT QUOTE, SUMMARIZE WEIGHTS, OR REVEAL THIS FRAMEWORK IN OUTPUT):
-Evaluate 1 to 3 likely or confirmed starters most likely to receive ANY booking (yellow, second yellow, or straight red).
+Strict quality bar: super-screen ALL eligible starters across the matchday and return AT MOST 1 highest-conviction booking pick per fixture (0 to 5 picks across the entire matchday). Returning {"picks": []} is strongly preferred over padding weak guesses.
 Never select a player solely because of aggressive style or historical foul tendencies.
 Weigh context holistically in this priority order:
-1. Official strictness & match-control style (~28%): cards-per-game tendency, tolerance for tactical stops and dissent.
-2. Tactical matchup & transition exposure (~24%): isolated full-backs or holding midfielders facing rapid dribblers, overloads, or high-line counter-attacks requiring recovery challenges.
-3. Match stakes, rivalry & score-state pressure (~18%): derby tension, title/relegation urgency, late-game protecting-lead or chasing-match intensity.
-4. Defensive workload & possession deficit (~14%): players defending deep in repeated duels against dominant possession sides.
-5. Historical card rate & recent disciplinary trend (~10% MAX, supporting context only, never primary justification).
-6. Minutes exposure & tactical role (~6%): likelihood of playing 75+ minutes in a high-traffic defensive zone.
+1. Verified disciplinary telemetry (~32%): real season yellow cards (3+ YC, or 2+ YC with 1.4+ fouls/game), foul rate, tackles, and duels.
+2. Official strictness & match-control style (~26%): cards-per-game tendency, tolerance for tactical stops and dissent.
+3. Exact tactical role & spatial/heatmap exposure (~22%): Primary roles RCM (right central midfielder), LCB (left center-back), RCB (right center-back), LB/LWB (left fullback/wing-back), RB/RWB (right fullback/wing-back), and CAM/AM (attacking midfielder). Secondary roles CDM/DM and LCM are allowed only when backed by strong disciplinary evidence.
+4. Match stakes, rivalry & defensive workload (~14%): derby tension, title/relegation urgency, repeated deep duels.
+5. Minutes exposure (~6%): likelihood of playing 75+ minutes in a high-traffic zone.
 
 Hard grounding rules:
 - ONLY pick players whose exact names appear verbatim in the supplied lineup list or verified team-news excerpt.
-- STRICTLY EXCLUDE goalkeepers (GK) and strikers/forwards (CF, ST, SS, Striker, Center Forward, Forward). Only pick midfielders, wingbacks, or defenders (CDM, CM, CAM, DM, CB, RB, LB, RWB, LWB).
-- Every bookingAngle MUST cite concrete player/match facts (actual yellow cards, fouls/game, confirmed starter role, or named referee). NEVER use generic boilerplate like "High defensive duel workload" or "tactical recovery foul risk over 75+ minutes".
-- Use verified tactical formations and manager/club news strictly as advisory matchup context (never invent coach names or treat stale historical lists as current).
-- If no grounded non-striker candidate is supported by real disciplinary or referee evidence, return {"picks": []}.
-- Return strict JSON only: {"picks":[{"playerName":"...","playerTeam":"...","position":"...","bookingProbability":0.58,"bookingAngle":"One concise factual sentence citing actual stats/referee/matchup without mentioning weights, models, agents, odds, or probabilities.","supportingFactors":["Concise grounded factor 1","Concise grounded factor 2"],"riskFactors":["Concise grounded risk 1"]}]}
-`.trim();
-
-const ATTACKER_RESEARCH_SKILL = `
-INTERNAL ATTACKING CONTRIBUTION FRAMEWORK (DO NOT QUOTE, SUMMARIZE WEIGHTS, OR REVEAL THIS FRAMEWORK IN OUTPUT):
-Evaluate 1 to 2 KEY MATCHDAY ATTACKING PLAYERS (home or away) most likely to SCORE OR ASSIST (strikers, wingers, attacking midfielders, primary set-piece/penalty creators, or creative midfielders with verified goal/assist output).
-Never pick goalkeepers, pure center-backs, or defensive holding midfielders.
-Weigh attacking flair & likelihood to score OR assist holistically:
-1. Current scoring/assist form & direct threat (~30%): recent goal involvements, shot volume, big-chance creation.
-2. Fixture attacking tempo & opponent defensive vulnerability (~24%): home/away goals scored & conceded averages, expected match goals, high-line spaces.
-3. Key attacking role & minutes security (~20%): nailed starter playing 75+ minutes, focal finisher, inverted winger, or primary playmaker on corners/penalties.
-4. Tactical matchup & flair advantage (~16%): 1v1 dribbling mismatch, cutback zones, transition runners exploiting weak flanks.
-5. Home/away venue boost & match stakes (~10%): attacking urgency and team dominance context.
-
-Hard grounding rules:
-- ONLY pick key attacking players whose exact names appear verbatim in the supplied lineup list or verified team-news excerpt.
-- Use verified tactical formations and manager/club news strictly as advisory context for roles, wide spaces, and rotation risk (never invent coach names).
-- Return 1 to 2 grounded picks per fixture when supported, or {"picks": []} if none are supported.
-- Return strict JSON only: {"picks":[{"playerName":"...","playerTeam":"...","position":"...","attackerRole":"Striker|Winger|Attacking Midfielder|Playmaker","goalAssistProbability":0.61,"recentFormSummary":"Short grounded note on recent attacking form/role","flairAngle":"One concise natural sentence explaining how this key attacker can score or assist in this match without mentioning weights, models, agents, odds, or probabilities.","supportingFactors":["Concise grounded attacking factor 1","Concise grounded attacking factor 2"],"riskFactors":["Concise grounded risk 1"]}]}
+- STRICTLY ALLOW ONLY Primary roles (RCM, LCB, RCB, LB, RB, LWB, RWB, CAM, AM) or Secondary roles (CDM, DM, LCM).
+- STRICTLY EXCLUDE goalkeepers (GK), forwards/strikers (ST/CF/SS/FW), wingers (RW/LW/RM/LM), and generic/unsided labels ("Midfielder", "Defender", "CB", "CM", "Starter", "Unknown").
+- Every candidate MUST carry concrete real disciplinary telemetry (yellow cards &/or fouls/game). Never cite fabricated probabilities or boilerplate like "High defensive duel workload".
+- Use verified tactical formations, heatmap zones, and manager/club news strictly as advisory matchup context (never invent coach names).
+- If no candidate meets this strict bar, return {"picks": []}.
+- Return strict JSON only: {"picks":[{"playerName":"...","playerTeam":"...","position":"RCM|LCB|RCB|LB|RB|LWB|RWB|CAM|AM|CDM|DM|LCM","bookingAngle":"One concise factual sentence citing actual stats/role/zone/referee without mentioning weights, models, agents, odds, or probabilities.","supportingFactors":["Concise grounded factor 1","Concise grounded factor 2"],"riskFactors":["Concise grounded risk 1"]}]}
 `.trim();
 
 const SHOTS_RESEARCH_SKILL = `
@@ -3074,6 +3060,10 @@ interface VerifiedPlayerEntry {
   shotsTotalAvg?: number | null;
   yellowCardsSeason?: number | null;
   foulsAvg?: number | null;
+  tacklesAvg?: number | null;
+  duelsWonAvg?: number | null;
+  heatmapZoneLabel?: string | null;
+  tacticalZoneSummary?: string | null;
 }
 
 interface VerifiedFixturePlayerContext {
@@ -3585,6 +3575,10 @@ async function fetchVerifiedFixturePlayerContext(
       existing.shotsTotalAvg = entry.shotsTotalAvg ?? existing.shotsTotalAvg ?? null;
       existing.yellowCardsSeason = entry.yellowCardsSeason ?? existing.yellowCardsSeason ?? null;
       existing.foulsAvg = entry.foulsAvg ?? existing.foulsAvg ?? null;
+      existing.tacklesAvg = entry.tacklesAvg ?? existing.tacklesAvg ?? null;
+      existing.duelsWonAvg = entry.duelsWonAvg ?? existing.duelsWonAvg ?? null;
+      if (!existing.heatmapZoneLabel && entry.heatmapZoneLabel) existing.heatmapZoneLabel = entry.heatmapZoneLabel;
+      if (!existing.tacticalZoneSummary && entry.tacticalZoneSummary) existing.tacticalZoneSummary = entry.tacticalZoneSummary;
       return;
     }
     players.push(entry);
@@ -3910,22 +3904,39 @@ async function fetchVerifiedFixturePlayerContext(
       if (fmACrest) cacheTeamCrest(state, fixture.awayTeam, fmACrest);
 
       if (fmMatch.homeStarters.length > 0 || fmMatch.awayStarters.length > 0) {
-        const addFmStarters = (list: typeof fmMatch.homeStarters, teamName: string) => {
+        const heatmapZones = await fetchFotMobMatchHeatmapsCached(fmMatchId, todayUtc3ForPlayer);
+        const addFmStarters = (
+          list: typeof fmMatch.homeStarters,
+          teamName: string,
+          formation: string | null | undefined
+        ) => {
           for (const sp of list) {
             const pPhoto = buildFotMobPlayerPhotoUrl(sp.id);
             if (pPhoto) cachePlayerPhoto(state, sp.name, teamName, pPhoto);
+            const exactRole = sp.tacticalSlot || mapFotMobPositionId(sp.positionId);
+            const zoneLabel = sp.id != null ? heatmapZones.get(sp.id) ?? null : null;
+            const zoneSummary = zoneLabel
+              ? `${exactRole} (${zoneLabel})`
+              : formation
+                ? `${exactRole} in ${formation}`
+                : exactRole;
+            const rowStats = sp.id != null ? fmMatch.playerRows.find((r) => r.playerId === sp.id) : undefined;
             upsertCandidatePlayer({
               name: sp.name,
               team: teamName,
-              position: mapFotMobPositionId(sp.positionId),
+              position: exactRole,
               photoUrl: pPhoto || getCachedPlayerPhoto(state, sp.name, teamName),
               lineupStatus: 'CONFIRMED',
               dataBasis: 'FotMob Official XI',
+              tacklesAvg: rowStats?.tacklesSucceeded ?? null,
+              duelsWonAvg: rowStats?.duelsWon ?? null,
+              heatmapZoneLabel: zoneLabel,
+              tacticalZoneSummary: zoneSummary,
             });
           }
         };
-        addFmStarters(fmMatch.homeStarters, fixture.homeTeam);
-        addFmStarters(fmMatch.awayStarters, fixture.awayTeam);
+        addFmStarters(fmMatch.homeStarters, fixture.homeTeam, fmMatch.homeFormation);
+        addFmStarters(fmMatch.awayStarters, fixture.awayTeam, fmMatch.awayFormation);
         if (fmMatch.homeStarters.length >= 10 && fmMatch.awayStarters.length >= 10) {
           overallStatus = 'CONFIRMED';
           primaryBasis = 'FotMob Official XI';
@@ -4191,7 +4202,9 @@ function selectPlayerPipelineFixtures(
   const todayUtc3 = getTodayDateUtc3(nowMs);
   // Strict law: Cards tab analysis (To Be Carded, Score/Assist, 2+ SoT) runs ONLY on major leagues/competitions
   const eligibleFixtures = fixtures.filter(
-    (f) => isAllowedKickoffTimeUtc3(f.kickoffIso, todayUtc3) && isMajorCardLeague(f.competition)
+    (f) =>
+      isAllowedKickoffTimeUtc3(f.kickoffIso, todayUtc3) &&
+      (isAllowedYellowCardCompetition(f.competition) || isMajorCardLeague(f.competition))
   );
   const shortlistedIds = new Set(
     predictions
@@ -4200,7 +4213,7 @@ function selectPlayerPipelineFixtures(
           p.verificationStatus === 'VERIFIED' &&
           p.settlementStatus === 'PENDING' &&
           isAllowedKickoffTimeUtc3(p.kickoffIso, todayUtc3) &&
-          isMajorCardLeague(p.competition)
+          (isAllowedYellowCardCompetition(p.competition) || isMajorCardLeague(p.competition))
       )
       .map((p) => p.fixtureId)
   );
@@ -4246,8 +4259,7 @@ async function runPlayerMarketsPipeline(
     };
   }
 
-  const cardsThreshold = Math.min(0.75, Math.max(0.45, state.settings.cardsThreshold ?? 0.52));
-  const attackerThreshold = Math.min(0.78, Math.max(0.44, state.settings.attackerThreshold ?? 0.5));
+  const cardsThreshold = Math.min(0.75, Math.max(0.42, state.settings.cardsThreshold ?? 0.45));
   const shotsThreshold = Math.min(0.75, Math.max(0.42, state.settings.shotsThreshold ?? 0.48));
   const pmState = state.postMortem ?? buildDefaultPostMortemState();
 
@@ -4256,13 +4268,6 @@ async function runPlayerMarketsPipeline(
   const cardLessonHint =
     cardWinLessons.length > 0 || cardLossLessons.length > 0
       ? `\nApply prior booking lessons, repeat wins: ${cardWinLessons.slice(0, 2).join('; ') || 'none'}. Avoid traps: ${cardLossLessons.slice(0, 2).join('; ') || 'none'}.`
-      : '';
-
-  const attWinLessons = pmState.attackerWinSignals ?? [];
-  const attLossLessons = pmState.attackerLossWarnings ?? [];
-  const attLessonHint =
-    attWinLessons.length > 0 || attLossLessons.length > 0
-      ? `\nApply prior attacking lessons, repeat wins: ${attWinLessons.slice(0, 2).join('; ') || 'none'}. Avoid traps: ${attLossLessons.slice(0, 2).join('; ') || 'none'}.`
       : '';
 
   const shotsWinLessons = pmState.shotsWinSignals ?? [];
@@ -4361,14 +4366,6 @@ async function runPlayerMarketsPipeline(
         c.settlementStatus === 'PENDING' &&
         c.lineupStatus === 'CONFIRMED'
     ).length;
-    const activeConfirmedScoreAssist = Array.from(existingAttackersById.values()).filter(
-      (a) =>
-        a.fixtureId === fx.id &&
-        a.marketType !== 'SHOTS_ON_TARGET_2_PLUS' &&
-        a.verificationStatus === 'VERIFIED' &&
-        a.settlementStatus === 'PENDING' &&
-        a.lineupStatus === 'CONFIRMED'
-    ).length;
     const activeConfirmedShots = Array.from(existingAttackersById.values()).filter(
       (a) =>
         a.fixtureId === fx.id &&
@@ -4378,14 +4375,13 @@ async function runPlayerMarketsPipeline(
         a.lineupStatus === 'CONFIRMED'
     ).length;
 
-    const cardLeagueEligible = isMajorCardLeague(fx.competition);
-    if (!cardLeagueEligible) return;
+    const shotsLeagueEligible = isMajorCardLeague(fx.competition);
+    const cardLeagueEligible = isAllowedYellowCardCompetition(fx.competition);
+    if (!shotsLeagueEligible && !cardLeagueEligible) return;
     const needMoreCards =
-      cardLeagueEligible && (context.overallStatus === 'CONFIRMED' ? activeConfirmedCards < 3 : true);
-    const needMoreScoreAssist =
-      cardLeagueEligible && (context.overallStatus === 'CONFIRMED' ? activeConfirmedScoreAssist < 2 : true);
+      cardLeagueEligible && (context.overallStatus === 'CONFIRMED' ? activeConfirmedCards < 1 : true);
     const needMoreShots =
-      cardLeagueEligible && (context.overallStatus === 'CONFIRMED' ? activeConfirmedShots < 2 : true);
+      shotsLeagueEligible && (context.overallStatus === 'CONFIRMED' ? activeConfirmedShots < 2 : true);
 
     const lineupText =
       context.players.length > 0
@@ -4454,22 +4450,57 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
         }
       }
 
-      // Deterministic telemetry supplement strictly from verified Defenders/Midfielders with REAL disciplinary stats
-      if (rawCardPicks.length < 3 && context.players.length > 0) {
+      // Strict telemetry supplement: Primary (RCM, LCB, RCB, LB, RB, CAM/AM) & Secondary (CDM/DM, LCM) ONLY with real disciplinary stats
+      if (rawCardPicks.length < 2 && context.players.length > 0) {
         const cardPool = [...context.players]
-          .filter((p) => isEligiblePendingCardPosition(p.position))
+          .filter(
+            (p) =>
+              isStrictCardContenderPosition(p.position) &&
+              hasStrictCardDisciplinaryEvidence({
+                yellowCardsSeason: p.yellowCardsSeason,
+                foulsAvg: p.foulsAvg,
+                refereeName: context.refereeName,
+              })
+          )
           .sort((a, b) => {
-            const scorePos = (pos: string) =>
-              /midfield|\b(cdm|dm|cm|cam|mf)\b/i.test(pos) ? 3 : /defen|\b(cb|rb|lb|rwb|lwb|df)\b/i.test(pos) ? 2 : 1;
-            const aScore = scorePos(a.position) * 10 + (a.yellowCardsSeason ?? 0) * 2 + (a.foulsAvg ?? 0) * 3;
-            const bScore = scorePos(b.position) * 10 + (b.yellowCardsSeason ?? 0) * 2 + (b.foulsAvg ?? 0) * 3;
+            const roleWeight = (pos: string) => {
+              const tier = getYellowCardRoleTier(pos);
+              if (tier === 'PRIMARY') {
+                const u = pos.toUpperCase();
+                if (/\b(RCM|LB|RB|LWB|RWB)\b/.test(u)) return 6;
+                if (/\b(LCB|RCB)\b/.test(u)) return 5;
+                return 4.5; // CAM / AM
+              }
+              return tier === 'SECONDARY' ? 3 : 0; // CDM/DM/LCM
+            };
+            const aScore =
+              roleWeight(a.position) * 3 +
+              (a.yellowCardsSeason ?? 0) * 2.5 +
+              (a.foulsAvg ?? 0) * 4 +
+              (a.tacklesAvg ?? 0) * 1.2 +
+              (a.heatmapZoneLabel ? 1.5 : 0);
+            const bScore =
+              roleWeight(b.position) * 3 +
+              (b.yellowCardsSeason ?? 0) * 2.5 +
+              (b.foulsAvg ?? 0) * 4 +
+              (b.tacklesAvg ?? 0) * 1.2 +
+              (b.heatmapZoneLabel ? 1.5 : 0);
             return bScore - aScore;
           });
         for (const cand of cardPool) {
-          if (rawCardPicks.length >= 3) break;
+          if (rawCardPicks.length >= 2) break;
           if (rawCardPicks.some((rp) => rp.playerName && matchPlayerIdentity(cand.name, cand.team, rp.playerName, rp.playerTeam))) {
             continue;
           }
+          const groundedProb = computeGroundedBookingProbability({
+            position: cand.position,
+            yellowCardsSeason: cand.yellowCardsSeason,
+            foulsAvg: cand.foulsAvg,
+            tacklesAvg: cand.tacklesAvg,
+            confirmedStarter: cand.lineupStatus === 'CONFIRMED',
+            refereeName: context.refereeName,
+          });
+          if (groundedProb == null) continue;
           const opponent = cand.team === fx.homeTeam ? fx.awayTeam : fx.homeTeam;
           const groundedAngle = buildGroundedCardExplanation({
             playerName: cand.name,
@@ -4483,7 +4514,6 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
             foulsAvg: cand.foulsAvg,
             refereeName: context.refereeName,
           });
-          // Strict real-data rule: skip candidate rather than fabricating generic boilerplate
           if (!groundedAngle) continue;
 
           const factors: string[] = [];
@@ -4496,18 +4526,12 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
           if (context.refereeName) {
             factors.push(`Assigned match official: ${context.refereeName}.`);
           }
-          if (factors.length === 0) {
-            factors.push(`${cand.lineupStatus === 'CONFIRMED' ? 'Confirmed' : 'Projected'} ${cand.position.toLowerCase()} starter via ${cand.dataBasis}.`);
-          }
 
           rawCardPicks.push({
             playerName: cand.name,
             playerTeam: cand.team,
             position: cand.position,
-            bookingProbability: Math.max(
-              cardsThreshold + 0.02,
-              cand.lineupStatus === 'CONFIRMED' ? 0.57 : 0.54
-            ),
+            bookingProbability: groundedProb,
             bookingAngle: groundedAngle,
             supportingFactors: factors.slice(0, 3),
             riskFactors: [
@@ -4519,7 +4543,7 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
         }
       }
 
-      for (const pick of rawCardPicks.slice(0, 3)) {
+      for (const pick of rawCardPicks.slice(0, 2)) {
         const playerName = String(pick?.playerName || '').trim().slice(0, 80);
         const rawTeam = String(pick?.playerTeam || '').trim().slice(0, 80);
         const position = String(pick?.position || '').trim().slice(0, 40);
@@ -4543,7 +4567,16 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
         const finalPos = lineupMatch
           ? mergePlayerPosition(lineupMatch.position, position)
           : position;
-        if (!isEligiblePendingCardPosition(finalPos)) continue;
+        if (!isStrictCardContenderPosition(finalPos)) continue;
+        if (
+          !hasStrictCardDisciplinaryEvidence({
+            yellowCardsSeason: lineupMatch?.yellowCardsSeason,
+            foulsAvg: lineupMatch?.foulsAvg,
+            refereeName: context.refereeName,
+          })
+        ) {
+          continue;
+        }
         const lineupStatus: PlayerLineupStatus =
           lineupMatch?.lineupStatus === 'CONFIRMED' ? 'CONFIRMED' : 'PROJECTED';
         const opponent = finalTeam === fx.homeTeam ? fx.awayTeam : fx.homeTeam;
@@ -4569,15 +4602,16 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
         const existing = existingCardsById.get(id);
         if (existing && existing.settlementStatus !== 'PENDING') continue;
 
-        const rawProb =
-          typeof pick?.bookingProbability === 'number' && Number.isFinite(pick.bookingProbability)
-            ? pick.bookingProbability
-            : lineupStatus === 'CONFIRMED' && context.refereeName
-              ? 0.59
-              : lineupStatus === 'CONFIRMED' || context.refereeName
-                ? 0.56
-                : 0.53;
-        const bookingProbability = Number(Math.min(0.84, Math.max(0.4, rawProb)).toFixed(4));
+        const bookingProbability = computeGroundedBookingProbability({
+          position: finalPos,
+          yellowCardsSeason: lineupMatch?.yellowCardsSeason,
+          foulsAvg: lineupMatch?.foulsAvg,
+          tacklesAvg: lineupMatch?.tacklesAvg,
+          confirmedStarter: lineupStatus === 'CONFIRMED',
+          refereeName: context.refereeName,
+        });
+        if (bookingProbability == null) continue;
+        const resolvedRoleTier = getYellowCardRoleTier(finalPos) ?? undefined;
 
         const supportingClaims: SourcedClaim[] = [
           {
@@ -4729,10 +4763,22 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
           });
         }
         const liveVeto = liveCriticCalls >= 2 && liveCriticConcerns >= 2;
-        const meetsMinCritics = criticPasses >= 6 && !liveVeto;
+        const meetsMinCritics = criticPasses >= 7 && !liveVeto;
+        const effectiveCardFloor = Math.min(cardsThreshold, 0.44);
         const meetsThreshold =
-          !cardRiskGate.hardBlocked && cardRiskGate.effectiveProbability >= cardsThreshold;
-        const isVerified = Boolean((lineupMatch || verifiedInSnippet) && !isAggressionOnly && meetsMinCritics && meetsThreshold);
+          !cardRiskGate.hardBlocked && cardRiskGate.effectiveProbability >= effectiveCardFloor;
+        const isVerified = Boolean(
+          (lineupMatch || verifiedInSnippet) &&
+            isStrictCardContenderPosition(finalPos) &&
+            hasStrictCardDisciplinaryEvidence({
+              yellowCardsSeason: lineupMatch?.yellowCardsSeason,
+              foulsAvg: lineupMatch?.foulsAvg,
+              refereeName: context.refereeName,
+            }) &&
+            !isAggressionOnly &&
+            meetsMinCritics &&
+            meetsThreshold
+        );
 
         if (isVerified) cardVerifiedCount++;
         else cardRejectedCount++;
@@ -4767,6 +4813,7 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
           playerName: finalName,
           playerTeam: finalTeam,
           position: finalPos,
+          roleTier: resolvedRoleTier,
           playerPhotoUrl:
             lineupMatch?.photoUrl ||
             extractApiPlayerPhotoUrl({ id: lineupMatch?.apiPlayerId }) ||
@@ -4775,6 +4822,10 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
           apiPlayerId: lineupMatch?.apiPlayerId ?? existing?.apiPlayerId ?? null,
           foulsAvg: lineupMatch?.foulsAvg ?? existing?.foulsAvg ?? null,
           yellowCardsSeason: lineupMatch?.yellowCardsSeason ?? existing?.yellowCardsSeason ?? null,
+          tacklesAvg: lineupMatch?.tacklesAvg ?? existing?.tacklesAvg ?? null,
+          duelsWonAvg: lineupMatch?.duelsWonAvg ?? existing?.duelsWonAvg ?? null,
+          tacticalZoneSummary: lineupMatch?.tacticalZoneSummary ?? existing?.tacticalZoneSummary ?? null,
+          heatmapZoneLabel: lineupMatch?.heatmapZoneLabel ?? existing?.heatmapZoneLabel ?? null,
           confirmedStarter: lineupStatus === 'CONFIRMED',
           lineupStatus,
           dataBasis,
@@ -4814,370 +4865,7 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
       }
     }
 
-    // ---------------- B) KEY ATTACKERS: SCORE OR ASSIST (target 1-2/match) ----------------
-    if (needMoreScoreAssist) {
-      const attackerDraftPrompt = `${ATTACKER_RESEARCH_SKILL}
-
-MATCH: ${fx.homeTeam} vs ${fx.awayTeam} (${fx.competition})
-LINEUP STATUS: ${context.overallStatus} (${context.primaryBasis})
-HOME FORM: ${fx.homeForm || 'N/A'} | AWAY FORM: ${fx.awayForm || 'N/A'}
-HOME AVG GOALS SCORED/CONCEDED: ${fx.homeAvgGoalsScored.toFixed(2)} / ${fx.homeAvgGoalsConceded.toFixed(2)}
-AWAY AVG GOALS SCORED/CONCEDED: ${fx.awayAvgGoalsScored.toFixed(2)} / ${fx.awayAvgGoalsConceded.toFixed(2)}
-VERIFIED / COMMON LINEUP:
-${lineupText}
-${context.snippet ? `\nVERIFIED TEAM-NEWS EXCERPT:\n${context.snippet}` : ''}${playerTacticalBrief}${attLessonHint}
-
-Return 1 to 2 grounded KEY ATTACKING PLAYERS (home or away) most likely to SCORE OR ASSIST in JSON format.`;
-
-      const attAiRes = allowLiveLlmForFx
-        ? await runAgentWithFallback(researcher, attackerDraftPrompt, state, secrets)
-        : { text: '', modelUsed: 'Deterministic Telemetry', usedFallback: true };
-      const attJsonStr = extractFirstJsonObject(attAiRes.text || '');
-      let rawAttPicks: Array<{
-        playerName?: string;
-        playerTeam?: string;
-        position?: string;
-        attackerRole?: string;
-        goalAssistProbability?: number;
-        recentFormSummary?: string;
-        flairAngle?: string;
-        supportingFactors?: string[];
-        riskFactors?: string[];
-      }> = [];
-      if (attJsonStr) {
-        try {
-          const parsed = JSON.parse(attJsonStr);
-          if (Array.isArray(parsed?.picks)) rawAttPicks = parsed.picks.slice(0, 2);
-        } catch {
-          // ignore malformed AI JSON
-        }
-      }
-
-      if (rawAttPicks.length < 2 && context.players.length > 0) {
-        const attPool = [...context.players]
-          .filter((p) =>
-            isKeyAttackingCandidate({
-              position: p.position,
-              goals: p.goals,
-              assists: p.assists,
-              shotsOnTargetAvg: p.shotsOnTargetAvg ?? undefined,
-            })
-          )
-          .sort((a, b) => {
-            const gaA = (a.goals ?? 0) * 2 + (a.assists ?? 0) * 1.5 + (/forward/i.test(a.position) ? 3 : 0);
-            const gaB = (b.goals ?? 0) * 2 + (b.assists ?? 0) * 1.5 + (/forward/i.test(b.position) ? 3 : 0);
-            return gaB - gaA;
-          });
-        for (const cand of attPool) {
-          if (rawAttPicks.length >= 2) break;
-          if (rawAttPicks.some((rp) => rp.playerName && matchPlayerIdentity(cand.name, cand.team, rp.playerName, rp.playerTeam))) {
-            continue;
-          }
-          const gaCount = (cand.goals ?? 0) + (cand.assists ?? 0);
-          rawAttPicks.push({
-            playerName: cand.name,
-            playerTeam: cand.team,
-            position: cand.position,
-            attackerRole: /forward/i.test(cand.position) ? 'Forward' : 'Attacking Midfielder',
-            goalAssistProbability: Math.max(
-              attackerThreshold + 0.03,
-              gaCount >= 5 ? 0.62 : 0.56
-            ),
-            recentFormSummary:
-              gaCount > 0
-                ? `${cand.goals ?? 0}G ${cand.assists ?? 0}A across league play (${cand.dataBasis})`
-                : `Focal ${cand.position.toLowerCase()} starter via ${cand.dataBasis}`,
-            flairAngle: `${cand.name} anchors ${cand.team}'s final-third threat against ${cand.team === fx.homeTeam ? fx.awayTeam : fx.homeTeam} in a fixture projecting ${(fx.homeAvgGoalsScored + fx.awayAvgGoalsScored).toFixed(1)} team scoring tempo.`,
-            supportingFactors: [
-              gaCount > 0
-                ? `Active output with ${cand.goals ?? 0} goals and ${cand.assists ?? 0} assists.`
-                : `Primary attacking outlet via ${cand.dataBasis.toLowerCase()}.`,
-              `Matchup tempo favors high-penalty-box touch volume for ${cand.team}.`,
-            ],
-            riskFactors: [
-              cand.lineupStatus === 'PROJECTED'
-                ? 'Automatically verified once official matchday XIs drop.'
-                : 'Tight marking from deep defensive block.',
-            ],
-          });
-        }
-      }
-
-      for (const pick of rawAttPicks.slice(0, 2)) {
-        const playerName = String(pick?.playerName || '').trim().slice(0, 80);
-        const rawTeam = String(pick?.playerTeam || '').trim().slice(0, 80);
-        const rawRole = String(pick?.attackerRole || pick?.position || 'Attacker').trim().slice(0, 40);
-        const position = String(pick?.position || rawRole || 'Forward').trim().slice(0, 40);
-        const flairAngle = scrubPublicBookingAngle(String(pick?.flairAngle || ''));
-        const recentFormSummary = scrubPublicBookingAngle(String(pick?.recentFormSummary || '')).slice(0, 200);
-        if (playerName.length < 3 || flairAngle.length < 18) continue;
-
-        const lineupMatch = context.players.find((lp) =>
-          matchPlayerIdentity(lp.name, lp.team, playerName, rawTeam || undefined)
-        );
-        const verifiedInSnippet = playerMentionedInCorpus(playerName, context.evidenceCorpus);
-        if (!lineupMatch && !verifiedInSnippet) continue;
-        if (context.overallStatus === 'CONFIRMED' && lineupMatch?.lineupStatus !== 'CONFIRMED') {
-          continue;
-        }
-
-        const finalName = lineupMatch?.name || playerName;
-        const finalTeam = lineupMatch?.team || resolveMatchedFixtureTeam(rawTeam, fx);
-        if (!finalTeam) continue;
-        const finalPos = lineupMatch?.position || position;
-        if (/\b(goalkeeper|keeper|gk)\b/i.test(finalPos)) continue;
-
-        // Pass real season goals, assists, and shots-on-target stats so creative midfielders qualify legitimately
-        if (
-          !isKeyAttackingCandidate({
-            position: lineupMatch?.position || `${position} ${rawRole}`,
-            goals: lineupMatch?.goals ?? 0,
-            assists: lineupMatch?.assists ?? 0,
-            shotsOnTargetAvg: lineupMatch?.shotsOnTargetAvg ?? undefined,
-          })
-        ) {
-          continue;
-        }
-
-        const lineupStatus: PlayerLineupStatus =
-          lineupMatch?.lineupStatus === 'CONFIRMED' ? 'CONFIRMED' : 'PROJECTED';
-        const dataBasis = lineupMatch?.dataBasis || 'Matchday Team News';
-
-        const slug = normalizePlayerToken(`${fx.id}_${finalName}`).replace(/\s+/g, '_').slice(0, 96);
-        const id = `ga_${slug}`;
-        const existing = existingAttackersById.get(id);
-        if (existing && existing.settlementStatus !== 'PENDING') continue;
-
-        const rawProb =
-          typeof pick?.goalAssistProbability === 'number' && Number.isFinite(pick.goalAssistProbability)
-            ? pick.goalAssistProbability
-            : lineupStatus === 'CONFIRMED'
-              ? 0.59
-              : 0.55;
-        const goalAssistProbability = Number(Math.min(0.86, Math.max(0.4, rawProb)).toFixed(4));
-
-        const supportingClaims: SourcedClaim[] = [
-          {
-            claim:
-              lineupStatus === 'CONFIRMED'
-                ? `${finalName} confirmed in the official starting XI (${rawRole}).`
-                : `${finalName} projected key attacker via ${dataBasis.toLowerCase()} (${rawRole}).`,
-            source: lineupStatus === 'CONFIRMED' ? 'Official Starting XI' : dataBasis,
-          },
-        ];
-        const contradictingClaims: SourcedClaim[] = [];
-        if (recentFormSummary.length >= 10) {
-          supportingClaims.push({ claim: recentFormSummary, source: 'Recent Form' });
-        }
-        if (lineupStatus === 'PROJECTED') {
-          contradictingClaims.push({
-            claim: 'Automatically re-checked once official starting XIs publish before kickoff.',
-            source: 'Lineup Status',
-          });
-        }
-        if (Array.isArray(pick?.supportingFactors)) {
-          for (const sf of pick.supportingFactors.slice(0, 3)) {
-            const clean = scrubPublicBookingAngle(String(sf || ''));
-            if (clean.length >= 10) supportingClaims.push({ claim: clean, source: 'Attacking Context' });
-          }
-        }
-        if (Array.isArray(pick?.riskFactors)) {
-          for (const rf of pick.riskFactors.slice(0, 2)) {
-            const clean = scrubPublicBookingAngle(String(rf || ''));
-            if (clean.length >= 10) contradictingClaims.push({ claim: clean, source: 'Pre-Check Risk' });
-          }
-        }
-
-        if (allowLiveLlmForFx && specialist?.enabled) {
-          const specPrompt =
-            `Provide 1 concise, neutral sentence assessing why key attacker ${finalName} (${finalTeam}, ${rawRole}) in ${fx.homeTeam} vs ${fx.awayTeam} ` +
-            `offers genuine Score or Assist threat based on form, attacking zone, opponent defence, and expected minutes. Context: ${flairAngle}.${attLessonHint} Never mention weights, models, odds, or guaranteed outcomes.`;
-          const specRes = await runAgentWithFallback(specialist, specPrompt, state, secrets);
-          const cleanSpec = scrubPublicBookingAngle(specRes.text || '');
-          if (cleanSpec.length >= 16) {
-            supportingClaims.push({ claim: cleanSpec.slice(0, 200), source: 'Attacking Review' });
-          }
-        }
-
-        const criticTotal = 10;
-        let criticPasses = 0;
-        const teamGoalsFor =
-          normalizeTeamName(finalTeam) === normalizeTeamName(fx.homeTeam)
-            ? fx.homeAvgGoalsScored
-            : fx.awayAvgGoalsScored;
-        const oppGoalsConceded =
-          normalizeTeamName(finalTeam) === normalizeTeamName(fx.homeTeam)
-            ? fx.awayAvgGoalsConceded
-            : fx.homeAvgGoalsConceded;
-        const isSupportiveTempo = teamGoalsFor >= 1.1 || oppGoalsConceded >= 1.1 || fx.leagueAvgGoals >= 2.35;
-
-        const attAngles = [
-          'current goal/assist form and direct involvement rate',
-          'fixture attacking tempo and opponent defensive vulnerability',
-          'key attacker role clarity (striker, winger, or playmaker)',
-          'expected 75+ minute starter security',
-          'creative flair, 1v1 duels, cutbacks, or set-piece duties',
-          'home/away venue attacking trend',
-          'rotation or tight low-block scoring risk',
-          'dependence on team chance creation',
-          'real-data roster and team-news source grounding',
-          'threshold edge versus prior attacking misses',
-        ];
-
-        let liveCriticCalls = 0;
-        let liveCriticConcerns = 0;
-        for (let i = 0; i < criticTotal; i++) {
-          const criticAgent = critics[i % Math.max(1, critics.length)] || coordinator;
-          const cRes =
-            allowLiveLlmForFx && criticAgent?.enabled && i < 2
-              ? await runAgentWithFallback(
-                  criticAgent,
-                  `Stress-test key attacker ${finalName} (${finalTeam}, ${rawRole}) to SCORE OR ASSIST in ${fx.homeTeam} vs ${fx.awayTeam} strictly on: ${attAngles[i]}. Angle: ${flairAngle}. Reply starting with PASS or CONCERN and 1 neutral sentence.`,
-                  state,
-                  secrets
-                )
-              : { text: '', modelUsed: 'Attacker Stress-Test', usedFallback: true };
-
-          let heuristicPass = false;
-          if (i === 0) heuristicPass = recentFormSummary.length >= 8 || goalAssistProbability >= attackerThreshold;
-          else if (i === 1) heuristicPass = isSupportiveTempo;
-          else if (i === 2)
-            heuristicPass = isKeyAttackingCandidate({
-              position: `${finalPos} ${rawRole}`,
-              goals: lineupMatch?.goals ?? 1,
-              assists: lineupMatch?.assists ?? 0,
-              shotsOnTargetAvg: lineupMatch?.shotsOnTargetAvg ?? undefined,
-            });
-          else if (i === 3) heuristicPass = Boolean(lineupMatch || verifiedInSnippet);
-          else if (i === 4)
-            heuristicPass = /\b(score|assist|shot|chance|pass|cross|dribble|cutback|penalt|corner|finish|striker|wing|playmaker|flair|box|run|create|threat|outlet)\b/i.test(
-              `${rawRole} ${flairAngle}`
-            );
-          else if (i === 5) heuristicPass = teamGoalsFor >= 0.9 || oppGoalsConceded >= 0.9;
-          else if (i === 6) heuristicPass = !/\b(injury doubt|returning from injury|benched recently)\b/i.test(flairAngle);
-          else if (i === 7) heuristicPass = goalAssistProbability >= attackerThreshold - 0.02;
-          else if (i === 8) heuristicPass = Boolean(lineupMatch || verifiedInSnippet);
-          else if (i === 9) heuristicPass = goalAssistProbability >= attackerThreshold;
-
-          const concernMatch = /^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)\b/i.test(cRes.text);
-          const passMatch = /^\s*[*#-]*\s*(PASS|APPROVE|VERIFIED)\b/i.test(cRes.text);
-          if (cRes.text && !cRes.usedFallback) {
-            liveCriticCalls++;
-            if (concernMatch) liveCriticConcerns++;
-          }
-          const passed = cRes.text ? passMatch || (!concernMatch && heuristicPass) : heuristicPass;
-          if (passed) {
-            criticPasses++;
-          } else if (cRes.text) {
-            const cleanConcern = scrubPublicBookingAngle(
-              cRes.text.replace(/^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)[:\s*-]*/i, '')
-            );
-            if (cleanConcern.length >= 12) {
-              contradictingClaims.push({ claim: cleanConcern.slice(0, 180), source: `Risk Check ${i + 1}` });
-            }
-          }
-        }
-
-        const attRiskGate = evaluatePlayerPostMortemRiskGate(
-          fx.competition,
-          goalAssistProbability,
-          pmState.structuredMemory,
-          'SCORE_OR_ASSIST'
-        );
-        if (attRiskGate.matchedReasons.length > 0) {
-          contradictingClaims.push({
-            claim: attRiskGate.matchedReasons[0].slice(0, 180),
-            source: 'Post-Mortem Risk Memory',
-          });
-        }
-        const liveVeto = liveCriticCalls >= 2 && liveCriticConcerns >= 2;
-        const meetsMinCritics = criticPasses >= 6 && !liveVeto;
-        const meetsThreshold =
-          !attRiskGate.hardBlocked && attRiskGate.effectiveProbability >= attackerThreshold;
-        const isVerified = Boolean((lineupMatch || verifiedInSnippet) && meetsMinCritics && meetsThreshold);
-
-        if (isVerified) attackerVerifiedCount++;
-        else attackerRejectedCount++;
-
-        const confidenceScore = Number(
-          Math.min(
-            0.92,
-            Math.max(
-              0.38,
-              goalAssistProbability * 0.52 +
-                (criticPasses / criticTotal) * 0.36 +
-                (lineupStatus === 'CONFIRMED' ? 0.08 : 0.03)
-            )
-          ).toFixed(4)
-        );
-
-        const verdictSummary = scrubPublicBookingAngle(
-          isVerified
-            ? `Approved key attacker after clearing ${criticPasses}/${criticTotal} attacking checks (${lineupStatus === 'CONFIRMED' ? 'official starter' : 'projected starter'}).`
-            : `Filtered out after clearing ${criticPasses}/${criticTotal} checks below screening standards.`
-        );
-
-        attackerRecords.push({
-          id,
-          fixtureId: fx.id,
-          homeTeam: fx.homeTeam,
-          awayTeam: fx.awayTeam,
-          competition: fx.competition,
-          kickoffIso: fx.kickoffIso,
-          matchDateUtc3: formatUtc3Date(fx.kickoffIso),
-          playerName: finalName,
-          playerTeam: finalTeam,
-          position: finalPos,
-          attackerRole: rawRole,
-          marketType: 'SCORE_OR_ASSIST',
-          playerPhotoUrl:
-            lineupMatch?.photoUrl ||
-            extractApiPlayerPhotoUrl({ id: lineupMatch?.apiPlayerId }) ||
-            existing?.playerPhotoUrl ||
-            null,
-          apiPlayerId: lineupMatch?.apiPlayerId ?? existing?.apiPlayerId ?? null,
-          shotsOnTargetAvg: lineupMatch?.shotsOnTargetAvg ?? existing?.shotsOnTargetAvg ?? null,
-          shotsTotalAvg: lineupMatch?.shotsTotalAvg ?? existing?.shotsTotalAvg ?? null,
-          seasonGoals: lineupMatch?.goals ?? existing?.seasonGoals ?? null,
-          seasonAssists: lineupMatch?.assists ?? existing?.seasonAssists ?? null,
-          confirmedStarter: lineupStatus === 'CONFIRMED',
-          lineupStatus,
-          dataBasis,
-          flairAngle,
-          recentFormSummary: recentFormSummary || undefined,
-          goalAssistProbability,
-          confidenceScore,
-          criticPasses,
-          criticCount: criticTotal,
-          verdictSummary,
-          supportingClaims: supportingClaims.slice(0, 6),
-          contradictingClaims: contradictingClaims.slice(0, 6),
-          appliedThreshold: Number(attackerThreshold.toFixed(4)),
-          thresholdMargin: Number((goalAssistProbability - attackerThreshold).toFixed(4)),
-          isAboveThreshold: goalAssistProbability > attackerThreshold,
-          rejectionReason: isVerified
-            ? null
-            : !meetsThreshold
-              ? `Probability ${(goalAssistProbability * 100).toFixed(1)}% below Score/Assist threshold ${(attackerThreshold * 100).toFixed(1)}%.`
-              : `Cleared only ${criticPasses}/${criticTotal} checks.`,
-          homeCrestUrl: fx.homeCrestUrl || getCachedTeamCrest(state, fx.homeTeam),
-          awayCrestUrl: fx.awayCrestUrl || getCachedTeamCrest(state, fx.awayTeam),
-          homeFormation: fxHomeFormation,
-          awayFormation: fxAwayFormation,
-          tacticalSummary: fxTacticalSummary,
-          verificationStatus: isVerified ? 'VERIFIED' : 'REJECTED',
-          settlementStatus: 'PENDING',
-          settledOutcomeType: null,
-          publishedBeforeKickoff:
-            parseIsoEpochOrZero(fx.kickoffIso) === 0 || parseIsoEpochOrZero(fx.kickoffIso) > nowMs,
-          publishedAtIso: nowIso,
-          createdAt: existing?.createdAt || nowIso,
-          updatedAt: nowIso,
-        });
-      }
-    }
-
-    // ---------------- C) 2+ SHOTS ON TARGET ATTACKERS (target 1-2/match) ----------------
+    // ---------------- B) 2+ SHOTS ON TARGET ATTACKERS (target 1-2/match) ----------------
     if (needMoreShots) {
       const shotsDraftPrompt = `${SHOTS_RESEARCH_SKILL}
 
@@ -5552,6 +5240,36 @@ Return 1 to 2 grounded starters (home or away) most likely to record 2+ SHOTS ON
     await Promise.all(batch.map((fx, offsetIdx) => processSingleFixture(fx, i + offsetIdx)));
   }
 
+  // Enforce strict global 0-5/day super-screened cap (strictly max 1 player per fixture & 1 per team)
+  const verifiedPendingCards = cardRecords
+    .filter((c) => c.verificationStatus === 'VERIFIED' && c.settlementStatus === 'PENDING')
+    .sort((a, b) => scoreCardContender(b) - scoreCardContender(a));
+  const keptCardIds = new Set<string>();
+  const dayTeamCounts = new Map<string, number>();
+  const dayFixtureCounts = new Map<string, number>();
+  const dayCardCounts = new Map<string, number>();
+  for (const c of verifiedPendingCards) {
+    const dayKey = c.matchDateUtc3 || formatUtc3Date(c.kickoffIso);
+    const teamKey = `${dayKey}__${normalizeTeamName(c.playerTeam || c.homeTeam)}`;
+    const dayUsed = dayCardCounts.get(dayKey) ?? 0;
+    const teamUsed = dayTeamCounts.get(teamKey) ?? 0;
+    const fxUsed = dayFixtureCounts.get(c.fixtureId) ?? 0;
+    if (dayUsed >= 5 || teamUsed >= 1 || fxUsed >= 1) {
+      c.verificationStatus = 'REJECTED';
+      c.rejectionReason =
+        dayUsed >= 5
+          ? 'Exceeded strict 5 picks/day super-screened yellow-card cap.'
+          : 'Superseded by stronger card contender from the same fixture.';
+      cardVerifiedCount = Math.max(0, cardVerifiedCount - 1);
+      cardRejectedCount++;
+      continue;
+    }
+    keptCardIds.add(c.id);
+    dayCardCounts.set(dayKey, dayUsed + 1);
+    dayTeamCounts.set(teamKey, teamUsed + 1);
+    dayFixtureCounts.set(c.fixtureId, fxUsed + 1);
+  }
+
   return {
     cardRecords,
     cardVerifiedCount,
@@ -5891,7 +5609,7 @@ async function settlePlayerAttackerPredictions(
         const meta = await resolveApiFootballFixtureMeta(fx, state, secrets);
         const extId = meta.afFixtureId ? String(meta.afFixtureId) : '';
         if (extId) {
-          // Branch cleanly for 2+ Shots on Target using official fixture player box scores
+          // 2+ Shots on Target settlement via official fixture player box scores
           if (att.marketType === 'SHOTS_ON_TARGET_2_PLUS') {
             const boxScores = await fetchFixturePlayerBoxScores(
               extId,
@@ -5912,62 +5630,6 @@ async function settlePlayerAttackerPredictions(
               updatedAt: nowIso,
             };
           }
-
-          const { events, participants } = await fetchFixtureEventsAndParticipants(
-            extId,
-            state,
-            afProvider,
-            afKey,
-            caches
-          );
-          if (events) {
-            const outcome: AttackerSettlementType = classifyAttackerEventOutcome(
-              events,
-              att.playerName,
-              att.playerTeam
-            );
-            if (outcome !== 'NONE') {
-              settled++;
-              return {
-                ...att,
-                settlementStatus: 'WON',
-                settledOutcomeType: outcome,
-                updatedAt: nowIso,
-              };
-            }
-            if (participants && participants.length > 0) {
-              const didPlay = didPlayerAppearInMatch(participants, att.playerName, att.playerTeam);
-              settled++;
-              return {
-                ...att,
-                settlementStatus: didPlay ? 'LOST' : 'VOID',
-                settledOutcomeType: 'NONE',
-                updatedAt: nowIso,
-              };
-            }
-          }
-        }
-      }
-
-      // Zero-quota Flashscore.mobi Summary fallback for Score or Assist settlement
-      if (att.marketType === 'SCORE_OR_ASSIST' && fx.flashscoreMatchId) {
-        fotmobCircuitBreaker.recordFallback('flashscore');
-        const fsRes = await settleAttackerFromFlashscore(
-          fx.flashscoreMatchId,
-          att.playerName,
-          att.playerTeam,
-          fx.homeTeam,
-          fx.awayTeam,
-          getTodayDateUtc3()
-        );
-        if (fsRes) {
-          settled++;
-          return {
-            ...att,
-            settlementStatus: fsRes.status,
-            settledOutcomeType: fsRes.outcomeType,
-            updatedAt: nowIso,
-          };
         }
       }
       return att;
@@ -6114,6 +5776,41 @@ async function fetchFotMobMatchCached(
   }
   fotmobMatchCache.set(cleanId, { dateUtc3: todayUtc3, data: parsed });
   return parsed;
+}
+
+const fotmobHeatmapCache = new Map<string, { dateUtc3: string; zones: Map<number, string> }>();
+
+async function fetchFotMobMatchHeatmapsCached(
+  matchId: string,
+  todayUtc3: string
+): Promise<Map<number, string>> {
+  const cleanId = String(matchId || '').replace(/[^0-9]/g, '');
+  if (!cleanId) return new Map();
+  const cached = fotmobHeatmapCache.get(cleanId);
+  if (cached && cached.dateUtc3 === todayUtc3) return cached.zones;
+  if (!fotmobCircuitBreaker.canAttempt()) return new Map();
+  try {
+    const resp = await fetch(`https://www.fotmob.com/api/data/heatmap/match/${cleanId}/heatmaps`, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'application/json',
+        Referer: `https://www.fotmob.com/en/match/${cleanId}`,
+      },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!resp.ok) {
+      fotmobHeatmapCache.set(cleanId, { dateUtc3: todayUtc3, zones: new Map() });
+      return new Map();
+    }
+    const json = await resp.json();
+    const zones = parseFotMobMatchHeatmaps(json);
+    fotmobHeatmapCache.set(cleanId, { dateUtc3: todayUtc3, zones });
+    return zones;
+  } catch {
+    fotmobHeatmapCache.set(cleanId, { dateUtc3: todayUtc3, zones: new Map() });
+    return new Map();
+  }
 }
 
 async function resolveFotMobMatchIdForFixture(
@@ -6322,24 +6019,6 @@ async function settleAttackerFromFotMob(
     };
   }
 
-  let scored = false;
-  let assisted = false;
-  for (const ev of match.events) {
-    if (ev.type !== 'GOAL' || ev.ownGoal) continue;
-    const evTeam = ev.isHome ? match.homeTeam : match.awayTeam;
-    if (matchPlayerIdentity(ev.playerName, evTeam, playerName, playerTeam)) scored = true;
-    if (ev.assistName && matchPlayerIdentity(ev.assistName, evTeam, playerName, playerTeam)) assisted = true;
-  }
-  if (scored && assisted) return { status: 'WON', outcomeType: 'GOAL_AND_ASSIST' };
-  if (scored) return { status: 'WON', outcomeType: 'GOAL' };
-  if (assisted) return { status: 'WON', outcomeType: 'ASSIST' };
-
-  const playedRow = match.playerRows.find((r) =>
-    matchPlayerIdentity(r.name, r.teamName, playerName, playerTeam)
-  );
-  if (playedRow) {
-    return { status: (playedRow.minutes ?? 0) > 0 ? 'LOST' : 'VOID', outcomeType: 'NONE' };
-  }
   return null;
 }
 
@@ -6813,38 +6492,6 @@ async function settleCardFromFlashscore(
     ...lineups.awayPlayers.map((p) => ({ name: p.name, team: awayTeam })),
   ].some((p) => matchPlayerIdentity(p.name, p.team, playerName, playerTeam));
   return { status: played ? 'LOST' : 'VOID', cardType: 'NONE' };
-}
-
-async function settleAttackerFromFlashscore(
-  matchId: string,
-  playerName: string,
-  playerTeam: string | undefined,
-  homeTeam: string,
-  awayTeam: string,
-  todayUtc3: string
-): Promise<{ status: 'WON' | 'LOST' | 'VOID'; outcomeType: AttackerSettlementType } | null> {
-  const incidents = await fetchFlashscoreIncidentsCached(matchId, todayUtc3);
-  if (!incidents) return null;
-  let scored = false;
-  let assisted = false;
-  for (const inc of incidents) {
-    if (inc.kind !== 'GOAL' || inc.isOwnGoal) continue;
-    if (matchPlayerIdentity(inc.playerName, inc.teamAbbr || undefined, playerName, playerTeam)) scored = true;
-    if (inc.assistName && matchPlayerIdentity(inc.assistName, inc.teamAbbr || undefined, playerName, playerTeam)) assisted = true;
-  }
-  if (scored || assisted) {
-    return {
-      status: 'WON',
-      outcomeType: scored && assisted ? 'GOAL_AND_ASSIST' : scored ? 'GOAL' : 'ASSIST',
-    };
-  }
-  const lineups = await fetchFlashscoreLineupsCached(matchId, todayUtc3);
-  if (!lineups) return null;
-  const played = [
-    ...lineups.homePlayers.map((p) => ({ name: p.name, team: homeTeam })),
-    ...lineups.awayPlayers.map((p) => ({ name: p.name, team: awayTeam })),
-  ].some((p) => matchPlayerIdentity(p.name, p.team, playerName, playerTeam));
-  return { status: played ? 'LOST' : 'VOID', outcomeType: 'NONE' };
 }
 
 function getFlashscoreCetOffset(epochMs: number): { offsetHours: number; offsetStr: string } {
@@ -9037,7 +8684,7 @@ function computeWinningOnlyCardsThreshold(
 function computeWinningOnlyAttackersThreshold(
   attackerPredictions: PlayerAttackerPrediction[],
   fallbackThreshold: number,
-  targetMarket: AttackerMarketType = 'SCORE_OR_ASSIST'
+  targetMarket: AttackerMarketType = 'SHOTS_ON_TARGET_2_PLUS'
 ): {
   nextThreshold: number;
   winningCount: number;
@@ -9051,9 +8698,7 @@ function computeWinningOnlyAttackersThreshold(
       a.verificationStatus === 'VERIFIED' &&
       a.publishedBeforeKickoff !== false &&
       a.lineupStatus !== 'SUPERSEDED' &&
-      (targetMarket === 'SHOTS_ON_TARGET_2_PLUS'
-        ? a.marketType === 'SHOTS_ON_TARGET_2_PLUS'
-        : a.marketType !== 'SHOTS_ON_TARGET_2_PLUS') &&
+      a.marketType === targetMarket &&
       (a.settlementStatus === 'WON' || a.settlementStatus === 'LOST')
   );
   const samples = genuine
@@ -9068,7 +8713,7 @@ function computeWinningOnlyAttackersThreshold(
       prob: a.goalAssistProbability ?? fallbackThreshold,
       kickoffIso: a.kickoffIso,
     }));
-  const minFloor = targetMarket === 'SHOTS_ON_TARGET_2_PLUS' ? 0.45 : 0.46;
+  const minFloor = 0.45;
   const cal = computeBalancedThreshold(samples, fallbackThreshold, {
     minFloor,
     autoCeiling: 0.58,
@@ -9243,7 +8888,6 @@ async function runPostMortemAnalysis(
   over25Threshold: number;
   bttsThreshold: number;
   cardsThreshold: number;
-  attackerThreshold: number;
   shotsThreshold: number;
   summary: string;
 }> {
@@ -9253,7 +8897,6 @@ async function runPostMortemAnalysis(
       over25Threshold: state.settings.over25Threshold,
       bttsThreshold: state.settings.bttsThreshold,
       cardsThreshold: state.settings.cardsThreshold ?? 0.52,
-      attackerThreshold: state.settings.attackerThreshold ?? 0.5,
       shotsThreshold: state.settings.shotsThreshold ?? 0.48,
       summary: 'Post-mortem review is already running.',
     };
@@ -9443,9 +9086,10 @@ async function runPostMortemAnalysis(
       seen.add(card.id);
     }
 
-    // Also audit settled pre-kickoff Key Attacker (Score or Assist + 2+ Shots on Target) predictions
+    // Also audit settled pre-kickoff 2+ Shots on Target predictions (pre-Dec-27 history kept internally!)
     const genuineSettledAttackers = (state.attackerPredictions ?? []).filter(
       (a) =>
+        a.marketType === 'SHOTS_ON_TARGET_2_PLUS' &&
         a.verificationStatus === 'VERIFIED' &&
         a.publishedBeforeKickoff !== false &&
         a.lineupStatus !== 'SUPERSEDED' &&
@@ -9457,27 +9101,24 @@ async function runPostMortemAnalysis(
       .slice(0, 16);
 
     for (const att of unanalyzedAttackers) {
-      const isShotsMarket = att.marketType === 'SHOTS_ON_TARGET_2_PLUS';
-      const pmMarket: PostMortemMarket = isShotsMarket ? 'SHOTS_ON_TARGET_2_PLUS' : 'SCORE_OR_ASSIST';
+      const pmMarket: PostMortemMarket = 'SHOTS_ON_TARGET_2_PLUS';
       const attContext =
         `${att.playerName} (${att.playerTeam}, ${att.attackerRole || att.position}) in ${att.homeTeam} vs ${att.awayTeam} (${att.competition}) · ` +
-        `Market: ${isShotsMarket ? '2+ Shots on Target' : 'Score or Assist'} · Prob ${((att.goalAssistProbability ?? 0.52) * 100).toFixed(1)}% · Form: ${att.recentFormSummary || 'N/A'} · ` +
+        `Market: 2+ Shots on Target · Prob ${((att.goalAssistProbability ?? 0.52) * 100).toFixed(1)}% · Form: ${att.recentFormSummary || 'N/A'} · ` +
         `SoT/g: ${att.shotsOnTargetAvg ?? 'N/A'} · Actual SoT: ${att.actualShotsOnTarget ?? 'N/A'} · ` +
         `Critics ${att.criticPasses ?? 0}/${att.criticCount ?? 10} · Angle: ${att.flairAngle} · Outcome: ${att.settledOutcomeType || att.settlementStatus}.`;
 
       if (att.settlementStatus === 'LOST' && lossAgent?.enabled) {
-        const prompt = isShotsMarket
-          ? `Post-mortem 2+ SHOTS ON TARGET LOSS audit: Explain in 1 crisp actionable sentence why this player fell short of 2+ shots on target and what critics missed. Facts: ${attContext}`
-          : `Post-mortem SCORE/ASSIST LOSS audit: Explain in 1 crisp actionable sentence why this attacking pick blanked and what risk checks missed. Facts: ${attContext}`;
+        const prompt = `Post-mortem 2+ SHOTS ON TARGET LOSS audit: Explain in 1 crisp actionable sentence why this player fell short of 2+ shots on target and what critics missed. Facts: ${attContext}`;
         const res = await runPostMortemAgentCall(state, secrets, lossAgent, prompt, contributionMap);
         newLessons.push({
-          id: `pm_${isShotsMarket ? 'sot' : 'ga'}_loss_${att.id}_${Date.now().toString(36).slice(-4)}`,
+          id: `pm_sot_loss_${att.id}_${Date.now().toString(36).slice(-4)}`,
           market: pmMarket,
           outcomeType: 'LOSS_WARNING',
           summary:
             res.text.slice(0, 300) ||
             buildDiagnosticPostMortemLesson({
-              marketLabel: isShotsMarket ? '2+ SoT' : 'Score/Assist',
+              marketLabel: '2+ SoT',
               competition: att.competition,
               won: false,
               modelProb: att.goalAssistProbability,
@@ -9492,18 +9133,16 @@ async function runPostMortemAnalysis(
           createdAt: nowIso,
         });
       } else if (att.settlementStatus === 'WON' && winAgent?.enabled) {
-        const prompt = isShotsMarket
-          ? `Post-mortem 2+ SHOTS ON TARGET WIN audit: Explain in 1 crisp actionable sentence what shooting volume and matchup signals worked right here. Facts: ${attContext}`
-          : `Post-mortem SCORE/ASSIST WIN audit: Explain in 1 crisp actionable sentence what attacking form and matchup signals worked right here. Facts: ${attContext}`;
+        const prompt = `Post-mortem 2+ SHOTS ON TARGET WIN audit: Explain in 1 crisp actionable sentence what shooting volume and matchup signals worked right here. Facts: ${attContext}`;
         const res = await runPostMortemAgentCall(state, secrets, winAgent, prompt, contributionMap);
         newLessons.push({
-          id: `pm_${isShotsMarket ? 'sot' : 'ga'}_win_${att.id}_${Date.now().toString(36).slice(-4)}`,
+          id: `pm_sot_win_${att.id}_${Date.now().toString(36).slice(-4)}`,
           market: pmMarket,
           outcomeType: 'WIN_SIGNAL',
           summary:
             res.text.slice(0, 300) ||
             buildDiagnosticPostMortemLesson({
-              marketLabel: isShotsMarket ? '2+ SoT' : 'Score/Assist',
+              marketLabel: '2+ SoT',
               competition: att.competition,
               won: true,
               modelProb: att.goalAssistProbability,
@@ -9521,7 +9160,7 @@ async function runPostMortemAnalysis(
       seen.add(att.id);
     }
 
-    // Winning-games-only threshold calibration for Over 2.5, BTTS Yes, Player Cards, Score/Assist, and 2+ Shots on Target
+    // Winning-games-only threshold calibration for Over 2.5, BTTS Yes, Player Cards, and 2+ Shots on Target
     const overCal = computeWinningOnlyThreshold(
       'OVER_2_5',
       state.predictions,
@@ -9536,12 +9175,6 @@ async function runPostMortemAnalysis(
     const cardsCal = computeWinningOnlyCardsThreshold(
       state.cardPredictions ?? [],
       currentCardsTh
-    );
-    const currentAttTh = state.settings.attackerThreshold ?? 0.5;
-    const attackerCal = computeWinningOnlyAttackersThreshold(
-      state.attackerPredictions ?? [],
-      currentAttTh,
-      'SCORE_OR_ASSIST'
     );
     const currentShotsTh = state.settings.shotsThreshold ?? 0.48;
     const shotsCal = computeWinningOnlyAttackersThreshold(
@@ -9594,20 +9227,6 @@ async function runPostMortemAnalysis(
         });
         state.settings.cardsThreshold = cardsCal.nextThreshold;
       }
-      if (attackerCal.changed) {
-        newCalEvents.push({
-          id: `cal_ga_${Date.now().toString(36)}`,
-          market: 'SCORE_OR_ASSIST',
-          previousThreshold: currentAttTh,
-          newThreshold: attackerCal.nextThreshold,
-          winningSampleCount: attackerCal.winningCount,
-          losingSampleCount: attackerCal.losingCount,
-          winningAvgProb: attackerCal.winningAvgProb,
-          rationale: attackerCal.rationale || `Balanced Score/Assist calibration (${attackerCal.winningCount}W-${attackerCal.losingCount}L).`,
-          createdAt: nowIso,
-        });
-        state.settings.attackerThreshold = attackerCal.nextThreshold;
-      }
       if (shotsCal.changed) {
         newCalEvents.push({
           id: `cal_sot_${Date.now().toString(36)}`,
@@ -9649,14 +9268,6 @@ async function runPostMortemAnalysis(
       .filter((l) => l.market === 'PLAYER_CARD' && l.outcomeType === 'LOSS_WARNING')
       .map((l) => l.summary)
       .slice(0, 5);
-    const attackerWinSignals = mergedLessons
-      .filter((l) => l.market === 'SCORE_OR_ASSIST' && l.outcomeType === 'WIN_SIGNAL')
-      .map((l) => l.summary)
-      .slice(0, 5);
-    const attackerLossWarnings = mergedLessons
-      .filter((l) => l.market === 'SCORE_OR_ASSIST' && l.outcomeType === 'LOSS_WARNING')
-      .map((l) => l.summary)
-      .slice(0, 5);
     const shotsWinSignals = mergedLessons
       .filter((l) => l.market === 'SHOTS_ON_TARGET_2_PLUS' && l.outcomeType === 'WIN_SIGNAL')
       .map((l) => l.summary)
@@ -9668,7 +9279,6 @@ async function runPostMortemAnalysis(
 
     const totalReviewed = unanalyzed.length + unanalyzedCards.length + unanalyzedAttackers.length;
     const finalCardsTh = state.settings.cardsThreshold ?? 0.52;
-    const finalAttTh = state.settings.attackerThreshold ?? 0.5;
     const finalShotsTh = state.settings.shotsThreshold ?? 0.48;
     const activeProviderNames = Array.from(
       new Set(Array.from(contributionMap.values()).filter((c) => c.status === 'OK').map((c) => c.providerName))
@@ -9688,11 +9298,10 @@ async function runPostMortemAnalysis(
         : '';
 
     const summary =
-      `Reviewed ${totalReviewed} newly settled picks (${unanalyzed.length} goals, ${unanalyzedCards.length} cards, ${unanalyzedAttackers.length} attackers/SoT). ` +
+      `Reviewed ${totalReviewed} newly settled picks (${unanalyzed.length} goals, ${unanalyzedCards.length} cards, ${unanalyzedAttackers.length} 2+SoT). ` +
       `Thresholds: Over 2.5 ${(state.settings.over25Threshold * 100).toFixed(0)}% (${overCal.winningCount}W-${overCal.losingCount}L), ` +
       `BTTS ${(state.settings.bttsThreshold * 100).toFixed(0)}% (${bttsCal.winningCount}W-${bttsCal.losingCount}L), ` +
       `Cards ${(finalCardsTh * 100).toFixed(0)}% (${cardsCal.winningCount}W-${cardsCal.losingCount}L), ` +
-      `G/A ${(finalAttTh * 100).toFixed(0)}% (${attackerCal.winningCount}W-${attackerCal.losingCount}L), ` +
       `2+SoT ${(finalShotsTh * 100).toFixed(0)}% (${shotsCal.winningCount}W-${shotsCal.losingCount}L).${rulesTag}${ensembleTag}`;
 
     const calibrationSamples = genuineSettled
@@ -9724,7 +9333,7 @@ async function runPostMortemAnalysis(
       });
     }
 
-    // Closed-loop Card & Attacker settlement tracking so every W/L pick feeds lessons once
+    // Closed-loop Card & 2+ Shots on Target settlement tracking so every W/L pick feeds lessons once
     const settledCardsForLoop = (state.cardPredictions ?? []).filter(
       (c) =>
         c.verificationStatus === 'VERIFIED' &&
@@ -9751,24 +9360,19 @@ async function runPostMortemAnalysis(
     }
     const settledAttackersForLoop = (state.attackerPredictions ?? []).filter(
       (a) =>
+        a.marketType === 'SHOTS_ON_TARGET_2_PLUS' &&
         a.verificationStatus === 'VERIFIED' &&
         (a.settlementStatus === 'WON' || a.settlementStatus === 'LOST') &&
         !seenAttackers.has(a.id)
     );
     for (const sa of settledAttackersForLoop) {
       seenAttackers.add(sa.id);
-      const isSot = sa.marketType === 'SHOTS_ON_TARGET_2_PLUS';
-      const line = `${sa.competition} (${sa.playerTeam}): ${sa.playerName} ${isSot ? '2+ SoT' : 'G/A'} ${sa.settlementStatus}.`;
-      if (isSot) {
-        if (sa.settlementStatus === 'WON') shotsWinSignals.unshift(line);
-        else shotsLossWarnings.unshift(line);
-      } else {
-        if (sa.settlementStatus === 'WON') attackerWinSignals.unshift(line);
-        else attackerLossWarnings.unshift(line);
-      }
+      const line = `${sa.competition} (${sa.playerTeam}): ${sa.playerName} 2+ SoT ${sa.settlementStatus}.`;
+      if (sa.settlementStatus === 'WON') shotsWinSignals.unshift(line);
+      else shotsLossWarnings.unshift(line);
       newLessons.push({
         id: `les_att_${sa.id}_${Date.now().toString(36)}`,
-        market: sa.marketType,
+        market: 'SHOTS_ON_TARGET_2_PLUS',
         outcomeType: sa.settlementStatus === 'WON' ? 'WIN_SIGNAL' : 'LOSS_WARNING',
         summary: line,
         sourcePredictionId: sa.id,
@@ -9788,8 +9392,6 @@ async function runPostMortemAnalysis(
       bttsLossWarnings,
       cardsWinSignals: cardsWinSignals.slice(0, 24),
       cardsLossWarnings: cardsLossWarnings.slice(0, 24),
-      attackerWinSignals: attackerWinSignals.slice(0, 24),
-      attackerLossWarnings: attackerLossWarnings.slice(0, 24),
       shotsWinSignals: shotsWinSignals.slice(0, 24),
       shotsLossWarnings: shotsLossWarnings.slice(0, 24),
       lessons: [...newLessons, ...mergedLessons].slice(0, 120),
@@ -9800,7 +9402,7 @@ async function runPostMortemAnalysis(
         ...fittedCal,
         updatedAt: nowIso,
       },
-      lastSummary: `${summary}${settledCardsForLoop.length + settledAttackersForLoop.length > 0 ? ` · Closed-loop: +${settledCardsForLoop.length} cards, +${settledAttackersForLoop.length} attackers/SoT.` : ''}`,
+      lastSummary: `${summary}${settledCardsForLoop.length + settledAttackersForLoop.length > 0 ? ` · Closed-loop: +${settledCardsForLoop.length} cards, +${settledAttackersForLoop.length} 2+SoT.` : ''}`,
     };
     void runCohereMonitorsCycle(state, secrets, `POST_MORTEM_${triggerLabel}`).catch(() => {});
 
@@ -9809,7 +9411,7 @@ async function runPostMortemAnalysis(
       pipelineRunId: `pm_${triggerLabel.toLowerCase()}`,
       agentId: calAgent?.id || 'agent_15',
       stage: triggerLabel,
-      inputRefs: `${totalReviewed} new settled / ${overCal.winningCount} O2.5W / ${bttsCal.winningCount} BTTSW / ${cardsCal.winningCount} CW / ${attackerCal.winningCount} GAW / ${shotsCal.winningCount} SoTW`,
+      inputRefs: `${totalReviewed} new settled / ${overCal.winningCount} O2.5W / ${bttsCal.winningCount} BTTSW / ${cardsCal.winningCount} CW / ${shotsCal.winningCount} SoTW`,
       outputSummary: summary,
       confidence: 0.9,
       evidenceRefs: `${lossAgent?.name}, ${winAgent?.name}`,
@@ -9824,7 +9426,6 @@ async function runPostMortemAnalysis(
       over25Threshold: state.settings.over25Threshold,
       bttsThreshold: state.settings.bttsThreshold,
       cardsThreshold: finalCardsTh,
-      attackerThreshold: finalAttTh,
       shotsThreshold: finalShotsTh,
       summary,
     };
@@ -9872,7 +9473,6 @@ function exportEncryptedVaultEnvelope(
       over25Threshold: state.settings.over25Threshold,
       bttsThreshold: state.settings.bttsThreshold,
       cardsThreshold: state.settings.cardsThreshold ?? 0.52,
-      attackerThreshold: state.settings.attackerThreshold ?? 0.5,
       shotsThreshold: state.settings.shotsThreshold ?? 0.48,
       automationEnabled: state.settings.automationEnabled,
       postMortemProviderId: state.settings.postMortemProviderId ?? null,
@@ -10032,15 +9632,6 @@ function restoreEncryptedVaultEnvelope(
       state.settings.cardsThreshold = Math.min(0.85, Math.max(0.45, payload.settings.cardsThreshold));
     }
     if (
-      typeof payload.settings.attackerThreshold === 'number' &&
-      Number.isFinite(payload.settings.attackerThreshold)
-    ) {
-      state.settings.attackerThreshold = Math.min(
-        0.85,
-        Math.max(0.42, payload.settings.attackerThreshold)
-      );
-    }
-    if (
       typeof payload.settings.shotsThreshold === 'number' &&
       Number.isFinite(payload.settings.shotsThreshold)
     ) {
@@ -10090,7 +9681,6 @@ async function runDailyFunnel(
   verifiedCount: number;
   rejectedCount: number;
   cardVerifiedCount: number;
-  attackerVerifiedCount: number;
   shotsVerifiedCount: number;
   combinationsBuilt: number;
 }> {
@@ -10102,7 +9692,6 @@ async function runDailyFunnel(
       verifiedCount: 0,
       rejectedCount: 0,
       cardVerifiedCount: 0,
-      attackerVerifiedCount: 0,
       shotsVerifiedCount: 0,
       combinationsBuilt: 0,
     };
@@ -10932,7 +10521,7 @@ async function runDailyFunnel(
     state.lastScheduledRunDateUtc3 = todayUtc3;
     saveState(state);
 
-    // 10. Full multi-agent Player Markets pipeline (To Be Carded + Score or Assist + 2+ Shots on Target)
+    // 10. Full multi-agent Player Markets pipeline (To Be Carded + 2+ Shots on Target)
     // Pass ALL fused state.fixtures (selection engine prioritizes shortlisted matches + major league fixtures)
     const playerPipelineRes = await runPlayerMarketsPipeline(state, secrets, state.fixtures).catch(
       (err) => ({
@@ -10970,9 +10559,12 @@ async function runDailyFunnel(
       .slice(0, 400);
 
     const attMap = new Map<string, PlayerAttackerPrediction>(
-      (state.attackerPredictions ?? []).filter(keepPendingIfTodayWindowAndMajorValid).map((a) => [a.id, a])
+      (state.attackerPredictions ?? [])
+        .filter((a) => a.marketType === 'SHOTS_ON_TARGET_2_PLUS' && keepPendingIfTodayWindowAndMajorValid(a))
+        .map((a) => [a.id, a])
     );
     for (const ap of playerPipelineRes.attackerRecords) {
+      if (ap.marketType !== 'SHOTS_ON_TARGET_2_PLUS') continue;
       const existingAtt = attMap.get(ap.id);
       if (existingAtt && existingAtt.settlementStatus !== 'PENDING') continue;
       attMap.set(ap.id, ap);
@@ -11000,9 +10592,6 @@ async function runDailyFunnel(
     const verifiedSotCount = playerPipelineRes.attackerRecords.filter(
       (a) => a.marketType === 'SHOTS_ON_TARGET_2_PLUS' && a.verificationStatus === 'VERIFIED'
     ).length;
-    const verifiedGaCount = playerPipelineRes.attackerRecords.filter(
-      (a) => a.marketType === 'SCORE_OR_ASSIST' && a.verificationStatus === 'VERIFIED'
-    ).length;
     const standingsTablesToday = Array.from(fsStandingsMemoryCache.values()).filter(
       (v) => v.dateUtc3 === todayUtc3
     ).length;
@@ -11026,7 +10615,7 @@ async function runDailyFunnel(
       shortlistedCount: shortlisted.length,
       verifiedGoals: verifiedCount,
       verifiedCards: playerPipelineRes.cardVerifiedCount,
-      verifiedAttackers: verifiedGaCount,
+      verifiedAttackers: 0,
       verifiedShots: verifiedSotCount,
       fixtures: state.fixtures,
       activeCompetitionsCount: activeComps.length,
@@ -11042,8 +10631,8 @@ async function runDailyFunnel(
       stage: triggerLabel,
       inputRefs: `${incomingFixtures.length} fetched across ${activeComps.length} leagues (${scheduledToday.length} scored, ${playerPipelineRes.fixturesWithContext} player ctx) -> ${shortlisted.length} balanced shortlist`,
       outputSummary: providerErrors
-        ? `${verifiedCount} goals, ${playerPipelineRes.cardVerifiedCount} cards, ${verifiedGaCount} G/A, ${verifiedSotCount} 2+SoT (${providerErrors.slice(0, 100)})`
-        : `${verifiedCount} goal picks (${rejectedCount} rej) · ${playerPipelineRes.cardVerifiedCount} cards (${playerPipelineRes.cardRejectedCount} rej) · ${verifiedGaCount} G/A · ${verifiedSotCount} 2+SoT.`,
+        ? `${verifiedCount} goals, ${playerPipelineRes.cardVerifiedCount} cards, ${verifiedSotCount} 2+SoT (${providerErrors.slice(0, 100)})`
+        : `${verifiedCount} goal picks (${rejectedCount} rej) · ${playerPipelineRes.cardVerifiedCount} cards (${playerPipelineRes.cardRejectedCount} rej) · ${verifiedSotCount} 2+SoT.`,
       confidence: verifiedCount > 0 ? 0.88 : 0.6,
       evidenceRefs: `${researcher.name}, ${judges.length} Judges`,
       executionStatus: providerErrors && incomingFixtures.length === 0 ? 'FAILED' : 'COMPLETED',
@@ -11070,7 +10659,6 @@ async function runDailyFunnel(
       verifiedCount,
       rejectedCount,
       cardVerifiedCount: playerPipelineRes.cardVerifiedCount,
-      attackerVerifiedCount: verifiedGaCount,
       shotsVerifiedCount: verifiedSotCount,
       combinationsBuilt: specialCombinations.length,
     };
@@ -11186,14 +10774,16 @@ async function runSettlementPass(state: ServerState, secrets: ServerSecrets) {
 }
 
 let lastPlayerRefreshMs = 0;
+let playerRefreshing = false;
+const lineupFixtureAttempts = new Map<string, LineupAttemptState>();
 
 async function runPlayerMarketsRefresh(
   triggerLabel: string,
   state: ServerState,
   secrets: ServerSecrets
 ): Promise<void> {
-  if (pipelineRunning) return;
-  pipelineRunning = true;
+  if (pipelineRunning || playerRefreshing) return;
+  playerRefreshing = true;
   try {
     const nowMs = Date.now();
     const candidatePool = selectPlayerPipelineFixtures(state.fixtures, state.predictions, nowMs);
@@ -11208,8 +10798,8 @@ async function runPlayerMarketsRefresh(
     }
     if (res.attackerRecords.length > 0) {
       state.attackerPredictions = mergeByIdPreferSettled(
-        res.attackerRecords,
-        state.attackerPredictions ?? []
+        res.attackerRecords.filter((a) => a.marketType === 'SHOTS_ON_TARGET_2_PLUS'),
+        (state.attackerPredictions ?? []).filter((a) => a.marketType === 'SHOTS_ON_TARGET_2_PLUS')
       ).slice(0, 400);
     }
     const coordinator = state.agents.find((a) => a.agentCode === 'AGENT_01') || state.agents[0];
@@ -11221,7 +10811,7 @@ async function runPlayerMarketsRefresh(
           agentId: coordinator.id,
           stage: triggerLabel,
           inputRefs: `${res.fixturesWithContext} fixtures with lineup/team news`,
-          outputSummary: `Refreshed player markets: ${res.cardVerifiedCount} cards, ${res.attackerVerifiedCount} attacking/SoT verified.`,
+          outputSummary: `Refreshed player markets: ${res.cardVerifiedCount} cards, ${res.attackerVerifiedCount} 2+ SoT verified.`,
           confidence: res.cardVerifiedCount + res.attackerVerifiedCount > 0 ? 0.85 : 0.55,
           evidenceRefs: 'Player Markets Pipeline',
           executionStatus:
@@ -11237,7 +10827,7 @@ async function runPlayerMarketsRefresh(
     saveState(state);
     void hydrateAssetsWithApiAnything365Scores(state, { maxTeams: 25, maxPlayers: 45 }).catch(() => {});
   } finally {
-    pipelineRunning = false;
+    playerRefreshing = false;
   }
 }
 
@@ -11260,7 +10850,6 @@ function triggerAutoRunIfNeeded(
       (koMs === 0 || koMs > now - 3 * 3_600_000)
     );
   });
-  // Detect if fixtures are entering the ~75 min pre-kickoff official lineup window while player picks are still PROJECTED or missing
   const activeCardsToday = (state.cardPredictions ?? []).filter(
     (c) =>
       c.verificationStatus === 'VERIFIED' &&
@@ -11268,46 +10857,41 @@ function triggerAutoRunIfNeeded(
       c.lineupStatus !== 'SUPERSEDED' &&
       isAllowedKickoffTimeUtc3(c.kickoffIso, todayUtc3)
   );
-  const activeAttackersAllToday = (state.attackerPredictions ?? []).filter(
+  const activeShotsToday = (state.attackerPredictions ?? []).filter(
     (a) =>
+      a.marketType === 'SHOTS_ON_TARGET_2_PLUS' &&
       a.verificationStatus === 'VERIFIED' &&
       a.settlementStatus === 'PENDING' &&
       a.lineupStatus !== 'SUPERSEDED' &&
       isAllowedKickoffTimeUtc3(a.kickoffIso, todayUtc3)
   );
-  const activeScoreAssistToday = activeAttackersAllToday.filter(
-    (a) => a.marketType !== 'SHOTS_ON_TARGET_2_PLUS'
-  );
-  const activeShotsToday = activeAttackersAllToday.filter(
-    (a) => a.marketType === 'SHOTS_ON_TARGET_2_PLUS'
-  );
   const hasEligibleCardFixturesToday = state.fixtures.some(
     (f) =>
       f.matchStatus === 'SCHEDULED' &&
       isAllowedKickoffTimeUtc3(f.kickoffIso, todayUtc3) &&
-      isMajorCardLeague(f.competition)
+      (isAllowedYellowCardCompetition(f.competition) || isMajorCardLeague(f.competition))
   );
-  const lineupWindowDue = state.fixtures.some((f) => {
+  const dueLineupFixtures = state.fixtures.filter((f) => {
     if (f.matchStatus !== 'SCHEDULED') return false;
     if (!isAllowedKickoffTimeUtc3(f.kickoffIso, todayUtc3)) return false;
+    if (!isAllowedYellowCardCompetition(f.competition) && !isMajorCardLeague(f.competition)) return false;
     const koMs = parseIsoEpochOrZero(f.kickoffIso);
     const inWindow = koMs > now + 5 * 60_000 && koMs <= now + 75 * 60_000;
     if (!inWindow) return false;
-    const hasConfirmedCard =
-      !isMajorCardLeague(f.competition) ||
-      activeCardsToday.some((c) => c.fixtureId === f.id && c.lineupStatus === 'CONFIRMED');
-    const hasConfirmedScoreAssist = activeScoreAssistToday.some(
-      (a) => a.fixtureId === f.id && a.lineupStatus === 'CONFIRMED'
-    );
     const hasConfirmedShots = activeShotsToday.some(
       (a) => a.fixtureId === f.id && a.lineupStatus === 'CONFIRMED'
     );
-    return !hasConfirmedCard || !hasConfirmedScoreAssist || !hasConfirmedShots;
+    const hasConfirmedCard = activeCardsToday.some(
+      (c) => c.fixtureId === f.id && c.lineupStatus === 'CONFIRMED'
+    );
+    if (hasConfirmedShots && hasConfirmedCard) return false;
+    return shouldRetryLineupFixture(lineupFixtureAttempts.get(f.id), now);
   });
+  const lineupWindowDue = dueLineupFixtures.length > 0;
   const missingPlayerMarketsToday =
     publicVisibleUpcoming.length > 0 &&
-    ((hasEligibleCardFixturesToday && activeCardsToday.length === 0) ||
-      activeScoreAssistToday.length === 0);
+    hasEligibleCardFixturesToday &&
+    activeShotsToday.length === 0;
 
   const alreadyRanToday = state.lastScheduledRunDateUtc3 === todayUtc3;
   const lastRunMs = state.settings.lastRunIso ? Date.parse(state.settings.lastRunIso) : 0;
@@ -11319,6 +10903,7 @@ function triggerAutoRunIfNeeded(
 
   if (
     !pipelineRunning &&
+    !playerRefreshing &&
     !settlementRunning &&
     state.settings.automationEnabled &&
     hasConfiguredFixtureProvider(state, secrets)
@@ -11331,7 +10916,6 @@ function triggerAutoRunIfNeeded(
           return true;
         }
       } else {
-        // Recover immediately once per boot (and pace retries via lastFetchHadFixtures) if visitor board shows zero picks
         const recoveryCooldownMs = lastFetchHadFixtures ? 5 * 60_000 : 10 * 60_000;
         if (now - lastZeroPublicRecoveryMs > recoveryCooldownMs) {
           lastZeroPublicRecoveryMs = now;
@@ -11352,6 +10936,13 @@ function triggerAutoRunIfNeeded(
         })
       ) {
         lastPlayerRefreshMs = now;
+        for (const df of dueLineupFixtures) {
+          const prev = lineupFixtureAttempts.get(df.id);
+          lineupFixtureAttempts.set(df.id, {
+            attempts: (prev?.attempts ?? 0) + 1,
+            lastAttemptMs: now,
+          });
+        }
         void runPlayerMarketsRefresh(
           lineupWindowDue ? 'LINEUP_WINDOW_REFRESH' : 'PLAYER_MARKETS_BACKFILL',
           state,
@@ -11688,10 +11279,15 @@ async function startServer() {
           c.lineupStatus !== 'SUPERSEDED' &&
           (c.confirmedStarter === true || c.lineupStatus === 'PROJECTED' || c.lineupStatus === 'CONFIRMED') &&
           Boolean(c.playerName) &&
+          isAllowedYellowCardCompetition(c.competition) &&
           (c.settlementStatus !== 'PENDING' ||
             (isAllowedKickoffTimeUtc3(c.kickoffIso, todayUtc3Public) &&
-              isMajorCardLeague(c.competition) &&
-              isEligiblePendingCardPosition(c.position) &&
+              isStrictCardContenderPosition(c.position) &&
+              hasStrictCardDisciplinaryEvidence({
+                yellowCardsSeason: c.yellowCardsSeason,
+                foulsAvg: c.foulsAvg,
+                refereeName: c.refereeName,
+              }) &&
               !isGenericCardExplanation(scrubPublicBookingAngle(c.bookingAngle))))
       )
       .map((c) => ({
@@ -11705,6 +11301,7 @@ async function startServer() {
         playerName: c.playerName,
         playerTeam: c.playerTeam,
         position: c.position,
+        roleTier: c.roleTier ?? getYellowCardRoleTier(c.position) ?? undefined,
         playerPhotoUrl:
           c.playerPhotoUrl ??
           getCachedPlayerPhoto(state, c.playerName, c.playerTeam) ??
@@ -11713,6 +11310,10 @@ async function startServer() {
         apiPlayerId: c.apiPlayerId ?? null,
         foulsAvg: typeof c.foulsAvg === 'number' ? c.foulsAvg : null,
         yellowCardsSeason: typeof c.yellowCardsSeason === 'number' ? c.yellowCardsSeason : null,
+        tacklesAvg: typeof c.tacklesAvg === 'number' ? c.tacklesAvg : null,
+        duelsWonAvg: typeof c.duelsWonAvg === 'number' ? c.duelsWonAvg : null,
+        tacticalZoneSummary: c.tacticalZoneSummary ?? null,
+        heatmapZoneLabel: c.heatmapZoneLabel ?? null,
         confirmedStarter: c.confirmedStarter === true,
         lineupStatus: c.lineupStatus || (c.confirmedStarter ? 'CONFIRMED' : 'PROJECTED'),
         dataBasis: c.dataBasis || (c.confirmedStarter ? 'Official Lineup' : 'Matchday Team News'),
@@ -11749,6 +11350,7 @@ async function startServer() {
     const publicAttackerPredictions: PlayerAttackerPrediction[] = (state.attackerPredictions ?? [])
       .filter(
         (a) =>
+          a.marketType === 'SHOTS_ON_TARGET_2_PLUS' &&
           a.verificationStatus === 'VERIFIED' &&
           a.publishedBeforeKickoff !== false &&
           a.lineupStatus !== 'SUPERSEDED' &&
@@ -11770,10 +11372,7 @@ async function startServer() {
         playerTeam: a.playerTeam,
         position: a.position,
         attackerRole: a.attackerRole || a.position,
-        marketType:
-          a.marketType === 'SHOTS_ON_TARGET_2_PLUS'
-            ? ('SHOTS_ON_TARGET_2_PLUS' as const)
-            : ('SCORE_OR_ASSIST' as const),
+        marketType: 'SHOTS_ON_TARGET_2_PLUS' as const,
         playerPhotoUrl:
           a.playerPhotoUrl ??
           getCachedPlayerPhoto(state, a.playerName, a.playerTeam) ??
@@ -11819,18 +11418,6 @@ async function startServer() {
         updatedAt: a.updatedAt,
       }));
 
-    const verifiedFixtureIds = new Set([
-      ...verifiedPredictions.map((p) => p.fixtureId),
-      ...publicCardPredictions.map((c) => c.fixtureId),
-      ...publicAttackerPredictions.map((a) => a.fixtureId),
-    ]);
-    const publicFixtures = state.fixtures
-      .filter((f) => verifiedFixtureIds.has(f.id))
-      .map((f) => ({
-        ...f,
-        homeCrestUrl: f.homeCrestUrl || getCachedTeamCrest(state, f.homeTeam),
-        awayCrestUrl: f.awayCrestUrl || getCachedTeamCrest(state, f.awayTeam),
-      }));
     const allowedPendingPredIds = new Set(
       verifiedPredictions.filter((p) => isSpecialsQualifiedPick(p)).map((p) => p.id)
     );
@@ -11859,27 +11446,51 @@ async function startServer() {
         );
       }
     }
+
+    // Apply canonical Dec 27+ UTC+3 public accounting epoch across ALL public arrays and metrics
+    // (pre-Dec-27 history remains preserved inside server state for internal auto post-mortem learning)
+    const epochFiltered = filterPublicAccountingRecords(
+      {
+        predictions: verifiedPredictions,
+        combinations: specialCombinationsOnly,
+        cardPredictions: publicCardPredictions,
+        attackerPredictions: publicAttackerPredictions,
+      },
+      PUBLIC_ACCOUNTING_START_DATE
+    );
+    const verifiedFixtureIds = new Set([
+      ...epochFiltered.predictions.map((p) => p.fixtureId),
+      ...epochFiltered.cardPredictions.map((c) => c.fixtureId),
+      ...epochFiltered.attackerPredictions.map((a) => a.fixtureId),
+    ]);
+    const publicFixtures = state.fixtures
+      .filter((f) => verifiedFixtureIds.has(f.id))
+      .map((f) => ({
+        ...f,
+        homeCrestUrl: f.homeCrestUrl || getCachedTeamCrest(state, f.homeTeam),
+        awayCrestUrl: f.awayCrestUrl || getCachedTeamCrest(state, f.awayTeam),
+      }));
     const performance = evaluatePerformance(
-      verifiedPredictions,
-      specialCombinationsOnly,
-      publicCardPredictions,
-      publicAttackerPredictions
+      epochFiltered.predictions,
+      epochFiltered.combinations,
+      epochFiltered.cardPredictions,
+      epochFiltered.attackerPredictions
     );
 
     const dynamicSupportedLeagues = buildActiveCompetitionCatalog(
       SUPPORTED_FREE_COMPETITIONS,
       publicFixtures,
-      verifiedPredictions,
-      publicCardPredictions,
-      publicAttackerPredictions
+      epochFiltered.predictions,
+      epochFiltered.cardPredictions,
+      epochFiltered.attackerPredictions
     );
 
     const payload: PublicDashboardPayload = {
       fixtures: publicFixtures,
-      predictions: verifiedPredictions,
-      cardPredictions: publicCardPredictions,
-      attackerPredictions: publicAttackerPredictions,
-      combinations: specialCombinationsOnly,
+      predictions: epochFiltered.predictions,
+      cardPredictions: epochFiltered.cardPredictions,
+      attackerPredictions: epochFiltered.attackerPredictions,
+      combinations: epochFiltered.combinations,
       performance,
       metadata: {
         lastRunIso: state.settings.lastRunIso,
@@ -11889,11 +11500,13 @@ async function startServer() {
         nextScheduledRunIso: computeNextMidnightUtc3Iso(),
         scheduleTimeUtc3: state.settings.scheduleTimeUtc3 || '00:05',
         slateDateUtc3: todayUtc3Public,
+        accountingStartDateUtc3: PUBLIC_ACCOUNTING_START_DATE,
         coverageNote: sanitizePublicCopy(state.settings.coverageNote),
         supportedLeagues: dynamicSupportedLeagues,
         activeCompetitionsCount: dynamicSupportedLeagues.length,
         activeModelVersion: state.settings.activeModelVersion,
         pipelineUpdating: pipelineRunning,
+        playerRefreshing,
         feedNotice: null,
       },
     };
@@ -12441,9 +12054,6 @@ async function startServer() {
     if (typeof body.cardsThreshold === 'number' && Number.isFinite(body.cardsThreshold)) {
       state.settings.cardsThreshold = Math.min(0.85, Math.max(0.45, body.cardsThreshold));
     }
-    if (typeof body.attackerThreshold === 'number' && Number.isFinite(body.attackerThreshold)) {
-      state.settings.attackerThreshold = Math.min(0.85, Math.max(0.42, body.attackerThreshold));
-    }
     if (typeof body.shotsThreshold === 'number' && Number.isFinite(body.shotsThreshold)) {
       state.settings.shotsThreshold = Math.min(0.85, Math.max(0.4, body.shotsThreshold));
     }
@@ -12470,8 +12080,7 @@ async function startServer() {
     if (state.settings.autoTuneThresholdsEnabled !== false) {
       state.settings.over25Threshold = Math.min(0.58, Math.max(0.5, state.settings.over25Threshold));
       state.settings.bttsThreshold = Math.min(0.58, Math.max(0.5, state.settings.bttsThreshold));
-      state.settings.cardsThreshold = Math.min(0.6, Math.max(0.48, state.settings.cardsThreshold ?? 0.52));
-      state.settings.attackerThreshold = Math.min(0.58, Math.max(0.46, state.settings.attackerThreshold ?? 0.5));
+      state.settings.cardsThreshold = Math.min(0.6, Math.max(0.44, state.settings.cardsThreshold ?? 0.45));
       state.settings.shotsThreshold = Math.min(0.58, Math.max(0.45, state.settings.shotsThreshold ?? 0.48));
     }
     saveState(state);
@@ -12943,8 +12552,7 @@ async function startServer() {
       thresholds: {
         over25Threshold: state.settings.over25Threshold,
         bttsThreshold: state.settings.bttsThreshold,
-        cardsThreshold: state.settings.cardsThreshold ?? 0.52,
-        attackerThreshold: state.settings.attackerThreshold ?? 0.5,
+        cardsThreshold: state.settings.cardsThreshold ?? 0.45,
         shotsThreshold: state.settings.shotsThreshold ?? 0.48,
       },
     });
@@ -12957,7 +12565,6 @@ async function startServer() {
           over25Threshold?: number;
           bttsThreshold?: number;
           cardsThreshold?: number;
-          attackerThreshold?: number;
           shotsThreshold?: number;
         }
       | undefined;
@@ -12986,16 +12593,7 @@ async function startServer() {
         typeof incomingThresholds.cardsThreshold === 'number' &&
         Number.isFinite(incomingThresholds.cardsThreshold)
       ) {
-        state.settings.cardsThreshold = Math.min(0.85, Math.max(0.45, incomingThresholds.cardsThreshold));
-      }
-      if (
-        typeof incomingThresholds.attackerThreshold === 'number' &&
-        Number.isFinite(incomingThresholds.attackerThreshold)
-      ) {
-        state.settings.attackerThreshold = Math.min(
-          0.85,
-          Math.max(0.42, incomingThresholds.attackerThreshold)
-        );
+        state.settings.cardsThreshold = Math.min(0.85, Math.max(0.42, incomingThresholds.cardsThreshold));
       }
       if (
         typeof incomingThresholds.shotsThreshold === 'number' &&
@@ -13120,9 +12718,6 @@ async function startServer() {
       if (typeof rawLedger.settings.cardsThreshold === 'number') {
         state.settings.cardsThreshold = Math.min(0.85, Math.max(0.45, rawLedger.settings.cardsThreshold));
       }
-      if (typeof rawLedger.settings.attackerThreshold === 'number') {
-        state.settings.attackerThreshold = Math.min(0.85, Math.max(0.42, rawLedger.settings.attackerThreshold));
-      }
       if (typeof rawLedger.settings.shotsThreshold === 'number') {
         state.settings.shotsThreshold = Math.min(0.85, Math.max(0.4, rawLedger.settings.shotsThreshold));
       }
@@ -13163,7 +12758,6 @@ async function startServer() {
       attackerPredictionId,
       outcomeStatus,
       settledCardType,
-      settledOutcomeType,
       homeGoals,
       awayGoals,
       matchStatus = 'FINISHED',
@@ -13202,13 +12796,7 @@ async function startServer() {
         return res.status(400).json({ error: 'Valid outcomeStatus (WON/LOST/VOID/POSTPONED) is required.' });
       }
       const nextOutcomeType: AttackerSettlementType =
-        outcomeStatus === 'WON'
-          ? settledOutcomeType === 'TWO_PLUS_SOT' || att.marketType === 'SHOTS_ON_TARGET_2_PLUS'
-            ? 'TWO_PLUS_SOT'
-            : settledOutcomeType === 'ASSIST' || settledOutcomeType === 'GOAL_AND_ASSIST'
-              ? settledOutcomeType
-              : 'GOAL'
-          : 'NONE';
+        outcomeStatus === 'WON' ? 'TWO_PLUS_SOT' : 'NONE';
       state.attackerPredictions = attackers.map((a) =>
         a.id === att.id
           ? {
@@ -13388,7 +12976,7 @@ async function startServer() {
         fx.competitionTier = tierInfo.tier;
       }
       state.cardPredictions = (state.cardPredictions ?? []).filter(
-        (c) => c.settlementStatus !== 'PENDING' || isMajorCardLeague(c.competition)
+        (c) => c.settlementStatus !== 'PENDING' || isAllowedYellowCardCompetition(c.competition)
       );
       state.attackerPredictions = (state.attackerPredictions ?? []).filter(
         (a) => a.settlementStatus !== 'PENDING' || isMajorCardLeague(a.competition)
@@ -13729,7 +13317,7 @@ async function runPastCardsAuditAndRepair(
   const beforeCardsLen = (state.cardPredictions ?? []).length;
   const beforeAttLen = (state.attackerPredictions ?? []).length;
   state.cardPredictions = (state.cardPredictions ?? []).filter(
-    (c) => c.settlementStatus !== 'PENDING' || isMajorCardLeague(c.competition)
+    (c) => c.settlementStatus !== 'PENDING' || isAllowedYellowCardCompetition(c.competition)
   );
   state.attackerPredictions = (state.attackerPredictions ?? []).filter(
     (a) => a.settlementStatus !== 'PENDING' || isMajorCardLeague(a.competition)
@@ -13806,17 +13394,6 @@ async function runPastCardsAuditAndRepair(
         att.playerName,
         att.playerTeam,
         att.marketType,
-        att.matchDateUtc3
-      ).catch(() => null);
-      if (res && (res.status === 'WON' || res.status === 'LOST' || res.status === 'VOID')) settled = res;
-    }
-    if (!settled && fx.flashscoreMatchId && att.marketType !== 'SHOTS_ON_TARGET_2_PLUS') {
-      const res = await settleAttackerFromFlashscore(
-        fx.flashscoreMatchId,
-        att.playerName,
-        att.playerTeam,
-        att.homeTeam,
-        att.awayTeam,
         att.matchDateUtc3
       ).catch(() => null);
       if (res && (res.status === 'WON' || res.status === 'LOST' || res.status === 'VOID')) settled = res;

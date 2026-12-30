@@ -360,6 +360,7 @@ export function computePostMortemMemoryStats(
   );
   const settledAttackers = attackerPredictions.filter(
     (a) =>
+      a.marketType === 'SHOTS_ON_TARGET_2_PLUS' &&
       a.verificationStatus === 'VERIFIED' &&
       a.publishedBeforeKickoff !== false &&
       a.lineupStatus !== 'SUPERSEDED' &&
@@ -374,10 +375,7 @@ export function computePostMortemMemoryStats(
     ...settledGoals.map((p) => ({ key: p.market, won: p.settlementStatus === 'WON' })),
     ...settledCards.map((c) => ({ key: 'PLAYER_CARD', won: c.settlementStatus === 'WON' })),
     ...settledAttackers.map((a) => ({
-      key:
-        a.marketType === 'SHOTS_ON_TARGET_2_PLUS'
-          ? 'SHOTS_ON_TARGET_2_PLUS'
-          : 'SCORE_OR_ASSIST',
+      key: 'SHOTS_ON_TARGET_2_PLUS',
       won: a.settlementStatus === 'WON',
     })),
   ];
@@ -525,14 +523,14 @@ export function computePostMortemMemoryStats(
     }
   }
 
-  // Market-scoped rules per player competition so e.g. Score/Assist misses never block Cards
+  // Market-scoped rules per player competition so 2+ SoT misses never block Cards
   const byMarketComp = tallyBuckets([
     ...settledCards.map((c) => ({
       key: `PLAYER_CARD::${c.competition || 'Unknown'}`,
       won: c.settlementStatus === 'WON',
     })),
     ...settledAttackers.map((a) => ({
-      key: `${a.marketType === 'SHOTS_ON_TARGET_2_PLUS' ? 'SHOTS_ON_TARGET_2_PLUS' : 'SCORE_OR_ASSIST'}::${a.competition || 'Unknown'}`,
+      key: `SHOTS_ON_TARGET_2_PLUS::${a.competition || 'Unknown'}`,
       won: a.settlementStatus === 'WON',
     })),
   ]);
@@ -643,13 +641,13 @@ export function evaluatePostMortemRiskGate(
 }
 
 /**
- * Deterministic Post-Mortem risk gate for Player Markets (Cards, Score/Assist, 2+ SoT).
+ * Deterministic Post-Mortem risk gate for Player Markets (Cards and 2+ SoT).
  */
 export function evaluatePlayerPostMortemRiskGate(
   competition: string,
   baseProbability: number,
   memory: PostMortemStructuredMemory | undefined | null,
-  marketType?: 'PLAYER_CARD' | 'SCORE_OR_ASSIST' | 'SHOTS_ON_TARGET_2_PLUS'
+  marketType?: 'PLAYER_CARD' | 'SHOTS_ON_TARGET_2_PLUS'
 ): RiskGateEvaluation {
   const matchedReasons: string[] = [];
   let totalPenalty = 0;

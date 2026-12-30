@@ -23,12 +23,13 @@ import {
 } from './services/firebase';
 import { mergePublicCollectionsPreferSettled } from './engine/persistenceHelpers';
 import { mergeRunMetadata } from './engine/pipelineReliability';
-import { evaluatePerformance } from './engine/performanceEvaluator';
+import { evaluatePerformance, filterPublicAccountingRecords } from './engine/performanceEvaluator';
 import {
   isAllowedKickoffTimeUtc3,
+  isAllowedYellowCardCompetition,
   isEligiblePendingCardPosition,
   isGenericCardExplanation,
-  isMajorCardLeague,
+  PUBLIC_ACCOUNTING_START_DATE,
   resolveActiveSlateDateUtc3,
 } from './engine/dailyWindowAndCardRules';
 import { parseFriendlyError } from './utils/errorHelpers';
@@ -103,7 +104,9 @@ function readCachedHistory(): CachedPublicHistory {
         ? parsed.cardPredictions.filter((c) => c.lineupStatus !== 'SUPERSEDED')
         : [],
       attackerPredictions: Array.isArray(parsed.attackerPredictions)
-        ? parsed.attackerPredictions.filter((a) => a.lineupStatus !== 'SUPERSEDED')
+        ? parsed.attackerPredictions.filter(
+            (a) => a.lineupStatus !== 'SUPERSEDED' && a.marketType === 'SHOTS_ON_TARGET_2_PLUS'
+          )
         : [],
       combinations: Array.isArray(parsed.combinations) ? parsed.combinations : [],
       fixtures: Array.isArray(parsed.fixtures) ? parsed.fixtures : [],
@@ -134,7 +137,10 @@ function savePublicHistoryCache(payload: PublicDashboardPayload) {
       ),
       localAttackers: cached.attackerPredictions ?? [],
       incomingAttackers: (payload.attackerPredictions ?? []).filter(
-        (a) => a.verificationStatus === 'VERIFIED' && a.lineupStatus !== 'SUPERSEDED'
+        (a) =>
+          a.verificationStatus === 'VERIFIED' &&
+          a.lineupStatus !== 'SUPERSEDED' &&
+          a.marketType === 'SHOTS_ON_TARGET_2_PLUS'
       ),
       localCombinations: cached.combinations,
       incomingCombinations: payload.combinations,
@@ -231,7 +237,7 @@ function mergeSources(
       Number.isFinite(ko) &&
       ko >= minPendingEpoch &&
       isAllowedKickoffTimeUtc3(c.kickoffIso, todayUtc3) &&
-      isMajorCardLeague(c.competition) &&
+      isAllowedYellowCardCompetition(c.competition) &&
       isEligiblePendingCardPosition(c.position) &&
       !isGenericCardExplanation(c.bookingAngle)
     );
@@ -239,6 +245,7 @@ function mergeSources(
   const isPendingAttackerAllowed = (a: PlayerAttackerPrediction): boolean => {
     const ko = Date.parse(a.kickoffIso);
     return (
+      a.marketType === 'SHOTS_ON_TARGET_2_PLUS' &&
       Number.isFinite(ko) &&
       ko >= minPendingEpoch &&
       isAllowedKickoffTimeUtc3(a.kickoffIso, todayUtc3)
@@ -361,6 +368,7 @@ function mergeSources(
       new Date().toISOString(),
     scheduleTimeUtc3: apiData?.metadata?.scheduleTimeUtc3 || fsData?.metadata?.scheduleTimeUtc3 || '00:00',
     slateDateUtc3: todayUtc3,
+    accountingStartDateUtc3: PUBLIC_ACCOUNTING_START_DATE,
     coverageNote:
       apiData?.metadata?.coverageNote ||
       fsData?.metadata?.coverageNote ||
@@ -369,6 +377,7 @@ function mergeSources(
     activeModelVersion:
       apiData?.metadata?.activeModelVersion || fsData?.metadata?.activeModelVersion || 'v3.3-auto',
     pipelineUpdating: Boolean(apiData?.metadata?.pipelineUpdating),
+    playerRefreshing: Boolean(apiData?.metadata?.playerRefreshing),
     feedNotice: apiData?.metadata?.feedNotice ?? null,
   };
 
@@ -463,20 +472,30 @@ function mergeSources(
     }
   }
   const mergedAttackerPredictions = Array.from(attackerMap.values())
-    .filter((a) => a.lineupStatus !== 'SUPERSEDED')
+    .filter((a) => a.lineupStatus !== 'SUPERSEDED' && a.marketType === 'SHOTS_ON_TARGET_2_PLUS')
     .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
+
+  const epochFiltered = filterPublicAccountingRecords(
+    {
+      predictions: mergedPredictions,
+      cardPredictions: mergedCardPredictions,
+      attackerPredictions: mergedAttackerPredictions,
+      combinations: mergedCombinations,
+    },
+    PUBLIC_ACCOUNTING_START_DATE
+  );
 
   return {
     fixtures: Array.from(fixMap.values()),
-    predictions: mergedPredictions,
-    cardPredictions: mergedCardPredictions,
-    attackerPredictions: mergedAttackerPredictions,
-    combinations: mergedCombinations,
+    predictions: epochFiltered.predictions,
+    cardPredictions: epochFiltered.cardPredictions,
+    attackerPredictions: epochFiltered.attackerPredictions,
+    combinations: epochFiltered.combinations,
     performance: evaluatePerformance(
-      mergedPredictions,
-      mergedCombinations,
-      mergedCardPredictions,
-      mergedAttackerPredictions
+      epochFiltered.predictions,
+      epochFiltered.combinations,
+      epochFiltered.cardPredictions,
+      epochFiltered.attackerPredictions
     ),
     metadata: fallbackMeta,
   };
@@ -788,9 +807,9 @@ export const App: React.FC = () => {
     : undefined;
 
   return (
-    <div className="relative min-h-screen flex flex-col pb-24 sm:pb-8">
+    <div className="relative min-h-screen flex flex-col pb-24 sm:pb-8 overflow-x-clip">
       <StadiumBackdrop activeTab={activeTab} />
-      <div className="relative z-10 min-h-screen flex flex-col">
+      <div className="relative z-10 min-h-screen flex flex-col min-w-0">
         <a href="#main-content" className="skip-link">Skip to content</a>
         {/* High-Contrast Smoked-Glass Top Editorial Bar */}
         <header

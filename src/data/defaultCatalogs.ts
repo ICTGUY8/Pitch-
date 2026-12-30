@@ -33,7 +33,6 @@ export function buildDefaultSettings(): PipelineSettings {
     over25Threshold: 0.52,
     bttsThreshold: 0.52,
     cardsThreshold: 0.52,
-    attackerThreshold: 0.5,
     shotsThreshold: 0.48,
     scheduleTimeUtc3: '00:05',
     automationEnabled: true,

@@ -181,12 +181,11 @@ describe('persistenceHelpers', () => {
     assert.equal(kept.length, 351);
   });
 
-  it('compacts Post-Mortem lessons evenly across all 5 markets including Cards and Shots', () => {
+  it('compacts Post-Mortem lessons evenly across all 4 active markets including Cards and Shots', () => {
     const markets: PostMortemMarket[] = [
       'OVER_2_5',
       'BTTS_YES',
       'PLAYER_CARD',
-      'SCORE_OR_ASSIST',
       'SHOTS_ON_TARGET_2_PLUS',
     ];
     const allLessons: PostMortemLesson[] = [];

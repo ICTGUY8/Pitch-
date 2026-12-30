@@ -96,6 +96,11 @@ export interface FotMobLineupPlayer {
   id: number | null;
   name: string;
   positionId: number | null;
+  usualPlayingPositionId?: number | null;
+  verticalLayout?: number | null;
+  horizontalLayout?: number | null;
+  shirtNumber?: number | null;
+  tacticalSlot?: string | null;
   rating: number | null;
 }
 
@@ -115,6 +120,10 @@ export interface FotMobPlayerMatchRow {
   shotsTotal: number;
   shotsOnTarget: number;
   foulsCommitted: number | null;
+  tacklesSucceeded?: number | null;
+  duelsWon?: number | null;
+  duelsLost?: number | null;
+  interceptions?: number | null;
   yellowCards: number;
   redCards: number;
 }
@@ -125,6 +134,8 @@ export interface FotMobMatchSsrParsed {
   awayTeam: string;
   homeTeamId: number | null;
   awayTeamId: number | null;
+  homeFormation?: string | null;
+  awayFormation?: string | null;
   finished: boolean;
   started: boolean;
   homeGoals: number | null;
@@ -163,6 +174,7 @@ export const FOTMOB_LEAGUE_CATALOG: FotMobLeagueSeed[] = [
   { id: 53, slug: 'ligue-1', countryAliases: ['france', 'fra'], nameAliases: ['ligue 1'], priority: 1 },
   { id: 42, slug: 'champions-league', countryAliases: ['europe', 'uefa', 'world', 'int'], nameAliases: ['champions league'], priority: 1 },
   { id: 73, slug: 'europa-league', countryAliases: ['europe', 'uefa', 'world', 'int'], nameAliases: ['europa league'], priority: 1 },
+  { id: 77, slug: 'world-cup', countryAliases: ['world', 'fifa', 'int', 'international'], nameAliases: ['world cup', 'fifa world cup'], priority: 1 },
   { id: 10216, slug: 'conference-league', countryAliases: ['europe', 'uefa', 'world', 'int'], nameAliases: ['conference league'], priority: 2 },
   { id: 48, slug: 'championship', countryAliases: ['england', 'eng'], nameAliases: ['championship'], priority: 2 },
   { id: 57, slug: 'eredivisie', countryAliases: ['netherlands', 'ned', 'holland'], nameAliases: ['eredivisie'], priority: 2 },
@@ -206,6 +218,182 @@ export function mapFotMobPositionId(positionId: number | null | undefined): stri
   if (positionId < 80) return 'Midfielder';
   if (positionId < 95) return 'Attacking Midfielder';
   return 'Forward';
+}
+
+function normalizeCoordNumber(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (val && typeof val === 'object') {
+    const obj = val as Record<string, unknown>;
+    for (const k of ['x', 'y', 'value', 'position', 'left', 'top']) {
+      if (typeof obj[k] === 'number' && Number.isFinite(obj[k])) return obj[k] as number;
+    }
+  }
+  return toFiniteNum(val);
+}
+
+/**
+ * Resolves exact sided tactical slots (GK, LB, LWB, LCB, RCB, RB, RWB, CDM, LCM, RCM, CAM, LW, RW, ST)
+ * from FotMob starting XI formation string + verticalLayout / horizontalLayout coordinates + positionId.
+ * Falls back safely to mapFotMobPositionId when coordinates/formation are missing.
+ */
+export function resolveFotMobLineupTacticalSlots(
+  starters: FotMobLineupPlayer[],
+  formation?: string | null
+): FotMobLineupPlayer[] {
+  if (!Array.isArray(starters) || starters.length === 0) return starters;
+
+  // Group outfield players into tactical lines by formation counts (e.g. "4-2-3-1" -> [4, 2, 3, 1])
+  const parsedLines = String(formation || '')
+    .split(/[-–\s]+/)
+    .map((part) => Number(part.trim()))
+    .filter((n) => Number.isFinite(n) && n >= 1 && n <= 6);
+  const formationSum = parsedLines.reduce((acc, n) => acc + n, 0);
+
+  const nonGk = starters.filter((p) => {
+    if (p.positionId != null && p.positionId < 20) return false;
+    return true;
+  });
+
+  // Sort outfield players either using verticalLayout (ascending back -> front) or original lineup order
+  const hasVerticalCoords = nonGk.every((p) => typeof p.verticalLayout === 'number' && Number.isFinite(p.verticalLayout));
+  const hasHorizontalCoords = nonGk.every((p) => typeof p.horizontalLayout === 'number' && Number.isFinite(p.horizontalLayout));
+
+  const assigned = new Map<string, string>();
+  const keyOf = (p: FotMobLineupPlayer, idx: number) => `${p.id ?? p.name}_${idx}`;
+
+  if (parsedLines.length >= 2 && formationSum === nonGk.length) {
+    // Build ordered lines back-to-front
+    const orderedOutfield = hasVerticalCoords
+      ? [...nonGk].sort((a, b) => (a.verticalLayout ?? 0) - (b.verticalLayout ?? 0))
+      : [...nonGk];
+
+    let cursor = 0;
+    const lineCount = parsedLines.length;
+    parsedLines.forEach((size, lineIdx) => {
+      const slice = orderedOutfield.slice(cursor, cursor + size);
+      cursor += size;
+      // Sort across pitch width left -> right
+      const across = hasHorizontalCoords
+        ? [...slice].sort((a, b) => (a.horizontalLayout ?? 0) - (b.horizontalLayout ?? 0))
+        : slice;
+
+      const isBackLine = lineIdx === 0;
+      const isFrontLine = lineIdx === lineCount - 1;
+      const isAttackingMidLine = lineCount >= 4 && lineIdx === lineCount - 2;
+      const isHoldingLine = lineCount >= 4 && lineIdx === 1;
+
+      across.forEach((player, posIdx) => {
+        let slot: string | null = null;
+        if (isBackLine) {
+          if (size === 4) slot = ['LB', 'LCB', 'RCB', 'RB'][posIdx] ?? 'Defender';
+          else if (size === 5) slot = ['LWB', 'LCB', 'CB', 'RCB', 'RWB'][posIdx] ?? 'Defender';
+          else if (size === 3) slot = ['LCB', 'CB', 'RCB'][posIdx] ?? 'Defender';
+          else if (size === 2) slot = ['LCB', 'RCB'][posIdx] ?? 'Defender';
+        } else if (isFrontLine) {
+          if (size === 3) slot = ['LW', 'ST', 'RW'][posIdx] ?? 'Forward';
+          else if (size === 2) slot = ['ST', 'ST'][posIdx] ?? 'Forward';
+          else slot = 'ST';
+        } else if (isAttackingMidLine) {
+          if (size === 3) slot = ['LW', 'CAM', 'RW'][posIdx] ?? 'Attacking Midfielder';
+          else if (size === 2) slot = ['CAM', 'CAM'][posIdx] ?? 'Attacking Midfielder';
+          else slot = 'CAM';
+        } else if (isHoldingLine) {
+          if (size === 2) slot = ['CDM', 'CDM'][posIdx] ?? 'CDM';
+          else if (size === 1) slot = 'CDM';
+          else if (size === 3) slot = ['LCM', 'CDM', 'RCM'][posIdx] ?? 'Midfielder';
+          else if (size === 4) slot = ['LWB', 'LCM', 'RCM', 'RWB'][posIdx] ?? 'Midfielder';
+        } else {
+          // Standard midfield line (e.g., 4-3-3 middle 3, 4-4-2 middle 4, 3-5-2 middle 5)
+          if (size === 3) slot = ['LCM', 'CDM', 'RCM'][posIdx] ?? 'Midfielder';
+          else if (size === 2) slot = ['LCM', 'RCM'][posIdx] ?? 'Midfielder';
+          else if (size === 4) slot = ['LM', 'LCM', 'RCM', 'RM'][posIdx] ?? 'Midfielder';
+          else if (size === 5) slot = ['LWB', 'LCM', 'CDM', 'RCM', 'RWB'][posIdx] ?? 'Midfielder';
+          else if (size === 1) slot = 'CDM';
+        }
+        if (slot) {
+          assigned.set(`${player.id ?? ''}|${player.name}`, slot);
+        }
+      });
+    });
+  }
+
+  return starters.map((p, idx) => {
+    const exact = assigned.get(`${p.id ?? ''}|${p.name}`);
+    if (p.positionId != null && p.positionId < 20) {
+      return { ...p, tacticalSlot: 'GK' };
+    }
+    if (exact) {
+      return { ...p, tacticalSlot: exact };
+    }
+    // Check explicit broad slot fallback if positionId exists
+    void keyOf(p, idx);
+    const fallback = mapFotMobPositionId(p.positionId ?? p.usualPlayingPositionId);
+    return { ...p, tacticalSlot: fallback === 'Attacking Midfielder' ? 'CAM' : fallback };
+  });
+}
+
+/**
+ * Best-effort parser for FotMob `/api/data/heatmap/match/{matchId}/heatmaps` payloads.
+ * Maps normalized touch coordinates (x: 0..100 or 0..1 back->front, y: 0..100 or 0..1 left->right)
+ * into a concise human-readable tactical zone label per playerId.
+ */
+export function parseFotMobMatchHeatmaps(payload: unknown): Map<number, string> {
+  const result = new Map<number, string>();
+  if (!payload || typeof payload !== 'object') return result;
+
+  const visitEntries = (node: unknown) => {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const pid = toFiniteNum(rec.playerId ?? rec.id);
+        const rawPoints = rec.points ?? rec.touches ?? rec.heatMap ?? rec.heatmap ?? rec.coords;
+        if (pid !== null && Array.isArray(rawPoints) && rawPoints.length >= 3) {
+          let sumX = 0;
+          let sumY = 0;
+          let count = 0;
+          let maxCoord = 1;
+          for (const pt of rawPoints) {
+            if (!pt || typeof pt !== 'object') continue;
+            const p = pt as Record<string, unknown>;
+            const x = toFiniteNum(p.x ?? p.left);
+            const y = toFiniteNum(p.y ?? p.top);
+            if (x === null || y === null) continue;
+            if (Math.abs(x) > maxCoord) maxCoord = Math.abs(x);
+            if (Math.abs(y) > maxCoord) maxCoord = Math.abs(y);
+            sumX += x;
+            sumY += y;
+            count++;
+          }
+          if (count >= 3) {
+            const normScale = maxCoord <= 1.2 ? 1 : maxCoord <= 105 ? 100 : 120;
+            const avgX = sumX / count / normScale;
+            const avgY = sumY / count / normScale;
+            const lateral = avgY < 0.34 ? 'Left flank' : avgY > 0.66 ? 'Right flank' : 'Central';
+            const depth =
+              avgX < 0.35
+                ? 'defensive third'
+                : avgX > 0.66
+                  ? 'final third'
+                  : 'midfield zone';
+            const label =
+              lateral === 'Central'
+                ? `Central ${depth}`
+                : `${lateral} (${depth})`;
+            result.set(pid, label);
+          }
+        }
+      }
+      return;
+    }
+    for (const val of Object.values(node as Record<string, unknown>)) {
+      if (val && typeof val === 'object') visitEntries(val);
+    }
+  };
+
+  visitEntries(payload);
+  return result;
 }
 
 export function resolveFotMobLeagueEntry(competitionName: string): FotMobLeagueSeed | null {
@@ -255,6 +443,7 @@ export function resolveFotMobLeagueEntry(competitionName: string): FotMobLeagueS
       entry.id === 55 ||
       entry.id === 42 ||
       entry.id === 73 ||
+      entry.id === 77 ||
       entry.id === 10216 ||
       entry.id === 57 ||
       entry.id === 61 ||
@@ -752,7 +941,10 @@ export function parseFotMobMatchSsr(html: string): FotMobMatchSsrParsed | null {
     });
   }
 
-  // Lineups + unavailable/injuries
+  // Lineups + formation geometry + unavailable/injuries
+  const homeFormation = content.lineup?.homeTeam?.formation ? String(content.lineup.homeTeam.formation).trim() : null;
+  const awayFormation = content.lineup?.awayTeam?.formation ? String(content.lineup.awayTeam.formation).trim() : null;
+
   const mapLineupList = (arr: unknown): FotMobLineupPlayer[] =>
     Array.isArray(arr)
       ? arr
@@ -763,6 +955,11 @@ export function parseFotMobMatchSsr(html: string): FotMobMatchSsrParsed | null {
               id: toFiniteNum(p?.id),
               name,
               positionId: toFiniteNum(p?.positionId),
+              usualPlayingPositionId: toFiniteNum(p?.usualPlayingPositionId),
+              verticalLayout: normalizeCoordNumber(p?.verticalLayout),
+              horizontalLayout: normalizeCoordNumber(p?.horizontalLayout),
+              shirtNumber: toFiniteNum(p?.shirtNumber),
+              tacticalSlot: null,
               rating: toFiniteNum(p?.performance?.rating),
             };
           })
@@ -775,8 +972,14 @@ export function parseFotMobMatchSsr(html: string): FotMobMatchSsrParsed | null {
           .filter((n) => n.length >= 2)
       : [];
 
-  const homeStarters = mapLineupList(content.lineup?.homeTeam?.starters);
-  const awayStarters = mapLineupList(content.lineup?.awayTeam?.starters);
+  const homeStarters = resolveFotMobLineupTacticalSlots(
+    mapLineupList(content.lineup?.homeTeam?.starters),
+    homeFormation
+  );
+  const awayStarters = resolveFotMobLineupTacticalSlots(
+    mapLineupList(content.lineup?.awayTeam?.starters),
+    awayFormation
+  );
   const homeUnavailable = mapUnavailable(content.lineup?.homeTeam?.unavailable);
   const awayUnavailable = mapUnavailable(content.lineup?.awayTeam?.unavailable);
 
@@ -848,6 +1051,10 @@ export function parseFotMobMatchSsr(html: string): FotMobMatchSsrParsed | null {
       shotsTotal: shotData?.total ?? readPStat('total_shots') ?? 0,
       shotsOnTarget: shotData?.onTarget ?? readPStat('ShotsOnTarget') ?? 0,
       foulsCommitted: readPStat('fouls'),
+      tacklesSucceeded: readPStat('tackles_succeeded') ?? readPStat('tackles'),
+      duelsWon: readPStat('duel_won') ?? readPStat('duels_won'),
+      duelsLost: readPStat('duel_lost') ?? readPStat('duels_lost'),
+      interceptions: readPStat('interceptions'),
       yellowCards: cardData?.yc ?? 0,
       redCards: cardData?.rc ?? 0,
     });
@@ -877,6 +1084,8 @@ export function parseFotMobMatchSsr(html: string): FotMobMatchSsrParsed | null {
     awayTeam,
     homeTeamId,
     awayTeamId,
+    homeFormation,
+    awayFormation,
     finished,
     started,
     homeGoals,

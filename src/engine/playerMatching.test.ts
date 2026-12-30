@@ -2,12 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildMatchParticipants,
-  classifyAttackerEventOutcome,
   classifyCardEventOutcome,
   classifyShotsOnTargetOutcome,
   didPlayerAppearInMatch,
   extractApiPlayerPhotoUrl,
-  isKeyAttackingCandidate,
   isKeyShotTargetCandidate,
   matchPlayerIdentity,
   normalizePlayerToken,
@@ -90,43 +88,6 @@ test('classifyCardEventOutcome handles yellow, second yellow, and straight red e
   );
 });
 
-test('classifyAttackerEventOutcome grades goals, assists, both, and ignores own goals / missed penalties', () => {
-  const events = [
-    {
-      type: 'Goal',
-      detail: 'Normal Goal',
-      team: { name: 'Arsenal' },
-      player: { name: 'B. Saka' },
-      assist: { name: 'M. Ødegaard' },
-    },
-    {
-      type: 'Goal',
-      detail: 'Penalty',
-      team: { name: 'Arsenal' },
-      player: { name: 'M. Ødegaard' },
-      assist: { name: null },
-    },
-    {
-      type: 'Goal',
-      detail: 'Own Goal',
-      team: { name: 'Arsenal' },
-      player: { name: 'D. Rice' },
-      assist: { name: null },
-    },
-    {
-      type: 'Goal',
-      detail: 'Missed Penalty',
-      team: { name: 'Arsenal' },
-      player: { name: 'G. Jesus' },
-      assist: { name: null },
-    },
-  ];
-  assert.equal(classifyAttackerEventOutcome(events, 'Bukayo Saka', 'Arsenal FC'), 'GOAL');
-  assert.equal(classifyAttackerEventOutcome(events, 'Martin Odegaard', 'Arsenal FC'), 'GOAL_AND_ASSIST');
-  assert.equal(classifyAttackerEventOutcome(events, 'Declan Rice', 'Arsenal FC'), 'NONE');
-  assert.equal(classifyAttackerEventOutcome(events, 'Gabriel Jesus', 'Arsenal FC'), 'NONE');
-});
-
 test('buildMatchParticipants & didPlayerAppearInMatch track starters and incoming subs (not outgoing)', () => {
   const lineups = [
     { team: { name: 'Arsenal' }, startXI: [{ player: { name: 'B. Saka' } }] },
@@ -147,77 +108,68 @@ test('buildMatchParticipants & didPlayerAppearInMatch track starters and incomin
   assert.equal(didPlayerAppearInMatch(participants, 'Cole Palmer', 'Arsenal'), false);
 });
 
-test('isKeyAttackingCandidate rejects keepers and backs non-attackers only with real G/A output', () => {
-  assert.equal(isKeyAttackingCandidate({ position: 'Goalkeeper', goals: 0, assists: 0 }), false);
-  assert.equal(isKeyAttackingCandidate({ position: 'Center-Back', goals: 0, assists: 0 }), false);
-  assert.equal(isKeyAttackingCandidate({ position: 'Striker', goals: 0, assists: 0 }), true);
-  assert.equal(isKeyAttackingCandidate({ position: 'Attacking Midfielder', goals: 0, assists: 0 }), true);
-  assert.equal(isKeyAttackingCandidate({ position: 'Central Midfielder', goals: 1, assists: 0 }), true);
-  assert.equal(isKeyAttackingCandidate({ position: 'Wing-Back', goals: 1, assists: 2 }), true);
-});
-
-test('isEligibleVerifiedPlayerPick and evaluatePerformance include PROJECTED and CONFIRMED cards & attackers', () => {
+test('isEligibleVerifiedPlayerPick and evaluatePerformance include PROJECTED and CONFIRMED cards & 2+ SoT picks', () => {
   const card: PlayerCardPrediction = {
     id: 'card-1',
     fixtureId: 'fix-1',
     homeTeam: 'Arsenal',
     awayTeam: 'Chelsea',
     competition: 'Premier League',
-    kickoffIso: '2026-12-22T19:00:00Z',
-    matchDateUtc3: '2026-12-22',
+    kickoffIso: '2026-12-28T19:00:00Z',
+    matchDateUtc3: '2026-12-28',
     playerName: 'Declan Rice',
     playerTeam: 'Arsenal',
-    position: 'Midfielder',
+    position: 'CDM',
     confirmedStarter: false,
     lineupStatus: 'PROJECTED',
-    bookingAngle: 'High midfield duel load.',
+    bookingAngle: 'High midfield duel load with 4 yellows this season.',
     bookingProbability: 0.45,
     verificationStatus: 'VERIFIED',
     settlementStatus: 'WON',
     settledCardType: 'YELLOW',
     publishedBeforeKickoff: true,
-    createdAt: '2026-12-22T09:00:00Z',
-    updatedAt: '2026-12-22T21:00:00Z',
+    createdAt: '2026-12-28T09:00:00Z',
+    updatedAt: '2026-12-28T21:00:00Z',
   };
 
-  const attacker: PlayerAttackerPrediction = {
-    id: 'att-1',
+  const shooter: PlayerAttackerPrediction = {
+    id: 'shot-1',
     fixtureId: 'fix-1',
     homeTeam: 'Arsenal',
     awayTeam: 'Chelsea',
     competition: 'Premier League',
-    kickoffIso: '2026-12-22T19:00:00Z',
-    matchDateUtc3: '2026-12-22',
+    kickoffIso: '2026-12-28T19:00:00Z',
+    matchDateUtc3: '2026-12-28',
     playerName: 'Bukayo Saka',
     playerTeam: 'Arsenal',
     position: 'Winger',
-    marketType: 'SCORE_OR_ASSIST',
+    marketType: 'SHOTS_ON_TARGET_2_PLUS',
     confirmedStarter: true,
     lineupStatus: 'CONFIRMED',
-    flairAngle: 'Direct threat cutting inside on left foot.',
+    flairAngle: 'Direct shooting threat cutting inside on left foot.',
     goalAssistProbability: 0.55,
     verificationStatus: 'VERIFIED',
     settlementStatus: 'LOST',
     settledOutcomeType: 'NONE',
     publishedBeforeKickoff: true,
-    createdAt: '2026-12-22T09:00:00Z',
-    updatedAt: '2026-12-22T21:00:00Z',
+    createdAt: '2026-12-28T09:00:00Z',
+    updatedAt: '2026-12-28T21:00:00Z',
   };
 
   const match: MatchPrediction[] = [];
   const combos: OddsCombination[] = [];
 
   assert.equal(isEligibleVerifiedPlayerPick(card), true);
-  assert.equal(isEligibleVerifiedPlayerPick(attacker), true);
+  assert.equal(isEligibleVerifiedPlayerPick(shooter), true);
 
-  const perf = evaluatePerformance(match, combos, [card], [attacker]);
+  const perf = evaluatePerformance(match, combos, [card], [shooter]);
   assert.equal(perf.settledCount, 2);
   assert.equal(perf.wonCount, 1);
   assert.equal(perf.lostCount, 1);
   assert.equal(perf.cardSettledCount, 1);
   assert.equal(perf.cardHitRate, 100);
-  assert.equal(perf.attackerSettledCount, 1);
-  assert.equal(perf.attackerHitRate, 0);
+  assert.equal(perf.shotsSettledCount, 1);
+  assert.equal(perf.shotsHitRate, 0);
   assert.equal(perf.hitRatePercent, 50);
 });
 
@@ -269,11 +221,10 @@ test('classifyShotsOnTargetOutcome grades 2+ SoT wins, 0-1 SoT losses, and DNP a
   assert.equal(missingMatchData.status, 'UNVERIFIED');
 });
 
-test('isKeyShotTargetCandidate & isKeyAttackingCandidate honor shotsOnTargetAvg telemetry', () => {
+test('isKeyShotTargetCandidate honors shotsOnTargetAvg telemetry', () => {
   assert.equal(isKeyShotTargetCandidate({ position: 'Goalkeeper', shotsOnTargetAvg: 1.5 }), false);
   assert.equal(isKeyShotTargetCandidate({ position: 'Defender', shotsOnTargetAvg: 0.2 }), false);
   assert.equal(isKeyShotTargetCandidate({ position: 'Midfielder', goals: 0, shotsOnTargetAvg: 0.62 }), true);
-  assert.equal(isKeyAttackingCandidate({ position: 'Midfielder', goals: 0, assists: 0, shotsOnTargetAvg: 0.58 }), true);
   assert.equal(isKeyShotTargetCandidate({ position: 'Defender', shotsOnTargetAvg: 0.8 }), true);
 });
 
@@ -285,8 +236,8 @@ test('reconcileProjectedPickWithOfficialLineup upgrades confirmed starters, supe
       homeTeam: 'Real Madrid',
       awayTeam: 'Barcelona',
       competition: 'La Liga',
-      kickoffIso: '2026-12-22T20:00:00Z',
-      matchDateUtc3: '2026-12-22',
+      kickoffIso: '2026-12-28T20:00:00Z',
+      matchDateUtc3: '2026-12-28',
       playerName: 'Kylian Mbappe',
       playerTeam: 'Real Madrid',
       position: 'Forward',
@@ -298,8 +249,8 @@ test('reconcileProjectedPickWithOfficialLineup upgrades confirmed starters, supe
       verificationStatus: 'VERIFIED',
       settlementStatus: 'PENDING',
       publishedBeforeKickoff: true,
-      createdAt: '2026-12-22T09:00:00Z',
-      updatedAt: '2026-12-22T09:00:00Z',
+      createdAt: '2026-12-28T09:00:00Z',
+      updatedAt: '2026-12-28T09:00:00Z',
     },
     {
       id: 'att-benched-superseded',
@@ -307,21 +258,21 @@ test('reconcileProjectedPickWithOfficialLineup upgrades confirmed starters, supe
       homeTeam: 'Real Madrid',
       awayTeam: 'Barcelona',
       competition: 'La Liga',
-      kickoffIso: '2026-12-22T20:00:00Z',
-      matchDateUtc3: '2026-12-22',
+      kickoffIso: '2026-12-28T20:00:00Z',
+      matchDateUtc3: '2026-12-28',
       playerName: 'Endrick',
       playerTeam: 'Real Madrid',
       position: 'Forward',
-      marketType: 'SCORE_OR_ASSIST',
+      marketType: 'SHOTS_ON_TARGET_2_PLUS',
       confirmedStarter: false,
       lineupStatus: 'PROJECTED',
-      flairAngle: 'Attacking threat.',
+      flairAngle: 'Shot volume threat.',
       goalAssistProbability: 0.51,
       verificationStatus: 'VERIFIED',
       settlementStatus: 'PENDING',
       publishedBeforeKickoff: true,
-      createdAt: '2026-12-22T09:00:00Z',
-      updatedAt: '2026-12-22T09:00:00Z',
+      createdAt: '2026-12-28T09:00:00Z',
+      updatedAt: '2026-12-28T09:00:00Z',
     },
     {
       id: 'att-already-settled',
@@ -329,22 +280,22 @@ test('reconcileProjectedPickWithOfficialLineup upgrades confirmed starters, supe
       homeTeam: 'Real Madrid',
       awayTeam: 'Barcelona',
       competition: 'La Liga',
-      kickoffIso: '2026-12-22T20:00:00Z',
-      matchDateUtc3: '2026-12-22',
+      kickoffIso: '2026-12-28T20:00:00Z',
+      matchDateUtc3: '2026-12-28',
       playerName: 'Luka Modric',
       playerTeam: 'Real Madrid',
       position: 'Midfielder',
-      marketType: 'SCORE_OR_ASSIST',
+      marketType: 'SHOTS_ON_TARGET_2_PLUS',
       confirmedStarter: true,
       lineupStatus: 'CONFIRMED',
-      flairAngle: 'Playmaker threat.',
+      flairAngle: 'Long-range shot volume.',
       goalAssistProbability: 0.48,
       verificationStatus: 'VERIFIED',
       settlementStatus: 'WON',
-      settledOutcomeType: 'ASSIST',
+      settledOutcomeType: 'TWO_PLUS_SOT',
       publishedBeforeKickoff: true,
-      createdAt: '2026-12-22T09:00:00Z',
-      updatedAt: '2026-12-22T09:00:00Z',
+      createdAt: '2026-12-28T09:00:00Z',
+      updatedAt: '2026-12-28T09:00:00Z',
     },
   ];
 
@@ -365,7 +316,7 @@ test('reconcileProjectedPickWithOfficialLineup upgrades confirmed starters, supe
         apiPlayerId: 762,
       },
     ],
-    '2026-12-22T19:00:00Z'
+    '2026-12-28T19:00:00Z'
   );
 
   assert.equal(reconciled.upgradedCount, 1);
@@ -377,44 +328,17 @@ test('reconcileProjectedPickWithOfficialLineup upgrades confirmed starters, supe
   assert.equal(reconciled.picks[1].lineupStatus, 'SUPERSEDED');
   assert.equal(reconciled.picks[2].settlementStatus, 'WON');
 
-  // Verify performance evaluator excludes SUPERSEDED picks and separates 2+ Shots OT from Score/Assist
   const settledShotWin: PlayerAttackerPrediction = {
     ...reconciled.picks[0],
     settlementStatus: 'WON',
     settledOutcomeType: 'TWO_PLUS_SOT',
     actualShotsOnTarget: 3,
   };
-  const settledSaLoss: PlayerAttackerPrediction = {
-    id: 'att-sa-loss',
-    fixtureId: 'fix-99',
-    homeTeam: 'Real Madrid',
-    awayTeam: 'Barcelona',
-    competition: 'La Liga',
-    kickoffIso: '2026-12-22T20:00:00Z',
-    matchDateUtc3: '2026-12-22',
-    playerName: 'Vinicius Junior',
-    playerTeam: 'Real Madrid',
-    position: 'Forward',
-    marketType: 'SCORE_OR_ASSIST',
-    confirmedStarter: true,
-    lineupStatus: 'CONFIRMED',
-    flairAngle: '1v1 threat.',
-    goalAssistProbability: 0.6,
-    verificationStatus: 'VERIFIED',
-    settlementStatus: 'LOST',
-    settledOutcomeType: 'NONE',
-    publishedBeforeKickoff: true,
-    createdAt: '2026-12-22T09:00:00Z',
-    updatedAt: '2026-12-22T22:00:00Z',
-  };
   const perf = evaluatePerformance([], [], [], [
     settledShotWin,
-    settledSaLoss,
     reconciled.picks[1],
   ]);
   assert.equal(perf.shotsSettledCount, 1);
   assert.equal(perf.shotsHitRate, 100);
-  assert.equal(perf.attackerSettledCount, 1);
-  assert.equal(perf.attackerHitRate, 0);
   assert.equal(perf.pendingCount, 0);
 });

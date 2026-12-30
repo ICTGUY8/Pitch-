@@ -130,8 +130,6 @@ export function mergePostMortemMemory(
     bttsLossWarnings: pickSignals('BTTS_YES', 'LOSS_WARNING'),
     cardsWinSignals: pickSignals('PLAYER_CARD', 'WIN_SIGNAL'),
     cardsLossWarnings: pickSignals('PLAYER_CARD', 'LOSS_WARNING'),
-    attackerWinSignals: pickSignals('SCORE_OR_ASSIST', 'WIN_SIGNAL'),
-    attackerLossWarnings: pickSignals('SCORE_OR_ASSIST', 'LOSS_WARNING'),
     shotsWinSignals: pickSignals('SHOTS_ON_TARGET_2_PLUS', 'WIN_SIGNAL'),
     shotsLossWarnings: pickSignals('SHOTS_ON_TARGET_2_PLUS', 'LOSS_WARNING'),
     lessons,

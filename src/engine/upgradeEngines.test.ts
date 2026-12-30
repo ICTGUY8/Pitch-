@@ -260,7 +260,7 @@ describe('Balanced Win/Loss Post-Mortem Calibration & Risk Gates', () => {
     const eplAttackers = Array.from({ length: 12 }, (_, i) => ({
       id: `att_epl_${i}`,
       competition: 'ENGLAND: Premier League',
-      marketType: 'SCORE_OR_ASSIST' as const,
+      marketType: 'SHOTS_ON_TARGET_2_PLUS' as const,
       verificationStatus: 'VERIFIED' as const,
       publishedBeforeKickoff: true,
       lineupStatus: 'CONFIRMED' as const,

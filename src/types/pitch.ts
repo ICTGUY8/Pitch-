@@ -5,8 +5,8 @@ export type MarketType = 'OVER_2_5' | 'BTTS_YES';
 export type VerificationStatus = 'PENDING_REVIEW' | 'VERIFIED' | 'REJECTED';
 export type SettlementStatus = 'PENDING' | 'WON' | 'LOST' | 'VOID' | 'POSTPONED' | 'UNVERIFIED';
 export type CardSettlementType = 'YELLOW' | 'SECOND_YELLOW' | 'RED' | 'NONE';
-export type AttackerSettlementType = 'GOAL' | 'ASSIST' | 'GOAL_AND_ASSIST' | 'TWO_PLUS_SOT' | 'NONE';
-export type AttackerMarketType = 'SCORE_OR_ASSIST' | 'SHOTS_ON_TARGET_2_PLUS';
+export type AttackerSettlementType = 'TWO_PLUS_SOT' | 'NONE';
+export type AttackerMarketType = 'SHOTS_ON_TARGET_2_PLUS';
 export type PlayerLineupStatus = 'CONFIRMED' | 'PROJECTED' | 'SUPERSEDED';
 export type RiskRating = 'LOW' | 'MEDIUM' | 'HIGH' | 'ELEVATED';
 export type ProviderStatus = 'CONNECTED' | 'MISSING_KEY' | 'ERROR' | 'UNTESTED';
@@ -344,11 +344,16 @@ export interface PlayerCardPrediction {
   playerName: string;
   playerTeam: string;
   position: string;
+  roleTier?: 'PRIMARY' | 'SECONDARY';
   playerPhotoUrl?: string | null;
   apiPlayerId?: number | null;
   foulsAvg?: number | null;
   yellowCardsSeason?: number | null;
+  tacklesAvg?: number | null;
+  duelsWonAvg?: number | null;
   refereeAvgCards?: number | null;
+  tacticalZoneSummary?: string | null;
+  heatmapZoneLabel?: string | null;
   supersededByPickId?: string | null;
   confirmedStarter: boolean;
   lineupStatus?: PlayerLineupStatus;
@@ -495,7 +500,6 @@ export interface PipelineSettings {
   over25Threshold: number;
   bttsThreshold: number;
   cardsThreshold?: number;
-  attackerThreshold?: number;
   shotsThreshold?: number;
   scheduleTimeUtc3: string;
   automationEnabled: boolean;
@@ -512,7 +516,7 @@ export interface PipelineSettings {
   autoTuneThresholdsEnabled?: boolean;
 }
 
-export type PostMortemMarket = MarketType | 'PLAYER_CARD' | 'SCORE_OR_ASSIST' | 'SHOTS_ON_TARGET_2_PLUS';
+export type PostMortemMarket = MarketType | 'PLAYER_CARD' | 'SHOTS_ON_TARGET_2_PLUS';
 
 export interface PostMortemLesson {
   id: string;
@@ -598,8 +602,6 @@ export interface PostMortemState {
   bttsLossWarnings: string[];
   cardsWinSignals?: string[];
   cardsLossWarnings?: string[];
-  attackerWinSignals?: string[];
-  attackerLossWarnings?: string[];
   shotsWinSignals?: string[];
   shotsLossWarnings?: string[];
   lessons: PostMortemLesson[];
@@ -743,10 +745,6 @@ export interface PerformanceSummary {
   cardWonCount?: number;
   cardLostCount?: number;
   cardHitRate?: number;
-  attackerSettledCount?: number;
-  attackerWonCount?: number;
-  attackerLostCount?: number;
-  attackerHitRate?: number;
   shotsSettledCount?: number;
   shotsWonCount?: number;
   shotsLostCount?: number;
@@ -765,6 +763,7 @@ export interface PublicDashboardPayload {
     lastGoalsRunIso?: string | null;
     lastPlayerRunIso?: string | null;
     lastScheduledRunDateUtc3?: string | null;
+    accountingStartDateUtc3?: string;
     nextScheduledRunIso: string;
     scheduleTimeUtc3: string;
     slateDateUtc3?: string;
@@ -773,6 +772,7 @@ export interface PublicDashboardPayload {
     activeCompetitionsCount?: number;
     activeModelVersion: string;
     pipelineUpdating?: boolean;
+    playerRefreshing?: boolean;
     feedNotice?: string | null;
   };
 }

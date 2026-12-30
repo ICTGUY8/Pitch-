@@ -1,9 +1,26 @@
 import type { FootballFixture, MatchPrediction, ProviderConfig } from '../types/pitch';
 
 export const AUTH_BACKOFF_COOLDOWN_MS = 6 * 60 * 60_000;
-export const PLAYER_BACKFILL_SUPPRESS_AFTER_RUN_MS = 15 * 60_000;
-export const LINEUP_WINDOW_REFRESH_COOLDOWN_MS = 5 * 60_000;
+export const PLAYER_BACKFILL_SUPPRESS_AFTER_RUN_MS = 20 * 60_000;
+export const LINEUP_WINDOW_REFRESH_COOLDOWN_MS = 20 * 60_000;
+export const MAX_LINEUP_WINDOW_ATTEMPTS_PER_FIXTURE = 2;
 export const DEFAULT_STALE_FIXTURE_HOURS = 18;
+
+export interface LineupAttemptState {
+  attempts: number;
+  lastAttemptMs: number;
+}
+
+export function shouldRetryLineupFixture(
+  attempt: LineupAttemptState | undefined,
+  nowMs: number,
+  cooldownMs: number = LINEUP_WINDOW_REFRESH_COOLDOWN_MS,
+  maxAttempts: number = MAX_LINEUP_WINDOW_ATTEMPTS_PER_FIXTURE
+): boolean {
+  if (!attempt) return true;
+  if (attempt.attempts >= maxAttempts) return false;
+  return nowMs - attempt.lastAttemptMs >= cooldownMs;
+}
 
 export interface RunMetadataSnapshot {
   lastRunIso?: string | null;
@@ -70,9 +87,8 @@ export function mergeRunMetadata(
 }
 
 /**
- * Prevents duplicate PLAYER_MARKETS_BACKFILL runs immediately after a full daily pipeline
- * run that already queried the same fixtures, while still allowing urgent official lineup
- * window refreshes (~75 min pre-kickoff) on their shorter 5-minute cadence.
+ * Prevents duplicate PLAYER_MARKETS_BACKFILL and runaway LINEUP_WINDOW_REFRESH loops.
+ * Enforces a strict 20-minute cooldown across BOTH modes.
  */
 export function shouldRunPlayerMarketsBackfill(input: {
   nowMs: number;
@@ -86,19 +102,17 @@ export function shouldRunPlayerMarketsBackfill(input: {
     ? LINEUP_WINDOW_REFRESH_COOLDOWN_MS
     : PLAYER_BACKFILL_SUPPRESS_AFTER_RUN_MS;
 
-  if (input.nowMs - input.lastPlayerRefreshMs <= cooldownMs) {
+  if (input.lastPlayerRefreshMs > 0 && input.nowMs - input.lastPlayerRefreshMs <= cooldownMs) {
     return false;
   }
 
-  if (!input.lineupWindowDue) {
-    const recentCandidates = [input.lastGoalsRunIso, input.lastRunIso, input.lastPlayerRunIso]
-      .filter((v): v is string => typeof v === 'string' && v.length > 0)
-      .map((iso) => Date.parse(iso))
-      .filter((ms) => Number.isFinite(ms) && ms > 0);
-    const newestFullRunMs = recentCandidates.length > 0 ? Math.max(...recentCandidates) : 0;
-    if (newestFullRunMs > 0 && input.nowMs - newestFullRunMs <= PLAYER_BACKFILL_SUPPRESS_AFTER_RUN_MS) {
-      return false;
-    }
+  const recentCandidates = [input.lastGoalsRunIso, input.lastRunIso, input.lastPlayerRunIso]
+    .filter((v): v is string => typeof v === 'string' && v.length > 0)
+    .map((iso) => Date.parse(iso))
+    .filter((ms) => Number.isFinite(ms) && ms > 0);
+  const newestRunMs = recentCandidates.length > 0 ? Math.max(...recentCandidates) : 0;
+  if (newestRunMs > 0 && input.nowMs - newestRunMs <= cooldownMs) {
+    return false;
   }
 
   return true;

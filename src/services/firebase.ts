@@ -644,6 +644,7 @@ export async function syncPublicDashboardToFirestore(
   }
 
   for (const a of attackersToSync) {
+    if (a.marketType !== 'SHOTS_ON_TARGET_2_PLUS') continue;
     const id = safeDocId(a.id);
     const attSupporting = Array.isArray(a.supportingClaims)
       ? a.supportingClaims.slice(0, 6).map((sc) => ({
@@ -673,8 +674,7 @@ export async function syncPublicDashboardToFirestore(
         playerTeam: clampStr(a.playerTeam, 128),
         position: clampStr(a.position, 64, 'Forward'),
         attackerRole: clampStr(a.attackerRole || a.position || 'Attacker', 64),
-        marketType:
-          a.marketType === 'SHOTS_ON_TARGET_2_PLUS' ? 'SHOTS_ON_TARGET_2_PLUS' : 'SCORE_OR_ASSIST',
+        marketType: 'SHOTS_ON_TARGET_2_PLUS',
         playerPhotoUrl: a.playerPhotoUrl ? clampStr(a.playerPhotoUrl, 512) : null,
         apiPlayerId: typeof a.apiPlayerId === 'number' ? a.apiPlayerId : null,
         shotsOnTargetAvg: typeof a.shotsOnTargetAvg === 'number' ? a.shotsOnTargetAvg : null,
@@ -911,7 +911,10 @@ export async function loadPublicFirestoreDashboard(): Promise<Partial<PublicDash
       (c) => c.verificationStatus === 'VERIFIED' && c.lineupStatus !== 'SUPERSEDED'
     );
     const attackerPredictions = rawAttackers.filter(
-      (a) => a.verificationStatus === 'VERIFIED' && a.lineupStatus !== 'SUPERSEDED'
+      (a) =>
+        a.verificationStatus === 'VERIFIED' &&
+        a.lineupStatus !== 'SUPERSEDED' &&
+        a.marketType === 'SHOTS_ON_TARGET_2_PLUS'
     );
     const combinations = rawCombos.filter((c) => {
       const rec = c as unknown as Record<string, unknown>;
@@ -980,7 +983,10 @@ export async function loadPublicFirestoreDeltaSince(
       (c) => c.verificationStatus === 'VERIFIED' && c.lineupStatus !== 'SUPERSEDED'
     );
     const attackerPredictions = rawAttackers.filter(
-      (a) => a.verificationStatus === 'VERIFIED' && a.lineupStatus !== 'SUPERSEDED'
+      (a) =>
+        a.verificationStatus === 'VERIFIED' &&
+        a.lineupStatus !== 'SUPERSEDED' &&
+        a.marketType === 'SHOTS_ON_TARGET_2_PLUS'
     );
     const combinations = rawCombos.filter((c) => {
       const rec = c as unknown as Record<string, unknown>;
@@ -1099,7 +1105,6 @@ export interface CloudPostMortemThresholds {
   over25Threshold: number;
   bttsThreshold: number;
   cardsThreshold: number;
-  attackerThreshold: number;
   shotsThreshold?: number;
 }
 

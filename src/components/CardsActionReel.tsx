@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Pause, Play } from 'lucide-react';
-import { PlayerCardIcon, ScoreAssistIcon } from './PitchIcons';
+import { Pause, Play, Target } from 'lucide-react';
+import { PlayerCardIcon } from './PitchIcons';
 import slideTackleUrl from '../assets/images/card_slide_tackle_1797851717964.jpg';
 import yellowCautionUrl from '../assets/images/card_yellow_caution_1797851716128.jpg';
 import shirtPullUrl from '../assets/images/card_shirt_pull_1797851717472.jpg';
@@ -71,15 +71,15 @@ const ATTACKER_SCENES: ActionScene[] = [
   {
     id: 'through-ball',
     src: gaThroughBallUrl,
-    caption: 'Through-Ball Assist',
-    alt: 'Attacking midfielder threading a razor-sharp low through-ball between defenders to split the backline under stadium lights',
+    caption: 'Central Driving Run',
+    alt: 'Attacking midfielder bursting into space between defenders to set up a shot on target under stadium lights',
     fallbackGradient: 'linear-gradient(135deg, rgba(15,23,42,0.92), rgba(29,78,216,0.72))',
   },
   {
     id: 'winger-cross',
     src: gaWingerCrossUrl,
-    caption: 'Whipping Cross',
-    alt: 'Pacey winger bending a driven cross from the touchline toward a striker making a near-post run',
+    caption: 'Back-Post Delivery',
+    alt: 'Pacey winger bending a driven ball from the touchline toward a striker attacking the near post',
     fallbackGradient: 'linear-gradient(135deg, rgba(15,23,42,0.92), rgba(14,116,144,0.72))',
   },
   {
@@ -99,15 +99,15 @@ const ATTACKER_SCENES: ActionScene[] = [
   {
     id: 'cutback-assist',
     src: gaCutbackAssistUrl,
-    caption: 'Cutback Assist',
-    alt: 'Forward driving to the byline and pulling a sharp low cutback across the six-yard box for a teammate',
+    caption: 'Box Strike Setup',
+    alt: 'Forward driving to the byline and pulling a sharp low ball across the six-yard box for a first-time shot',
     fallbackGradient: 'linear-gradient(135deg, rgba(15,23,42,0.92), rgba(30,58,138,0.7))',
   },
   {
     id: 'goal-celebration',
     src: gaGoalCelebrationUrl,
-    caption: 'Goal Celebration',
-    alt: 'Scorer and provider embracing near the corner flag as the stadium crowd erupts beneath bright night lights',
+    caption: 'Target Tested',
+    alt: 'Forward celebrating under bright night lights as the stadium crowd erupts',
     fallbackGradient: 'linear-gradient(135deg, rgba(15,23,42,0.92), rgba(190,18,60,0.68))',
   },
 ];
@@ -134,7 +134,7 @@ export const CardsActionReel: React.FC<CardsActionReelProps> = ({ variant = 'car
 
   const reelLabel =
     variant === 'attackers'
-      ? 'Looping football assists, through-balls, finishes, and goal celebrations reel'
+      ? 'Looping football shots on target, curling strikes, and finishes reel'
       : 'Looping football tackles, tactical fouls, and booking reel';
 
   return (
@@ -170,7 +170,7 @@ export const CardsActionReel: React.FC<CardsActionReelProps> = ({ variant = 'car
                   style={{ background: scene.fallbackGradient }}
                 >
                   {variant === 'attackers' ? (
-                    <ScoreAssistIcon className="w-7 h-7 text-white/75" />
+                    <Target className="w-7 h-7 text-white/75" />
                   ) : (
                     <PlayerCardIcon className="w-7 h-7 text-white/75" />
                   )}

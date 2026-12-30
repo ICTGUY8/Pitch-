@@ -179,7 +179,6 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
   const [over25Th, setOver25Th] = useState(0.52);
   const [bttsTh, setBttsTh] = useState(0.52);
   const [cardsTh, setCardsTh] = useState(0.52);
-  const [attackerTh, setAttackerTh] = useState(0.5);
   const [shotsTh, setShotsTh] = useState(0.48);
   const [autoTuneEnabled, setAutoTuneEnabled] = useState(true);
 
@@ -221,7 +220,6 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
     setOver25Th(payload.settings.over25Threshold);
     setBttsTh(payload.settings.bttsThreshold);
     setCardsTh(payload.settings.cardsThreshold ?? 0.52);
-    setAttackerTh(payload.settings.attackerThreshold ?? 0.5);
     setShotsTh(payload.settings.shotsThreshold ?? 0.48);
     setAutoTuneEnabled(payload.settings.autoTuneThresholdsEnabled !== false);
     setHasCustomPasscodeHint(Boolean(payload.hasCustomPasscode));
@@ -709,7 +707,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                   : '';
                 setBanner(
                   s
-                    ? `Pipeline completed: ${s.fetchedFixtures} fetched${s.flashscoreFixtures ? ` (${s.flashscoreFixtures} Flashscore.mobi)` : ''}, ${s.shortlistedCount} shortlisted, ${s.verifiedCount} goals, ${s.cardVerifiedCount ?? 0} cards, ${s.attackerVerifiedCount ?? 0} G/A, ${s.shotsVerifiedCount ?? 0} 2+ SoT, ${s.combinationsBuilt} slips built.${cloudNote}`
+                    ? `Pipeline completed: ${s.fetchedFixtures} fetched${s.flashscoreFixtures ? ` (${s.flashscoreFixtures} Flashscore.mobi)` : ''}, ${s.shortlistedCount} shortlisted, ${s.verifiedCount} goals, ${s.cardVerifiedCount ?? 0} cards, ${s.shotsVerifiedCount ?? 0} 2+ SoT, ${s.combinationsBuilt} slips built.${cloudNote}`
                     : 'Pipeline run finished.'
                 );
               } catch (err: unknown) {
@@ -827,7 +825,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                           summary.fixturesSynced ===
                           0
                           ? `Cloud archive is already up to date (${summary.skippedUnchanged ?? 0} unchanged records skipped).`
-                          : `Synced ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced} cards, ${summary.attackerPredictionsSynced} G/A & SoT, ${summary.combinationsSynced} slips & ${summary.fixturesSynced} fixtures (${summary.skippedUnchanged ?? 0} unchanged skipped).`
+                          : `Synced ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced} cards, ${summary.attackerPredictionsSynced} 2+ SoT, ${summary.combinationsSynced} slips & ${summary.fixturesSynced} fixtures (${summary.skippedUnchanged ?? 0} unchanged skipped).`
                       );
                     } catch (err: unknown) {
                       showError(err, 'Cloud sync failed');
@@ -853,7 +851,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                       setUnsyncedCount(countUnsyncedCloudRecords(pub).totalUnsynced);
                       await syncPostMortemMemoryToCloud();
                       setBanner(
-                        `Full re-sync complete: ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced} cards, ${summary.attackerPredictionsSynced} G/A & SoT, ${summary.combinationsSynced} slips & ${summary.fixturesSynced} fixtures written to Firestore.`
+                        `Full re-sync complete: ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced} cards, ${summary.attackerPredictionsSynced} 2+ SoT, ${summary.combinationsSynced} slips & ${summary.fixturesSynced} fixtures written to Firestore.`
                       );
                     } catch (err: unknown) {
                       showError(err, 'Full cloud re-sync failed');
@@ -894,7 +892,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                     setCloudSyncSummary(summary);
                     setUnsyncedCount(countUnsyncedCloudRecords(pub).totalUnsynced);
                     setBanner(
-                      `Google Cloud Sync active for ${u.email}. Hydrated archive & synced ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced} cards, ${summary.attackerPredictionsSynced} G/A & SoT & ${summary.combinationsSynced} special slips.`
+                      `Google Cloud Sync active for ${u.email}. Hydrated archive & synced ${summary.predictionsSynced} picks, ${summary.cardPredictionsSynced} cards, ${summary.attackerPredictionsSynced} 2+ SoT & ${summary.combinationsSynced} special slips.`
                     );
                   } catch (err: unknown) {
                     showError(err, 'Google Sign-In failed');
@@ -918,7 +916,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
             {lastVaultSyncIso ? ` · Vault synced: ${formatLocalDateTime(lastVaultSyncIso)}` : ''}
             {lastMemorySyncIso ? ` · Memory synced: ${formatLocalDateTime(lastMemorySyncIso)}` : ''}
             {ownerUser ? ` · Pending diff: ${unsyncedCount}` : ''}
-            {cloudSyncSummary ? ` · Last push: ${cloudSyncSummary.predictionsSynced} picks, ${cloudSyncSummary.cardPredictionsSynced} cards, ${cloudSyncSummary.attackerPredictionsSynced} G/A` : ''}
+            {cloudSyncSummary ? ` · Last push: ${cloudSyncSummary.predictionsSynced} picks, ${cloudSyncSummary.cardPredictionsSynced} cards, ${cloudSyncSummary.attackerPredictionsSynced} 2+ SoT` : ''}
           </span>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -933,7 +931,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                   const h = res.cloudHydrationResult;
                   setBanner(
                     h
-                      ? `Server restored from Firestore: ${h.restoredPredictions} picks, ${h.restoredCards} cards, ${h.restoredAttackers} G/A & SoT, ${h.restoredCombinations} slips & ${h.restoredFixtures} fixtures.`
+                      ? `Server restored from Firestore: ${h.restoredPredictions} picks, ${h.restoredCards} cards, ${h.restoredAttackers} 2+ SoT, ${h.restoredCombinations} slips & ${h.restoredFixtures} fixtures.`
                       : 'Server hydrated from Firestore cloud archive.'
                   );
                 } catch (err: unknown) {
@@ -1002,7 +1000,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                   }
                   setBanner(
                     imp
-                      ? `Imported cold-storage ledger: ${imp.importedPredictions} picks, ${imp.importedCards} cards, ${imp.importedAttackers} G/A & SoT, ${imp.importedCombinations} slips & ${imp.importedFixtures} fixtures.`
+                      ? `Imported cold-storage ledger: ${imp.importedPredictions} picks, ${imp.importedCards} cards, ${imp.importedAttackers} 2+ SoT, ${imp.importedCombinations} slips & ${imp.importedFixtures} fixtures.`
                       : 'Permanent ledger snapshot imported and merged.'
                   );
                 } catch (err: unknown) {
@@ -1525,24 +1523,6 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
 
             <div>
               <div className="flex justify-between text-xs mb-1">
-                <span className="font-semibold text-[var(--text-secondary)]">Score / Assist Min Prob</span>
-                <span className="font-mono-num font-bold text-[var(--accent)]">
-                  {Math.round(attackerTh * 100)}%
-                </span>
-              </div>
-              <input
-                type="range"
-                min={0.45}
-                max={0.8}
-                step={0.01}
-                value={attackerTh}
-                onChange={(e) => setAttackerTh(Number(e.target.value))}
-                className="w-full accent-[var(--accent)]"
-              />
-            </div>
-
-            <div>
-              <div className="flex justify-between text-xs mb-1">
                 <span className="font-semibold text-[var(--text-secondary)]">2+ Shots OT Min Prob</span>
                 <span className="font-mono-num font-bold text-[var(--accent)]">
                   {Math.round(shotsTh * 100)}%
@@ -1568,7 +1548,6 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                     over25Threshold: over25Th,
                     bttsThreshold: bttsTh,
                     cardsThreshold: cardsTh,
-                    attackerThreshold: attackerTh,
                     shotsThreshold: shotsTh,
                   });
                   syncFromPayload(res);
@@ -1596,7 +1575,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
               Provider Usage &amp; Volume Meters
             </div>
             <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
-              {adminData?.fixturesCount ?? 0} fixtures · {adminData?.predictionsCount ?? 0} picks · {adminData?.cardPredictionsCount ?? 0} cards · {adminData?.attackerPredictionsCount ?? 0} G/A
+              {adminData?.fixturesCount ?? 0} fixtures · {adminData?.predictionsCount ?? 0} picks · {adminData?.cardPredictionsCount ?? 0} cards · {adminData?.attackerPredictionsCount ?? 0} 2+ SoT
             </span>
           </div>
 
@@ -1655,14 +1634,13 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
             </span>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
             {[
               { label: 'Fetched', val: adminData.coordinatorSummary.totalFetched },
               { label: 'Scored', val: adminData.coordinatorSummary.scoredCount },
               { label: 'Shortlisted', val: adminData.coordinatorSummary.shortlistedCount },
               { label: 'Goals Ver.', val: adminData.coordinatorSummary.verifiedGoals },
               { label: 'Cards Ver.', val: adminData.coordinatorSummary.verifiedCards },
-              { label: 'G/A Ver.', val: adminData.coordinatorSummary.verifiedAttackers },
               { label: '2+ SoT Ver.', val: adminData.coordinatorSummary.verifiedShots },
             ].map((item) => (
               <div
@@ -2217,7 +2195,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                 const pm = res.postMortemResult;
                 setBanner(
                   pm
-                    ? `Post-mortem complete (${pm.analyzedCount} analyzed) · Over 2.5: ${Math.round(pm.over25Threshold * 100)}% · BTTS: ${Math.round(pm.bttsThreshold * 100)}% · Cards: ${Math.round((pm.cardsThreshold ?? cardsTh) * 100)}% · G/A: ${Math.round((pm.attackerThreshold ?? attackerTh) * 100)}% · 2+SoT: ${Math.round((pm.shotsThreshold ?? shotsTh) * 100)}%. ${pm.summary}`
+                    ? `Post-mortem complete (${pm.analyzedCount} analyzed) · Over 2.5: ${Math.round(pm.over25Threshold * 100)}% · BTTS: ${Math.round(pm.bttsThreshold * 100)}% · Cards: ${Math.round((pm.cardsThreshold ?? cardsTh) * 100)}% · 2+SoT: ${Math.round((pm.shotsThreshold ?? shotsTh) * 100)}%. ${pm.summary}`
                     : 'Post-mortem run finished.'
                 );
               } catch (err: unknown) {
@@ -2443,9 +2421,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                             ? 'Player Cards'
                             : ev.market === 'SHOTS_ON_TARGET_2_PLUS'
                               ? '2+ Shots OT'
-                              : ev.market === 'SCORE_OR_ASSIST'
-                                ? 'Score / Assist'
-                                : 'BTTS Yes'}
+                              : 'BTTS Yes'}
                       </span>
                       <span className="text-[var(--accent)]">
                         {Math.round(ev.previousThreshold * 100)}% &rarr; {Math.round(ev.newThreshold * 100)}%
@@ -2500,9 +2476,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                             ? 'Cards'
                             : lesson.market === 'SHOTS_ON_TARGET_2_PLUS'
                               ? '2+ Shots OT'
-                              : lesson.market === 'SCORE_OR_ASSIST'
-                                ? 'Score / Assist'
-                                : 'BTTS'}
+                              : 'BTTS'}
                       </span>
                       <span className="text-[var(--text-muted)] truncate max-w-[140px]">
                         {lesson.modelUsed}
