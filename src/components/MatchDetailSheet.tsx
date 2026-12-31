@@ -1,7 +1,7 @@
 import React, { useEffect } from 'react';
 import { AlertTriangle, CheckCircle2, Clock, TrendingUp, X } from 'lucide-react';
 import type { FootballFixture, MatchPrediction } from '../types/pitch';
-import { formatLocalDateTime, sanitizePublicCopy } from '../utils/formatting';
+import { formatLocalDateTime, formatMatchMarketLabel, sanitizePublicCopy } from '../utils/formatting';
 import { TeamCrestBadge } from './TeamCrestBadge';
 import { ConfidenceRing } from './ConfidenceRing';
 import { ScorelineHeatmapCard } from './ScorelineHeatmapCard';
@@ -69,7 +69,7 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
 
   if (!prediction) return null;
 
-  const isOver = prediction.market === 'OVER_2_5';
+  const marketLabel = formatMatchMarketLabel(prediction.market);
   const supportingClaims = (
     prediction.supportingClaims?.length
       ? prediction.supportingClaims
@@ -168,7 +168,7 @@ export const MatchDetailSheet: React.FC<MatchDetailSheetProps> = ({
             <div className="flex flex-col items-end gap-1.5 shrink-0 text-right">
               <ConfidenceRing value={prediction.confidenceScore} size={58} label="Precision" />
               <div className="text-xs font-bold text-[var(--accent)]">
-                {isOver ? 'Over 2.5 Goals' : 'BTTS Yes'} · {(prediction.selectedProbability * 100).toFixed(1)}%
+                {marketLabel} · {(prediction.selectedProbability * 100).toFixed(1)}%
               </div>
               <span className="font-mono-num text-xs text-[var(--text-muted)]">
                 Odds {prediction.decimalOdds.toFixed(2)}

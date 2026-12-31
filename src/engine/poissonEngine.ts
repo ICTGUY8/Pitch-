@@ -1,8 +1,11 @@
-import type { FootballFixture, MatchPrediction, SourcedClaim } from '../types/pitch';
+import type { FootballFixture, MarketType, MatchPrediction, SourcedClaim } from '../types/pitch';
 import { formatUtc3Date } from '../utils/formatting';
 import { formatStatsBasisLabel } from './coordinatorEngine.ts';
 import { shrinkRateTowardPrior } from './hardeningEngines.ts';
-import { computeDeviggedTwoSidedProb } from './marketLineFeed.ts';
+import {
+  computeDeviggedThreeWayProbs,
+  computeDeviggedTwoSidedProb,
+} from './marketLineFeed.ts';
 
 const MAX_GOALS = 10;
 const HOME_ADVANTAGE_FACTOR = 1.08;
@@ -15,6 +18,12 @@ export interface PoissonCalculationResult {
   expectedTotalGoals: number;
   over25Probability: number;
   bttsProbability: number;
+  homeWinProbability: number;
+  drawProbability: number;
+  awayWinProbability: number;
+  homeWinPct: number;
+  drawPct: number;
+  awayPct: number;
   confidenceScore: number;
   supportingEvidence: string;
   contradictoryEvidence: string;
@@ -44,9 +53,14 @@ function dixonColesTau(h: number, a: number, lh: number, la: number, rho: number
   return 1.0;
 }
 
-export function scorelineMatrix(lambdaHome: number, lambdaAway: number): number[][] {
+export function scorelineMatrix(
+  lambdaHome: number,
+  lambdaAway: number,
+  rho = DIXON_COLES_RHO
+): number[][] {
   const lh = clamp(lambdaHome, 0.25, 4.5);
   const la = clamp(lambdaAway, 0.2, 4.2);
+  const safeRho = clamp(Number.isFinite(rho) ? rho : DIXON_COLES_RHO, -0.2, 0.15);
   const matrix: number[][] = Array.from({ length: MAX_GOALS + 1 }, () =>
     new Array(MAX_GOALS + 1).fill(0)
   );
@@ -55,7 +69,7 @@ export function scorelineMatrix(lambdaHome: number, lambdaAway: number): number[
     const pH = poissonPmf(lh, h);
     for (let a = 0; a <= MAX_GOALS; a++) {
       const pA = poissonPmf(la, a);
-      const tau = dixonColesTau(h, a, lh, la, DIXON_COLES_RHO);
+      const tau = dixonColesTau(h, a, lh, la, safeRho);
       const cell = Math.max(0.0, pH * pA * tau);
       matrix[h][a] = cell;
       totalMass += cell;
@@ -79,6 +93,56 @@ function calibrateProbability(raw: number, scale = DEFAULT_CALIBRATION_LOGIT_SCA
   return clamp(prob, 0.02, 0.92);
 }
 
+/**
+ * Largest-remainder (Hamilton) normalization at 0.01% (10,000 basis points) precision
+ * so displayed 1X2 percentages always sum to strictly 100.00%.
+ */
+export function normalize1x2Probabilities(
+  rawHome: number,
+  rawDraw: number,
+  rawAway: number,
+  temperatureScale = 1.0
+): {
+  homeWinProbability: number;
+  drawProbability: number;
+  awayWinProbability: number;
+  homeWinPct: number;
+  drawPct: number;
+  awayPct: number;
+} {
+  const safeScale = clamp(Number.isFinite(temperatureScale) ? temperatureScale : 1.0, 0.35, 1.15);
+  const eps = 1e-6;
+  const raws = [Math.max(eps, rawHome), Math.max(eps, rawDraw), Math.max(eps, rawAway)];
+  const powered = raws.map((r) => Math.pow(r, safeScale));
+  const powSum = powered[0] + powered[1] + powered[2];
+  const normalized = powSum > 0 ? powered.map((v) => v / powSum) : [1 / 3, 1 / 3, 1 / 3];
+
+  const TOTAL_BPS = 10_000;
+  const exactBps = normalized.map((p) => p * TOTAL_BPS);
+  const floors = exactBps.map((v) => Math.floor(v));
+  let remainder = TOTAL_BPS - (floors[0] + floors[1] + floors[2]);
+
+  const remainders = exactBps
+    .map((v, idx) => ({ idx, rem: v - floors[idx] }))
+    .sort((a, b) => b.rem - a.rem || a.idx - b.idx);
+
+  let cursor = 0;
+  while (remainder > 0 && cursor < remainders.length) {
+    floors[remainders[cursor].idx] += 1;
+    remainder -= 1;
+    cursor = (cursor + 1) % remainders.length;
+  }
+
+  return {
+    homeWinProbability: floors[0] / TOTAL_BPS,
+    drawProbability: floors[1] / TOTAL_BPS,
+    awayWinProbability: floors[2] / TOTAL_BPS,
+    homeWinPct: Number((floors[0] / 100).toFixed(2)),
+    drawPct: Number((floors[1] / 100).toFixed(2)),
+    awayPct: Number((floors[2] / 100).toFixed(2)),
+  };
+}
+
 function computeDataConfidence(fixture: FootballFixture): number {
   let score = 0.45;
   score += Math.min(0.25, (fixture.sampleSizeMatches / 20.0) * 0.25);
@@ -93,7 +157,8 @@ function computeDataConfidence(fixture: FootballFixture): number {
 
 export function analyzeFixture(
   fixture: FootballFixture,
-  calibrationScale = DEFAULT_CALIBRATION_LOGIT_SCALE
+  calibrationScale = DEFAULT_CALIBRATION_LOGIT_SCALE,
+  leagueRho = DIXON_COLES_RHO
 ): PoissonCalculationResult {
   const halfLeagueAvg = clamp(fixture.leagueAvgGoals / 2.0, 0.85, 2.2);
   const shrunkHomeScored = shrinkRateTowardPrior(fixture.homeAvgGoalsScored, halfLeagueAvg, fixture.sampleSizeMatches);
@@ -119,19 +184,31 @@ export function analyzeFixture(
   lambdaHome = clamp(lambdaHome, 0.25, 3.6);
   lambdaAway = clamp(lambdaAway, 0.2, 3.3);
 
-  const matrix = scorelineMatrix(lambdaHome, lambdaAway);
+  const matrix = scorelineMatrix(lambdaHome, lambdaAway, leagueRho);
   let pOver25 = 0.0;
   let pBtts = 0.0;
+  let pHomeWin = 0.0;
+  let pDraw = 0.0;
+  let pAwayWin = 0.0;
   for (let h = 0; h <= MAX_GOALS; h++) {
     for (let a = 0; a <= MAX_GOALS; a++) {
       const p = matrix[h][a];
       if (h + a >= 3) pOver25 += p;
       if (h >= 1 && a >= 1) pBtts += p;
+      if (h > a) pHomeWin += p;
+      else if (h === a) pDraw += p;
+      else pAwayWin += p;
     }
   }
 
   const calibratedOver25 = calibrateProbability(pOver25, calibrationScale);
   const calibratedBtts = calibrateProbability(pBtts, calibrationScale);
+  const normalized1x2 = normalize1x2Probabilities(
+    pHomeWin,
+    pDraw,
+    pAwayWin,
+    clamp(0.86 + (calibrationScale - 0.78) * 0.4, 0.72, 1.0)
+  );
   const confidenceScore = computeDataConfidence(fixture);
   const expectedTotalGoals = lambdaHome + lambdaAway;
 
@@ -192,6 +269,12 @@ export function analyzeFixture(
     expectedTotalGoals,
     over25Probability: calibratedOver25,
     bttsProbability: calibratedBtts,
+    homeWinProbability: normalized1x2.homeWinProbability,
+    drawProbability: normalized1x2.drawProbability,
+    awayWinProbability: normalized1x2.awayWinProbability,
+    homeWinPct: normalized1x2.homeWinPct,
+    drawPct: normalized1x2.drawPct,
+    awayPct: normalized1x2.awayPct,
     confidenceScore,
     supportingEvidence: supportingClaims.map((c) => `${c.claim} [${c.source}]`).join(' '),
     contradictoryEvidence: contradictingClaims.map((c) => `${c.claim} [${c.source}]`).join(' '),
@@ -203,19 +286,42 @@ export function analyzeFixture(
 
 export const MIN_PUBLIC_ODDS = 1.44;
 export const MAX_PUBLIC_ODDS = 2.20;
+export const ONE_X_TWO_MIN_ODDS = 1.44;
+export const ONE_X_TWO_MAX_ODDS = 3.50;
 
-export function isWithinOddsBand(odds: number): boolean {
-  return Number.isFinite(odds) && odds >= MIN_PUBLIC_ODDS && odds <= MAX_PUBLIC_ODDS;
+export function isWithinOddsBand(odds: number, market?: MarketType): boolean {
+  if (!Number.isFinite(odds)) return false;
+  if (market === 'HOME_WIN' || market === 'DRAW' || market === 'AWAY_WIN') {
+    return odds >= ONE_X_TWO_MIN_ODDS && odds <= ONE_X_TWO_MAX_ODDS;
+  }
+  return odds >= MIN_PUBLIC_ODDS && odds <= MAX_PUBLIC_ODDS;
 }
 
-export function buildCandidatePredictions(
-  fixture: FootballFixture,
-  over25Threshold: number,
-  bttsThreshold: number,
-  modelVersion: string,
-  maxOddsAgeMinutes = 180,
-  calibrationScale = DEFAULT_CALIBRATION_LOGIT_SCALE
-): MatchPrediction[] {
+export function buildIndependentMatchMarketCandidates(params: {
+  fixture: FootballFixture;
+  over25Threshold: number;
+  bttsThreshold: number;
+  homeWinThreshold?: number;
+  drawThreshold?: number;
+  awayWinThreshold?: number;
+  modelVersion: string;
+  maxOddsAgeMinutes?: number;
+  calibrationScale?: number;
+  leagueRho?: number;
+}): MatchPrediction[] {
+  const {
+    fixture,
+    over25Threshold,
+    bttsThreshold,
+    homeWinThreshold = 0.50,
+    drawThreshold = 0.30,
+    awayWinThreshold = 0.44,
+    modelVersion,
+    maxOddsAgeMinutes = 180,
+    calibrationScale = DEFAULT_CALIBRATION_LOGIT_SCALE,
+    leagueRho = DIXON_COLES_RHO,
+  } = params;
+
   if (fixture.matchStatus !== 'SCHEDULED') return [];
   const hasPositiveRates =
     fixture.homeAvgGoalsScored > 0 &&
@@ -228,7 +334,7 @@ export function buildCandidatePredictions(
       (hasPositiveRates && fixture.statsBasis === 'RECENT_FORM'));
   if (!hasRealBasis) return [];
 
-  const calc = analyzeFixture(fixture, calibrationScale);
+  const calc = analyzeFixture(fixture, calibrationScale, leagueRho);
   const candidates: MatchPrediction[] = [];
   const now = new Date().toISOString();
   const fixtureId = fixture.id.trim() || fixture.externalMatchId;
@@ -239,43 +345,65 @@ export function buildCandidatePredictions(
     `Attacking index ${fixture.homeAvgGoalsScored.toFixed(1)} vs ${fixture.awayAvgGoalsScored.toFixed(1)} avg goals`;
   const homeForm = fixture.homeForm || 'N/A';
   const awayForm = fixture.awayForm || 'N/A';
+  const devig1x2 = computeDeviggedThreeWayProbs(
+    fixture.homeWinOdds,
+    fixture.drawOdds,
+    fixture.awayWinOdds
+  );
 
   const buildForMarket = (
-    market: 'OVER_2_5' | 'BTTS_YES',
+    market: MarketType,
     prob: number,
     odds: number | null | undefined,
     oppositeOdds: number | null | undefined,
     threshold: number
   ) => {
+    const isOneXTwo = market === 'HOME_WIN' || market === 'DRAW' || market === 'AWAY_WIN';
     const hasRealOdds = odds != null && odds >= 1.01;
+    // 1X2 candidates strictly require live bookmaker prices (no synthetic fair-model 1X2 picks)
+    if (isOneXTwo && !hasRealOdds) return;
+
+    const minOddBound = isOneXTwo ? ONE_X_TWO_MIN_ODDS : MIN_PUBLIC_ODDS;
+    const maxOddBound = isOneXTwo ? ONE_X_TWO_MAX_ODDS : MAX_PUBLIC_ODDS;
     const rawImpliedOdds = Number((0.99 / Math.max(0.45, Math.min(0.685, prob))).toFixed(2));
-    const impliedMarketOdds = Math.min(MAX_PUBLIC_ODDS, Math.max(MIN_PUBLIC_ODDS, rawImpliedOdds));
+    const impliedMarketOdds = Math.min(maxOddBound, Math.max(minOddBound, rawImpliedOdds));
     const effectiveOdds = hasRealOdds ? Number(odds.toFixed(2)) : impliedMarketOdds;
 
-    // Exclude heavy sub-1.44 favorites and out-of-band >2.20 prices
-    if (hasRealOdds && !isWithinOddsBand(effectiveOdds)) return;
-    if (!hasRealOdds && !isWithinOddsBand(impliedMarketOdds)) return;
+    if (!isWithinOddsBand(effectiveOdds, market)) return;
 
-    const devig = hasRealOdds ? computeDeviggedTwoSidedProb(effectiveOdds, oppositeOdds) : null;
-    const fairImpliedProb = devig ? devig.fairProb : Number((1 / effectiveOdds).toFixed(4));
+    let fairImpliedProb = Number((1 / effectiveOdds).toFixed(4));
+    let marketOverround: number | null = null;
+    if (isOneXTwo && devig1x2) {
+      fairImpliedProb =
+        market === 'HOME_WIN'
+          ? devig1x2.homeFairProb
+          : market === 'DRAW'
+            ? devig1x2.drawFairProb
+            : devig1x2.awayFairProb;
+      marketOverround = devig1x2.overround;
+    } else if (!isOneXTwo && hasRealOdds) {
+      const devig = computeDeviggedTwoSidedProb(effectiveOdds, oppositeOdds);
+      if (devig) {
+        fairImpliedProb = devig.fairProb;
+        marketOverround = devig.overround;
+      }
+    }
+
     const edge = prob * effectiveOdds - 1.0;
     const fairEdge = Number((prob - fairImpliedProb).toFixed(4));
 
-    // Value-first gate: when live bookmaker odds exist, accept positive-EV/fair-value candidates
-    // regardless of arbitrary 58% probability cutoffs ("percentage doesn't play football").
-    // When no live odds exist (model-only fallback), retain threshold discipline.
     if (hasRealOdds) {
       if (edge < 0.005 && fairEdge < 0.01) return;
+      if (isOneXTwo && prob < Math.max(0.24, threshold * 0.72)) return;
     } else {
       if (prob < threshold) return;
     }
 
     const stale = fixture.oddsAgeMinutes > maxOddsAgeMinutes;
-    const missingData = !hasRealBasis;
     const rejectedReason = stale
       ? `Rejected by QA: Stale odds (${fixture.oddsAgeMinutes}m > ${maxOddsAgeMinutes}m)`
-      : missingData
-        ? `Rejected by QA: Insufficient match sample`
+      : !hasRealBasis
+        ? 'Rejected by QA: Insufficient match sample'
         : null;
 
     const fairPct = (fairImpliedProb * 100).toFixed(1);
@@ -283,7 +411,13 @@ export function buildCandidatePredictions(
     const shortReason = hasRealOdds
       ? market === 'OVER_2_5'
         ? `Value pick: ${(prob * 100).toFixed(1)}% vs ${fairPct}% fair implied (${edge >= 0 ? '+' : ''}${edgePct}% EV, ${calc.expectedTotalGoals.toFixed(2)} xG).`
-        : `Value pick: ${(prob * 100).toFixed(1)}% vs ${fairPct}% fair implied (${edge >= 0 ? '+' : ''}${edgePct}% EV, BTTS).`
+        : market === 'BTTS_YES'
+          ? `Value pick: ${(prob * 100).toFixed(1)}% vs ${fairPct}% fair implied (${edge >= 0 ? '+' : ''}${edgePct}% EV, BTTS).`
+          : market === 'HOME_WIN'
+            ? `Home Win value: ${(prob * 100).toFixed(1)}% vs ${fairPct}% fair implied (${edge >= 0 ? '+' : ''}${edgePct}% EV, ${calc.expectedHomeGoals.toFixed(2)} vs ${calc.expectedAwayGoals.toFixed(2)} xG).`
+            : market === 'DRAW'
+              ? `Draw value: ${(prob * 100).toFixed(1)}% vs ${fairPct}% fair implied (${edge >= 0 ? '+' : ''}${edgePct}% EV, balanced ${calc.expectedHomeGoals.toFixed(2)}-${calc.expectedAwayGoals.toFixed(2)} xG).`
+              : `Away Win value: ${(prob * 100).toFixed(1)}% vs ${fairPct}% fair implied (${edge >= 0 ? '+' : ''}${edgePct}% EV, ${calc.expectedAwayGoals.toFixed(2)} vs ${calc.expectedHomeGoals.toFixed(2)} xG).`
       : market === 'OVER_2_5'
         ? `Projected ${calc.expectedTotalGoals.toFixed(2)} combined xG (${fixture.homeAvgGoalsScored.toFixed(1)} home / ${fixture.awayAvgGoalsScored.toFixed(1)} away scoring rate).`
         : `Mutual scoring projection at ${(calc.bttsProbability * 100).toFixed(0)}% backed by ${fixture.homeAvgGoalsScored.toFixed(1)}H and ${fixture.awayAvgGoalsScored.toFixed(1)}A goal splits.`;
@@ -299,6 +433,9 @@ export function buildCandidatePredictions(
       market,
       over25Probability: calc.over25Probability,
       bttsProbability: calc.bttsProbability,
+      homeWinProbability: calc.homeWinProbability,
+      drawProbability: calc.drawProbability,
+      awayWinProbability: calc.awayWinProbability,
       selectedProbability: prob,
       expectedHomeGoals: calc.expectedHomeGoals,
       expectedAwayGoals: calc.expectedAwayGoals,
@@ -308,7 +445,7 @@ export function buildCandidatePredictions(
       edgeValue: edge,
       fairImpliedProbability: fairImpliedProb,
       fairEdgeValue: fairEdge,
-      marketOverround: devig ? devig.overround : null,
+      marketOverround,
       confidenceScore: calc.confidenceScore,
       modelVersion,
       dataSource: hasRealOdds ? fixture.oddsSource || fixture.source : `${fixture.source} (Fair Model)`,
@@ -316,7 +453,7 @@ export function buildCandidatePredictions(
       h2hSummary: defaultH2h,
       homeForm,
       awayForm,
-      agentVerdictSummary: 'Under independent tactical & value risk verification.',
+      agentVerdictSummary: 'Under independent tactical, value & No-Bet risk verification.',
       supportingEvidence: calc.supportingEvidence,
       contradictoryEvidence: calc.contradictoryEvidence,
       supportingClaims: calc.supportingClaims,
@@ -338,9 +475,31 @@ export function buildCandidatePredictions(
 
   buildForMarket('OVER_2_5', calc.over25Probability, fixture.over25Odds, fixture.under25Odds, over25Threshold);
   buildForMarket('BTTS_YES', calc.bttsProbability, fixture.bttsYesOdds, fixture.bttsNoOdds, bttsThreshold);
+  buildForMarket('HOME_WIN', calc.homeWinProbability, fixture.homeWinOdds, null, homeWinThreshold);
+  buildForMarket('DRAW', calc.drawProbability, fixture.drawOdds, null, drawThreshold);
+  buildForMarket('AWAY_WIN', calc.awayWinProbability, fixture.awayWinOdds, null, awayWinThreshold);
+
+  return candidates;
+}
+
+export function buildCandidatePredictions(
+  fixture: FootballFixture,
+  over25Threshold: number,
+  bttsThreshold: number,
+  modelVersion: string,
+  maxOddsAgeMinutes = 180,
+  calibrationScale = DEFAULT_CALIBRATION_LOGIT_SCALE
+): MatchPrediction[] {
+  const candidates = buildIndependentMatchMarketCandidates({
+    fixture,
+    over25Threshold,
+    bttsThreshold,
+    modelVersion,
+    maxOddsAgeMinutes,
+    calibrationScale,
+  }).filter((c) => c.market === 'OVER_2_5' || c.market === 'BTTS_YES');
 
   if (candidates.length <= 1) return candidates;
-  // Choose the single best VALUE market per fixture (Over 2.5 vs BTTS Yes), prioritizing EV & devigged edge
   const scoreCand = (c: MatchPrediction): number => {
     const liveBonus = c.hasLiveBookmakerOdds ? 0.05 : -0.025;
     const safeEdge = Number.isFinite(c.edgeValue) ? Math.max(-0.1, Math.min(0.28, c.edgeValue)) : 0;

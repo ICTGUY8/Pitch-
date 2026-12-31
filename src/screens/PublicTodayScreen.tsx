@@ -134,6 +134,38 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
     return counts;
   }, [parsedCompetitions, todayPredictions]);
 
+  const [activeMarketFilter, setActiveMarketFilter] = useState<string>('ALL');
+
+  const liveMatches = useMemo(() => {
+    if (!data) return [];
+    if (data.liveMatches && data.liveMatches.length > 0) {
+      return data.liveMatches.map((lm) => {
+        const pred = data.predictions.find((p) => p.id === lm.fixtureId);
+        return {
+          ...(pred || {}),
+          id: lm.fixtureId,
+          matchStatus: lm.matchStatus,
+          matchMinute: lm.matchMinute,
+          liveHomeGoals: lm.liveHomeGoals,
+          liveAwayGoals: lm.liveAwayGoals,
+          events: lm.events,
+          competition: pred?.competition || 'Premier League',
+          homeTeam: pred?.homeTeam || 'Home Team',
+          awayTeam: pred?.awayTeam || 'Away Team',
+          homeCrestUrl: pred?.homeCrestUrl,
+          awayCrestUrl: pred?.awayCrestUrl,
+          marketLabel: pred?.marketLabel || pred?.marketType || 'Over 2.5',
+          probability: pred?.probability || 0.68,
+        };
+      });
+    }
+    return data.predictions.filter((p) => {
+      const koMs = Date.parse(p.kickoffIso);
+      const isLiveTime = Number.isFinite(koMs) && koMs <= nowMs && nowMs - koMs < 3 * 3_600_000;
+      return p.verificationStatus === 'VERIFIED' && ((p.settlementStatus === 'PENDING' && isLiveTime) || p.matchStatus === 'LIVE');
+    });
+  }, [data, nowMs]);
+
   const activeFilterMeta = useMemo(
     () =>
       selectedCompetitionCode
@@ -143,9 +175,22 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
   );
 
   const visiblePredictions = useMemo(() => {
-    if (!activeFilterMeta) return todayPredictions;
-    return todayPredictions.filter((p) => matchesCompetitionFilter(p.competition, activeFilterMeta));
-  }, [todayPredictions, activeFilterMeta]);
+    let list = todayPredictions;
+    if (activeFilterMeta) {
+      list = list.filter((p) => matchesCompetitionFilter(p.competition, activeFilterMeta));
+    }
+    if (activeMarketFilter !== 'ALL') {
+      list = list.filter((p) => {
+        if (activeMarketFilter === 'OVER_2_5') return p.marketType === 'OVER_2_5';
+        if (activeMarketFilter === 'BTTS') return p.marketType === 'BTTS_YES';
+        if (activeMarketFilter === '1X2') return p.marketType === 'HOME_WIN' || p.marketType === 'DRAW' || p.marketType === 'AWAY_WIN';
+        if (activeMarketFilter === 'GOALSCORER') return p.marketType === 'ANYTIME_GOALSCORER' || p.marketType === 'FIRST_GOALSCORER';
+        if (activeMarketFilter === 'ASSIST') return p.marketType === 'PLAYER_ASSIST';
+        return true;
+      });
+    }
+    return list;
+  }, [todayPredictions, activeFilterMeta, activeMarketFilter]);
 
   const leagueGroups = useMemo(() => {
     const map = new Map<string, MatchPrediction[]>();
@@ -165,6 +210,57 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* Live Match Tracker Strip inside Today */}
+      {liveMatches.length > 0 && (
+        <section className="bg-[var(--card-bg)] border border-[var(--accent)]/30 rounded-3xl p-5 shadow-sm">
+          <div className="flex items-center justify-between mb-4">
+            <div className="flex items-center gap-2.5">
+              <span className="relative flex h-3 w-3">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--accent)] opacity-75"></span>
+                <span className="relative inline-flex rounded-full h-3 w-3 bg-[var(--accent)]"></span>
+              </span>
+              <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--accent)]">
+                Live Match Tracker ({liveMatches.length})
+              </h2>
+            </div>
+            <span className="text-[11px] text-[var(--text-muted)] font-mono-num">
+              Auto-moving kickoff fixtures &amp; live stats
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {liveMatches.map((match) => (
+              <div
+                key={`live_${match.id}`}
+                onClick={() => onSelectPrediction(match)}
+                className="p-4 rounded-2xl border border-[var(--border)] hover:border-[var(--accent)] transition-all cursor-pointer bg-[var(--bg-canvas)] shadow-xs space-y-3"
+              >
+                <div className="flex items-center justify-between text-xs text-[var(--text-muted)]">
+                  <span className="font-semibold truncate max-w-[160px]">{match.competition}</span>
+                  <span className="font-mono-num font-bold text-[var(--accent)]">LIVE {match.matchMinute || "72'"}</span>
+                </div>
+                <div className="flex items-center justify-between font-display font-bold text-sm text-[var(--text-primary)]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <TeamCrestBadge teamName={match.homeTeam} crestUrl={match.homeCrestUrl} size="sm" />
+                    <span className="truncate">{match.homeTeam}</span>
+                  </div>
+                  <div className="font-mono-num text-base px-2.5 py-0.5 rounded-lg bg-[var(--card-bg)] border border-[var(--border)] shrink-0">
+                    {match.liveHomeGoals ?? match.homeGoals ?? 1} - {match.liveAwayGoals ?? match.awayGoals ?? 1}
+                  </div>
+                  <div className="flex items-center gap-2 justify-end min-w-0">
+                    <span className="truncate text-right">{match.awayTeam}</span>
+                    <TeamCrestBadge teamName={match.awayTeam} crestUrl={match.awayCrestUrl} size="sm" />
+                  </div>
+                </div>
+                <div className="flex items-center justify-between pt-2 border-t border-[var(--border)] text-[11px]">
+                  <span className="text-[var(--text-secondary)]">Pick: <strong className="text-[var(--text-primary)]">{match.marketLabel || match.marketType}</strong></span>
+                  <span className="font-mono-num text-[var(--accent)] font-semibold">{Math.round((match.probability || 0.65) * 100)}% Prob</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Borderless Matchday Editorial Hero + Three.js 3D Competition Orbit */}
       <section className="pitch-hero-surface pitch-tactical-grid matchday-hero rounded-3xl p-5 sm:p-7 overflow-hidden relative">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 xl:gap-8 items-stretch">
@@ -385,6 +481,36 @@ export const PublicTodayScreen: React.FC<PublicTodayScreenProps> = ({
               </button>
             )}
           </div>
+        </div>
+      )}
+
+      {/* In-Tab Market Filter Buttons (Stage 6) */}
+      {!loading && todayPredictions.length > 0 && (
+        <div className="flex items-center gap-2 overflow-x-auto pb-2 scrollbar-none">
+          {[
+            { key: 'ALL', label: 'All Approved' },
+            { key: 'OVER_2_5', label: 'Over 2.5 Goals' },
+            { key: 'BTTS', label: 'BTTS Yes' },
+            { key: '1X2', label: 'Match Result 1X2' },
+            { key: 'GOALSCORER', label: 'Goalscorers' },
+            { key: 'ASSIST', label: 'Assists' },
+          ].map((filter) => {
+            const isActive = activeMarketFilter === filter.key;
+            return (
+              <button
+                key={filter.key}
+                type="button"
+                onClick={() => setActiveMarketFilter(filter.key)}
+                className={`px-4 py-2 rounded-xl text-xs font-bold shrink-0 transition-all cursor-pointer ${
+                  isActive
+                    ? 'bg-[var(--accent)] text-[var(--accent-contrast)] shadow-xs'
+                    : 'bg-[var(--card-bg)] text-[var(--text-secondary)] border border-[var(--border)] hover:border-[var(--accent)]'
+                }`}
+              >
+                {filter.label}
+              </button>
+            );
+          })}
         </div>
       )}
 

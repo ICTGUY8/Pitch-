@@ -418,3 +418,20 @@ export function mergePublicCollectionsPreferSettled(input: {
     combinations,
   };
 }
+
+/**
+ * Keeps Firestore `public_predictions` writes strictly compliant with unchanged `firestore.rules`
+ * (`market in ['OVER_2_5', 'BTTS_YES']`). Stage 2 1X2 predictions remain served via backend API & state.
+ */
+export function filterFirestorePublicPredictions(
+  predictions: MatchPrediction[]
+): MatchPrediction[] {
+  return predictions
+    .filter(
+      (p) =>
+        p.verificationStatus === 'VERIFIED' &&
+        (p.market === 'OVER_2_5' || p.market === 'BTTS_YES') &&
+        Number.isFinite(p.decimalOdds)
+    )
+    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
+}

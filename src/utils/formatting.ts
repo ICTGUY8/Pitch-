@@ -192,3 +192,25 @@ export function teamBadgeClasses(name: string): string {
   }
   return CREST_PALETTE[Math.abs(hash) % CREST_PALETTE.length];
 }
+
+export function formatMatchMarketLabel(market: string, compact = false): string {
+  switch (market) {
+    case 'OVER_2_5':
+      return compact ? 'Over 2.5' : 'Over 2.5 Goals';
+    case 'BTTS_YES':
+      return 'BTTS Yes';
+    case 'HOME_WIN':
+      return compact ? 'Home Win' : 'Home Win (1)';
+    case 'DRAW':
+      return compact ? 'Draw' : 'Draw (X)';
+    case 'AWAY_WIN':
+      return compact ? 'Away Win' : 'Away Win (2)';
+    case 'PLAYER_CARD':
+    case 'PLAYER_YELLOW_CARD':
+      return compact ? 'Cards' : 'Player Card';
+    case 'SHOTS_ON_TARGET_2_PLUS':
+      return '2+ Shots OT';
+    default:
+      return market.replace(/_/g, ' ');
+  }
+}

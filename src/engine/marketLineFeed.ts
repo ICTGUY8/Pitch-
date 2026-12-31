@@ -108,6 +108,49 @@ export function computeDeviggedTwoSidedProb(
   };
 }
 
+export interface ThreeWayDevigResult {
+  homeFairProb: number;
+  drawFairProb: number;
+  awayFairProb: number;
+  overround: number;
+  isThreeSided: boolean;
+}
+
+/**
+ * Computes margin-free (devigged) fair probabilities across a full 1X2 three-way bookmaker market.
+ */
+export function computeDeviggedThreeWayProbs(
+  homeOdds: number | null | undefined,
+  drawOdds: number | null | undefined,
+  awayOdds: number | null | undefined
+): ThreeWayDevigResult | null {
+  if (
+    typeof homeOdds !== 'number' ||
+    !Number.isFinite(homeOdds) ||
+    homeOdds < 1.01 ||
+    typeof drawOdds !== 'number' ||
+    !Number.isFinite(drawOdds) ||
+    drawOdds < 1.01 ||
+    typeof awayOdds !== 'number' ||
+    !Number.isFinite(awayOdds) ||
+    awayOdds < 1.01
+  ) {
+    return null;
+  }
+  const rH = 1 / homeOdds;
+  const rD = 1 / drawOdds;
+  const rA = 1 / awayOdds;
+  const sum = rH + rD + rA;
+  if (sum <= 0.85 || sum >= 1.45) return null;
+  return {
+    homeFairProb: Number((rH / sum).toFixed(4)),
+    drawFairProb: Number((rD / sum).toFixed(4)),
+    awayFairProb: Number((rA / sum).toFixed(4)),
+    overround: Number((sum - 1).toFixed(4)),
+    isThreeSided: true,
+  };
+}
+
 /**
  * Parses live events array from the sportsbook v4 `/events/lists/by-queries` response.
  * Verified market type IDs:

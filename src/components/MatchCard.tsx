@@ -1,7 +1,7 @@
 import React from 'react';
 import { ChevronRight } from 'lucide-react';
 import type { MatchPrediction } from '../types/pitch';
-import { formatLocalTime, sanitizePublicCopy } from '../utils/formatting';
+import { formatLocalTime, formatMatchMarketLabel, sanitizePublicCopy } from '../utils/formatting';
 import { TeamCrestBadge } from './TeamCrestBadge';
 import { ConfidenceRing } from './ConfidenceRing';
 import { HighlyRecommendedTagIcon } from './PitchIcons';
@@ -39,8 +39,7 @@ function renderFormPips(formStr: string | undefined) {
 }
 
 export const MatchCard: React.FC<MatchCardProps> = ({ prediction, onSelect }) => {
-  const isOver = prediction.market === 'OVER_2_5';
-  const marketLabel = isOver ? 'Over 2.5 Goals' : 'BTTS Yes';
+  const marketLabel = formatMatchMarketLabel(prediction.market);
   const probPct = Math.round(prediction.selectedProbability * 100);
   const homeXg = Math.max(0.2, prediction.expectedHomeGoals);
   const awayXg = Math.max(0.2, prediction.expectedAwayGoals);

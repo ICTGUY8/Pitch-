@@ -68,7 +68,13 @@ export function settlePrediction(
         ? hg + ag >= 3
         : prediction.market === 'BTTS_YES'
           ? hg >= 1 && ag >= 1
-          : false;
+          : prediction.market === 'HOME_WIN'
+            ? hg > ag
+            : prediction.market === 'DRAW'
+              ? hg === ag
+              : prediction.market === 'AWAY_WIN'
+                ? hg < ag
+                : false;
     return {
       ...prediction,
       settlementStatus: won ? 'WON' : 'LOST',

@@ -1,4 +1,5 @@
 import type {
+  MarketType,
   MatchPrediction,
   PostMortemLesson,
   StatsBasis,
@@ -115,7 +116,7 @@ export interface DistinctCriticCheck {
 }
 
 export interface TenCriticEvaluationInput {
-  market: 'OVER_2_5' | 'BTTS_YES';
+  market: MarketType;
   expectedHomeGoals: number;
   expectedAwayGoals: number;
   expectedTotalGoals: number;
@@ -139,46 +140,146 @@ export interface TenCriticEvaluationInput {
 }
 
 /**
- * 10 genuinely distinct quantitative critic checks.
- * Eliminates the old loophole where 7 critics repeated a single boolean identically
- * and prevents an LLM "PASS" from overriding hard math, EV, live-odds, or BLOCK rules.
+ * 10 genuinely distinct quantitative critic checks across Over 2.5, BTTS, and 1X2 markets.
+ * Prevents an LLM "PASS" from overriding hard math, EV, live-odds, or BLOCK rules.
  */
 export function evaluateTenDistinctCritics(
   input: TenCriticEvaluationInput
 ): { checks: DistinctCriticCheck[]; passes: number; hardFailed: boolean; hardFailReasons: string[] } {
-  const minTotalXg = input.market === 'OVER_2_5' ? 2.55 : 2.25;
-  const minTeamGoalRate = input.market === 'BTTS_YES' ? 0.95 : 0.75;
   const maxAllowedEdge = input.hasLiveBookmakerOdds ? input.edgeValue : -1;
 
+  let fundamentalChecks: DistinctCriticCheck[];
+  if (input.market === 'HOME_WIN') {
+    fundamentalChecks = [
+      {
+        index: 0,
+        name: 'home xG superiority',
+        passed: input.expectedHomeGoals >= input.expectedAwayGoals + 0.25 && input.expectedHomeGoals >= 1.25,
+        reason: `Home xG ${input.expectedHomeGoals.toFixed(2)} vs Away xG ${input.expectedAwayGoals.toFixed(2)}.`,
+        hardGate: false,
+      },
+      {
+        index: 1,
+        name: 'home attack vs away defense split',
+        passed: input.homeAvgGoalsScored >= 1.15 && input.awayAvgGoalsConceded >= 1.0,
+        reason: `Home GF ${input.homeAvgGoalsScored.toFixed(2)} vs Away GA ${input.awayAvgGoalsConceded.toFixed(2)}.`,
+        hardGate: false,
+      },
+      {
+        index: 2,
+        name: 'win margin dominance ratio',
+        passed: input.expectedHomeGoals >= input.expectedAwayGoals * 1.18,
+        reason: `Home/Away xG ratio ${(input.expectedHomeGoals / Math.max(0.2, input.expectedAwayGoals)).toFixed(2)}x.`,
+        hardGate: false,
+      },
+      {
+        index: 3,
+        name: 'home defensive containment',
+        passed: input.homeAvgGoalsConceded <= 1.65,
+        reason: `Home conceded avg ${input.homeAvgGoalsConceded.toFixed(2)} GA/g (limit <= 1.65).`,
+        hardGate: false,
+      },
+    ];
+  } else if (input.market === 'AWAY_WIN') {
+    fundamentalChecks = [
+      {
+        index: 0,
+        name: 'away xG superiority',
+        passed: input.expectedAwayGoals >= input.expectedHomeGoals + 0.20 && input.expectedAwayGoals >= 1.15,
+        reason: `Away xG ${input.expectedAwayGoals.toFixed(2)} vs Home xG ${input.expectedHomeGoals.toFixed(2)}.`,
+        hardGate: false,
+      },
+      {
+        index: 1,
+        name: 'away attack vs home defense split',
+        passed: input.awayAvgGoalsScored >= 1.15 && input.homeAvgGoalsConceded >= 1.0,
+        reason: `Away GF ${input.awayAvgGoalsScored.toFixed(2)} vs Home GA ${input.homeAvgGoalsConceded.toFixed(2)}.`,
+        hardGate: false,
+      },
+      {
+        index: 2,
+        name: 'away road edge ratio',
+        passed: input.expectedAwayGoals >= input.expectedHomeGoals * 1.15,
+        reason: `Away/Home xG ratio ${(input.expectedAwayGoals / Math.max(0.2, input.expectedHomeGoals)).toFixed(2)}x.`,
+        hardGate: false,
+      },
+      {
+        index: 3,
+        name: 'away defensive containment',
+        passed: input.awayAvgGoalsConceded <= 1.60,
+        reason: `Away conceded avg ${input.awayAvgGoalsConceded.toFixed(2)} GA/g (limit <= 1.60).`,
+        hardGate: false,
+      },
+    ];
+  } else if (input.market === 'DRAW') {
+    const xgDiff = Math.abs(input.expectedHomeGoals - input.expectedAwayGoals);
+    fundamentalChecks = [
+      {
+        index: 0,
+        name: 'stalemate xG parity',
+        passed: xgDiff <= 0.42 && input.expectedTotalGoals <= 2.95,
+        reason: `|xG gap| ${xgDiff.toFixed(2)} (target <= 0.42), total ${input.expectedTotalGoals.toFixed(2)} xG.`,
+        hardGate: false,
+      },
+      {
+        index: 1,
+        name: 'contained scoring tempo',
+        passed: input.homeAvgGoalsScored + input.awayAvgGoalsScored <= 3.15,
+        reason: `Combined scoring rate ${(input.homeAvgGoalsScored + input.awayAvgGoalsScored).toFixed(2)} GF/g.`,
+        hardGate: false,
+      },
+      {
+        index: 2,
+        name: 'defensive symmetry balance',
+        passed: Math.abs(input.homeAvgGoalsConceded - input.awayAvgGoalsConceded) <= 0.65,
+        reason: `Conceded gap ${Math.abs(input.homeAvgGoalsConceded - input.awayAvgGoalsConceded).toFixed(2)} GA/g.`,
+        hardGate: false,
+      },
+      {
+        index: 3,
+        name: 'draw structural probability floor',
+        passed: input.selectedProbability >= 0.26,
+        reason: `Model draw share ${(input.selectedProbability * 100).toFixed(1)}% (floor 26.0%).`,
+        hardGate: false,
+      },
+    ];
+  } else {
+    const minTotalXg = input.market === 'OVER_2_5' ? 2.55 : 2.25;
+    const minTeamGoalRate = input.market === 'BTTS_YES' ? 0.95 : 0.75;
+    fundamentalChecks = [
+      {
+        index: 0,
+        name: 'xG conversion sustainability',
+        passed: input.expectedTotalGoals >= minTotalXg && input.expectedTotalGoals <= 4.6,
+        reason: `Projected xG ${input.expectedTotalGoals.toFixed(2)} (target ${minTotalXg.toFixed(2)}–4.60).`,
+        hardGate: false,
+      },
+      {
+        index: 1,
+        name: 'pace & low-block tempo risk',
+        passed: input.homeAvgGoalsScored + input.awayAvgGoalsScored >= (input.market === 'OVER_2_5' ? 2.4 : 2.1),
+        reason: `Combined scoring rate ${(input.homeAvgGoalsScored + input.awayAvgGoalsScored).toFixed(2)} GF/g.`,
+        hardGate: false,
+      },
+      {
+        index: 2,
+        name: 'away attacking split',
+        passed: input.expectedAwayGoals >= minTeamGoalRate && input.awayAvgGoalsScored >= minTeamGoalRate * 0.85,
+        reason: `Away xG ${input.expectedAwayGoals.toFixed(2)} (avg scored ${input.awayAvgGoalsScored.toFixed(2)}).`,
+        hardGate: false,
+      },
+      {
+        index: 3,
+        name: 'home defensive clean-sheet threat',
+        passed: input.homeAvgGoalsConceded >= 0.85 && input.awayAvgGoalsConceded >= 0.85,
+        reason: `Defensive splits ${input.homeAvgGoalsConceded.toFixed(2)}H / ${input.awayAvgGoalsConceded.toFixed(2)}A GA/g.`,
+        hardGate: false,
+      },
+    ];
+  }
+
   const checks: DistinctCriticCheck[] = [
-    {
-      index: 0,
-      name: 'xG conversion sustainability',
-      passed: input.expectedTotalGoals >= minTotalXg && input.expectedTotalGoals <= 4.6,
-      reason: `Projected xG ${input.expectedTotalGoals.toFixed(2)} (target ${minTotalXg.toFixed(2)}–4.60).`,
-      hardGate: false,
-    },
-    {
-      index: 1,
-      name: 'pace & low-block tempo risk',
-      passed: input.homeAvgGoalsScored + input.awayAvgGoalsScored >= (input.market === 'OVER_2_5' ? 2.4 : 2.1),
-      reason: `Combined scoring rate ${(input.homeAvgGoalsScored + input.awayAvgGoalsScored).toFixed(2)} GF/g.`,
-      hardGate: false,
-    },
-    {
-      index: 2,
-      name: 'away attacking split',
-      passed: input.expectedAwayGoals >= minTeamGoalRate && input.awayAvgGoalsScored >= minTeamGoalRate * 0.85,
-      reason: `Away xG ${input.expectedAwayGoals.toFixed(2)} (avg scored ${input.awayAvgGoalsScored.toFixed(2)}).`,
-      hardGate: false,
-    },
-    {
-      index: 3,
-      name: 'home defensive clean-sheet threat',
-      passed: input.homeAvgGoalsConceded >= 0.85 && input.awayAvgGoalsConceded >= 0.85,
-      reason: `Defensive splits ${input.homeAvgGoalsConceded.toFixed(2)}H / ${input.awayAvgGoalsConceded.toFixed(2)}A GA/g.`,
-      hardGate: false,
-    },
+    ...fundamentalChecks,
     {
       index: 4,
       name: 'sample size reliability',

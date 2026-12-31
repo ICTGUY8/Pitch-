@@ -22,11 +22,14 @@ import type {
   CoordinatorFunnelDropoffs,
   CoordinatorSlateSummary,
   EncryptedVaultEnvelope,
+  EvolutionMarketKey,
   FootballFixture,
+  LearningRepositoryState,
   MarketType,
   MatchPrediction,
   MatchVoterSummary,
   MonitorAuditEntry,
+  NoBetDecisionRecord,
   OddsCombination,
   PipelineSettings,
   PlayerAttackerPrediction,
@@ -36,13 +39,16 @@ import type {
   PostMortemMarket,
   PostMortemProviderContribution,
   PostMortemState,
+  PreMatchPlayerFeatureSnapshot,
   ProviderConfig,
   ProviderOptions,
   ProviderType,
   PublicDashboardPayload,
   QuotaMetric,
+  SettlementStatus,
   ShadowVoteRecord,
   SourcedClaim,
+  Stage2ValidationReport,
   StatsBasis,
   ThresholdCalibrationEvent,
   TwoSeasonCalibrationProfile,
@@ -104,6 +110,10 @@ import {
   resolveFotMobLeagueEntry,
 } from './src/engine/fotmobParser.ts';
 import {
+  normalizeLiveMatchState,
+  type LiveMatchTelemetry,
+} from './src/engine/liveMatchTracker.ts';
+import {
   type MatchIntelligenceBundle,
   formatBundleContextForAgent,
   mergeMatchIntelligenceBundle,
@@ -158,7 +168,9 @@ import {
 import {
   MAX_PUBLIC_ODDS,
   MIN_PUBLIC_ODDS,
-  buildCandidatePredictions,
+  ONE_X_TWO_MAX_ODDS,
+  ONE_X_TWO_MIN_ODDS,
+  buildIndependentMatchMarketCandidates,
   isWithinOddsBand,
   scorelineMatrix,
 } from './src/engine/poissonEngine.ts';
@@ -187,7 +199,6 @@ import {
   dedupePendingPredictionsByFixture,
   evaluatePlayerPostMortemRiskGate,
   evaluatePostMortemRiskGate,
-  selectBestGoalsMarketPerFixture,
 } from './src/engine/postMortemEngine.ts';
 import {
   type ApiAnythingActivityEntry,
@@ -271,6 +282,7 @@ import {
   reconcileProjectedPickWithOfficialLineup,
 } from './src/engine/playerMatching.ts';
 import {
+  formatMatchMarketLabel,
   formatUtc3Date,
   getTodayDateUtc3,
   sanitizePublicCopy,
@@ -286,17 +298,34 @@ import {
   selectStrongestCardTabContenders,
 } from './src/engine/cardContenderScreener.ts';
 import {
-  fetchTwoSeasonCalibrationProfile,
+  fetchTwoSeasonCalibrationAndMatches,
   lookupLeaguePrior,
   lookupRefereePrior,
 } from './src/engine/historicalTrainer.ts';
 import {
+  buildPreMatchEvidenceSnapshot,
+  computeDataCompletenessAudit,
+  createEmptyLearningRepository,
+  filterObservableHistoricalMatchesBefore,
+  mergeNormalizedHistoricalMatches,
+  summarizeLearningRepository,
+  upsertImmutableEvidenceSnapshot,
+  upsertSettledOutcomeRecord,
+} from './src/engine/learningRepository.ts';
+import {
   MARKET_LINE_FEED_LABEL,
+  computeDeviggedThreeWayProbs,
   computeDeviggedTwoSidedProb,
   fetchUpcomingMarketLineQuotes,
   matchFixtureToMarketLine,
   scrubConfidentialFeedStrings,
 } from './src/engine/marketLineFeed.ts';
+import {
+  evaluateMatchMarketNoBet,
+  evaluatePlayerMarketNoBet,
+  upsertNoBetDecisions,
+} from './src/engine/noBetEngine.ts';
+import { runChronologicalWalkForwardBenchmark } from './src/engine/walkForwardBenchmark.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -309,8 +338,11 @@ const SESSION_COOKIE_NAME = 'pitchiq_ops_session';
 const DATA_DIR = path.resolve(__dirname, 'data');
 const STATE_FILE = path.join(DATA_DIR, 'pitchiq-server-state.json');
 const SECRETS_FILE = path.join(DATA_DIR, 'pitchiq-server-secrets.json');
+const LEARNING_REPO_FILE = path.join(DATA_DIR, 'pitchiq-learning-repo.json');
 const LEDGER_DIR = path.resolve(__dirname, 'ledger');
 const LEDGER_FILE = path.join(LEDGER_DIR, 'pitchiq-ledger.json');
+
+let activeLearningRepo: LearningRepositoryState | null = null;
 
 interface EncryptedSecretBlob {
   alg: 'aes-256-gcm';
@@ -371,6 +403,7 @@ interface ServerState {
   monitorAuditLog?: MonitorAuditEntry[];
   shadowVotes?: ShadowVoteRecord[];
   lastCardsRepairIso?: string | null;
+  stage2ValidationReport?: Stage2ValidationReport | null;
 }
 
 interface PermanentLedgerSnapshot {
@@ -1181,9 +1214,10 @@ function loadState(secrets: ServerSecrets): ServerState {
       const cleanedPredictions = dedupePendingPredictionsByFixture(
         prioritizePredictionsForPersistence(
           combinedRawPreds.filter(
-            (p) => p.settlementStatus !== 'PENDING' || isWithinOddsBand(p.decimalOdds)
+            (p) => p.settlementStatus !== 'PENDING' || isWithinOddsBand(p.decimalOdds, p.market)
           )
-        )
+        ),
+        { allowMultipleMarketsPerFixture: true }
       );
 
       const comboMap = new Map<string, OddsCombination>();
@@ -1502,6 +1536,142 @@ function saveState(state: ServerState) {
   };
   atomicWriteFileSync(STATE_FILE, JSON.stringify(trimmed, null, 2));
   atomicWriteFileSync(LEDGER_FILE, JSON.stringify(ledgerSnapshot, null, 2));
+}
+
+function loadLearningRepository(activeChampionVersion = 'v3.4-calibrated'): LearningRepositoryState {
+  ensureDataDir();
+  try {
+    if (fs.existsSync(LEARNING_REPO_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(LEARNING_REPO_FILE, 'utf8')) as Partial<LearningRepositoryState>;
+      if (parsed && typeof parsed === 'object') {
+        const base = createEmptyLearningRepository(activeChampionVersion);
+        return {
+          ...base,
+          ...parsed,
+          historicalMatches: Array.isArray(parsed.historicalMatches) ? parsed.historicalMatches : [],
+          evidenceSnapshots: Array.isArray(parsed.evidenceSnapshots) ? parsed.evidenceSnapshots : [],
+          noBetDecisions: Array.isArray(parsed.noBetDecisions) ? parsed.noBetDecisions : [],
+          settledOutcomes: Array.isArray(parsed.settledOutcomes) ? parsed.settledOutcomes : [],
+          forensicReports: Array.isArray(parsed.forensicReports) ? parsed.forensicReports : [],
+          hypotheses: Array.isArray(parsed.hypotheses) ? parsed.hypotheses : [],
+          trainingDatasets: Array.isArray(parsed.trainingDatasets) ? parsed.trainingDatasets : [],
+          modelVersions:
+            Array.isArray(parsed.modelVersions) && parsed.modelVersions.length > 0
+              ? parsed.modelVersions
+              : base.modelVersions,
+        };
+      }
+    }
+  } catch {
+    // Fall back cleanly if repository file is malformed
+  }
+  return createEmptyLearningRepository(activeChampionVersion);
+}
+
+function saveLearningRepository(repo: LearningRepositoryState): void {
+  ensureDataDir();
+  atomicWriteFileSync(LEARNING_REPO_FILE, JSON.stringify(repo));
+}
+
+function getActiveLearningRepo(state: ServerState): LearningRepositoryState {
+  if (!activeLearningRepo) {
+    activeLearningRepo = loadLearningRepository(state.settings.activeModelVersion);
+  }
+  return activeLearningRepo;
+}
+
+function refreshActiveLearningRepoAudit(state: ServerState): LearningRepositoryState {
+  const repo = getActiveLearningRepo(state);
+  const audit = computeDataCompletenessAudit({
+    historicalMatches: repo.historicalMatches,
+    fixtures: state.fixtures,
+    predictions: state.predictions,
+    cardPredictions: state.cardPredictions ?? [],
+    attackerPredictions: state.attackerPredictions ?? [],
+    evidenceSnapshots: repo.evidenceSnapshots,
+  });
+  activeLearningRepo = {
+    ...repo,
+    completenessAudit: audit,
+    updatedAt: new Date().toISOString(),
+  };
+  return activeLearningRepo;
+}
+
+interface CollectedPlayerSnapshotMeta {
+  refereeName: string | null;
+  homeFormation: string | null;
+  awayFormation: string | null;
+  players: PreMatchPlayerFeatureSnapshot[];
+}
+
+function recordFixtureEvidenceSnapshot(
+  state: ServerState,
+  fx: FootballFixture,
+  meta?: {
+    homeFormation?: string | null;
+    awayFormation?: string | null;
+    refereeName?: string | null;
+    playerFeatures?: PreMatchPlayerFeatureSnapshot[];
+    provenance?: string[];
+  },
+  nowIso = new Date().toISOString()
+): boolean {
+  const repo = getActiveLearningRepo(state);
+  const observableSample = filterObservableHistoricalMatchesBefore(
+    repo.historicalMatches,
+    fx.kickoffIso || nowIso,
+    { homeTeam: fx.homeTeam, awayTeam: fx.awayTeam, dateIso: fx.kickoffIso }
+  ).length;
+  const snapshot = buildPreMatchEvidenceSnapshot({
+    fixture: fx,
+    observedAtIso: fx.retrievedAtIso || nowIso,
+    homeFormation: meta?.homeFormation ?? null,
+    awayFormation: meta?.awayFormation ?? null,
+    refereeName: meta?.refereeName ?? null,
+    historicalSampleBeforeKickoff: observableSample,
+    playerFeatures: meta?.playerFeatures ?? [],
+    provenance: meta?.provenance ?? [fx.source],
+  });
+  const res = upsertImmutableEvidenceSnapshot(repo, snapshot, nowIso);
+  if (res.stored) {
+    activeLearningRepo = res.repo;
+    return true;
+  }
+  return false;
+}
+
+function recordSettledOutcomeInRepo(
+  state: ServerState,
+  input: {
+    predictionId: string;
+    fixtureId: string;
+    market: EvolutionMarketKey;
+    kickoffIso: string;
+    settledAtIso: string;
+    predictedProbability: number;
+    decimalOdds: number | null;
+    settlementStatus: SettlementStatus;
+    actualHomeGoals?: number | null;
+    actualAwayGoals?: number | null;
+  }
+): void {
+  const repo = getActiveLearningRepo(state);
+  const hasSnapshot = repo.evidenceSnapshots.some((s) => s.fixtureId === input.fixtureId);
+  activeLearningRepo = upsertSettledOutcomeRecord(repo, {
+    id: `set_${input.predictionId}`,
+    predictionId: input.predictionId,
+    fixtureId: input.fixtureId,
+    snapshotId: hasSnapshot ? `ev_${input.fixtureId}` : null,
+    market: input.market,
+    kickoffIso: input.kickoffIso,
+    settledAtIso: input.settledAtIso,
+    predictedProbability: input.predictedProbability,
+    decimalOdds: input.decimalOdds,
+    settlementStatus: input.settlementStatus,
+    actualHomeGoals: input.actualHomeGoals ?? null,
+    actualAwayGoals: input.actualAwayGoals ?? null,
+  });
 }
 
 interface FirebaseAppletConfig {
@@ -4223,7 +4393,8 @@ function selectPlayerPipelineFixtures(
 async function runPlayerMarketsPipeline(
   state: ServerState,
   secrets: ServerSecrets,
-  fixtures: FootballFixture[]
+  fixtures: FootballFixture[],
+  playerSnapshotCollector?: Map<string, CollectedPlayerSnapshotMeta>
 ): Promise<{
   cardRecords: PlayerCardPrediction[];
   cardVerifiedCount: number;
@@ -4231,6 +4402,7 @@ async function runPlayerMarketsPipeline(
   attackerRecords: PlayerAttackerPrediction[];
   attackerVerifiedCount: number;
   attackerRejectedCount: number;
+  noBetDecisions: NoBetDecisionRecord[];
   fixturesWithContext: number;
   skippedNoContext: number;
   errorNote: string | null;
@@ -4253,6 +4425,7 @@ async function runPlayerMarketsPipeline(
       attackerRecords: [],
       attackerVerifiedCount: 0,
       attackerRejectedCount: 0,
+      noBetDecisions: [],
       fixturesWithContext: 0,
       skippedNoContext: fixtures.length,
       errorNote: 'No enabled research agent configured for player markets.',
@@ -4293,6 +4466,7 @@ async function runPlayerMarketsPipeline(
 
   const cardRecords: PlayerCardPrediction[] = [];
   const attackerRecords: PlayerAttackerPrediction[] = [];
+  const noBetDecisions: NoBetDecisionRecord[] = [];
   let cardVerifiedCount = 0;
   let cardRejectedCount = 0;
   let attackerVerifiedCount = 0;
@@ -4411,6 +4585,34 @@ async function runPlayerMarketsPipeline(
     const fxHomeFormation = fxIntelBundle?.tacticalContext?.homeFormation ?? null;
     const fxAwayFormation = fxIntelBundle?.tacticalContext?.awayFormation ?? null;
     const fxTacticalSummary = fxIntelBundle?.tacticalContext?.tacticalDigest ?? null;
+
+    if (playerSnapshotCollector) {
+      playerSnapshotCollector.set(fx.id, {
+        refereeName: context.refereeName || fxIntelBundle?.referee?.name || null,
+        homeFormation: fxHomeFormation,
+        awayFormation: fxAwayFormation,
+        players: context.players.slice(0, 32).map((p) => ({
+          playerName: p.name,
+          playerTeam: p.team,
+          position: p.position || null,
+          tacticalSlot: p.position || null,
+          lineupStatus: p.lineupStatus === 'CONFIRMED' ? 'CONFIRMED' : 'PROJECTED',
+          starterLikelihood: p.lineupStatus === 'CONFIRMED' ? 1 : 0.72,
+          expectedMinutes: p.lineupStatus === 'CONFIRMED' ? 80 : null,
+          seasonGoals: typeof p.goals === 'number' ? p.goals : null,
+          seasonAssists: typeof p.assists === 'number' ? p.assists : null,
+          shotsOnTargetAvg: p.shotsOnTargetAvg ?? null,
+          shotsTotalAvg: p.shotsTotalAvg ?? null,
+          xgPer90: null,
+          xaPer90: null,
+          foulsAvg: p.foulsAvg ?? null,
+          yellowCardsSeason: p.yellowCardsSeason ?? null,
+          tacklesAvg: p.tacklesAvg ?? null,
+          observedAtIso: nowIso,
+          dataSource: p.dataBasis || context.primaryBasis || fx.source,
+        })),
+      });
+    }
 
     // ---------------- A) TO BE CARDED (target up to 3 players/match) ----------------
     if (needMoreCards) {
@@ -4763,22 +4965,46 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
           });
         }
         const liveVeto = liveCriticCalls >= 2 && liveCriticConcerns >= 2;
-        const meetsMinCritics = criticPasses >= 7 && !liveVeto;
         const effectiveCardFloor = Math.min(cardsThreshold, 0.44);
+        const hasStrictDiscEvidence = hasStrictCardDisciplinaryEvidence({
+          yellowCardsSeason: lineupMatch?.yellowCardsSeason,
+          foulsAvg: lineupMatch?.foulsAvg,
+          refereeName: context.refereeName,
+        });
+        const cardNoBetEval = evaluatePlayerMarketNoBet({
+          fixtureId: fx.id,
+          candidateLabel: `${finalName} (${finalTeam}) · Card`,
+          market: 'PLAYER_YELLOW_CARD',
+          matchStatus: fx.matchStatus,
+          lineupStatus,
+          confirmedStarter: lineupStatus === 'CONFIRMED',
+          overallFixtureLineupStatus: context.overallStatus,
+          expectedMinutes: lineupStatus === 'CONFIRMED' ? 80 : null,
+          groundedInLineupOrCorpus: Boolean(lineupMatch || verifiedInSnippet),
+          isAllowedCompetition: isAllowedYellowCardCompetition(fx.competition),
+          isAllowedRole: isStrictCardContenderPosition(finalPos),
+          hasRequiredMarketEvidence: hasStrictDiscEvidence,
+          missingPartialEvidenceNote: context.refereeName
+            ? null
+            : 'Stage 1 PARTIAL coverage: referee assignment absent.',
+          isAggressionOnly,
+          probability: bookingProbability,
+          effectiveProbability: cardRiskGate.effectiveProbability,
+          effectiveThreshold: effectiveCardFloor,
+          criticPasses,
+          minCriticBar: 7,
+          liveCriticVetoed: liveVeto,
+          riskGateHardBlocked: cardRiskGate.hardBlocked,
+          riskGatePenalty: cardRiskGate.totalPenalty,
+          riskGateReasons: cardRiskGate.matchedReasons,
+          modelVersion: state.settings.activeModelVersion,
+          decisionAtIso: nowIso,
+        });
+        noBetDecisions.push(cardNoBetEval.record);
+
         const meetsThreshold =
           !cardRiskGate.hardBlocked && cardRiskGate.effectiveProbability >= effectiveCardFloor;
-        const isVerified = Boolean(
-          (lineupMatch || verifiedInSnippet) &&
-            isStrictCardContenderPosition(finalPos) &&
-            hasStrictCardDisciplinaryEvidence({
-              yellowCardsSeason: lineupMatch?.yellowCardsSeason,
-              foulsAvg: lineupMatch?.foulsAvg,
-              refereeName: context.refereeName,
-            }) &&
-            !isAggressionOnly &&
-            meetsMinCritics &&
-            meetsThreshold
-        );
+        const isVerified = cardNoBetEval.approved;
 
         if (isVerified) cardVerifiedCount++;
         else cardRejectedCount++;
@@ -4799,7 +5025,7 @@ Return 1 to 3 grounded player booking picks across both sides in JSON format.`;
         const verdictSummary = scrubPublicBookingAngle(
           isVerified
             ? `Approved after clearing ${criticPasses}/${criticTotal} checks (${lineupStatus === 'CONFIRMED' ? 'official starter' : 'projected starter'}).`
-            : `Filtered out after clearing ${criticPasses}/${criticTotal} checks below screening standards.`
+            : `Filtered out after No-Bet & critic review: ${cardNoBetEval.hardBlockers[0] || `${criticPasses}/${criticTotal} checks`}`
         );
 
         cardRecords.push({
@@ -5146,10 +5372,46 @@ Return 1 to 2 grounded starters (home or away) most likely to record 2+ SHOTS ON
           });
         }
         const liveVeto = liveCriticCalls >= 2 && liveCriticConcerns >= 2;
-        const meetsMinCritics = criticPasses >= 6 && !liveVeto;
+        const hasShotEvidence = isKeyShotTargetCandidate({
+          position: `${finalPos} ${rawRole}`,
+          goals: lineupMatch?.goals ?? 0,
+          assists: lineupMatch?.assists ?? 0,
+          shotsOnTargetAvg: lineupMatch?.shotsOnTargetAvg ?? undefined,
+        });
+        const sotNoBetEval = evaluatePlayerMarketNoBet({
+          fixtureId: fx.id,
+          candidateLabel: `${finalName} (${finalTeam}) · 2+ SoT`,
+          market: 'SHOTS_ON_TARGET_2_PLUS',
+          matchStatus: fx.matchStatus,
+          lineupStatus,
+          confirmedStarter: lineupStatus === 'CONFIRMED',
+          overallFixtureLineupStatus: context.overallStatus,
+          expectedMinutes: lineupStatus === 'CONFIRMED' ? 78 : null,
+          groundedInLineupOrCorpus: Boolean(lineupMatch || verifiedInSnippet),
+          isAllowedCompetition: isMajorCardLeague(fx.competition),
+          isAllowedRole: hasShotEvidence,
+          hasRequiredMarketEvidence: hasShotEvidence,
+          missingPartialEvidenceNote:
+            lineupMatch?.shotsOnTargetAvg == null
+              ? 'Stage 1 PARTIAL coverage: pre-match SoT/g avg absent, relying on attacking role & goal volume.'
+              : null,
+          probability: sotProbability,
+          effectiveProbability: sotRiskGate.effectiveProbability,
+          effectiveThreshold: shotsThreshold,
+          criticPasses,
+          minCriticBar: 6,
+          liveCriticVetoed: liveVeto,
+          riskGateHardBlocked: sotRiskGate.hardBlocked,
+          riskGatePenalty: sotRiskGate.totalPenalty,
+          riskGateReasons: sotRiskGate.matchedReasons,
+          modelVersion: state.settings.activeModelVersion,
+          decisionAtIso: nowIso,
+        });
+        noBetDecisions.push(sotNoBetEval.record);
+
         const meetsThreshold =
           !sotRiskGate.hardBlocked && sotRiskGate.effectiveProbability >= shotsThreshold;
-        const isVerified = Boolean((lineupMatch || verifiedInSnippet) && meetsMinCritics && meetsThreshold);
+        const isVerified = sotNoBetEval.approved;
 
         if (isVerified) attackerVerifiedCount++;
         else attackerRejectedCount++;
@@ -5169,7 +5431,7 @@ Return 1 to 2 grounded starters (home or away) most likely to record 2+ SHOTS ON
         const verdictSummary = scrubPublicBookingAngle(
           isVerified
             ? `Approved for 2+ Shots on Target after clearing ${criticPasses}/${criticTotal} checks (${lineupStatus === 'CONFIRMED' ? 'official starter' : 'projected starter'}).`
-            : `Filtered out after clearing ${criticPasses}/${criticTotal} checks below screening standards.`
+            : `Filtered out after No-Bet & critic review: ${sotNoBetEval.hardBlockers[0] || `${criticPasses}/${criticTotal} checks`}`
         );
 
         attackerRecords.push({
@@ -5277,6 +5539,7 @@ Return 1 to 2 grounded starters (home or away) most likely to record 2+ SHOTS ON
     attackerRecords,
     attackerVerifiedCount,
     attackerRejectedCount,
+    noBetDecisions,
     fixturesWithContext,
     skippedNoContext,
     errorNote,
@@ -8938,7 +9201,7 @@ async function runPostMortemAnalysis(
 
     for (const pred of unanalyzed) {
       const scoreLabel = `${pred.actualHomeGoals ?? '?'}-${pred.actualAwayGoals ?? '?'}`;
-      const marketLabel = pred.market === 'OVER_2_5' ? 'Over 2.5 Goals' : 'BTTS Yes';
+      const marketLabel = formatMatchMarketLabel(pred.market);
       const baseContext =
         `${pred.homeTeam} vs ${pred.awayTeam} (${pred.competition}) · ${marketLabel} · ` +
         `Model prob ${(pred.selectedProbability * 100).toFixed(1)}%, odds ${pred.decimalOdds.toFixed(2)}, ` +
@@ -10040,6 +10303,17 @@ async function runDailyFunnel(
             if (quote.bttsNoOdds) fx.bttsNoOdds = quote.bttsNoOdds;
             updated = true;
           }
+          if (
+            quote.homeWinOdds &&
+            quote.drawOdds &&
+            quote.awayWinOdds &&
+            (fx.homeWinOdds == null || fx.drawOdds == null || fx.awayWinOdds == null || fx.oddsSource !== 'The Odds API')
+          ) {
+            fx.homeWinOdds = quote.homeWinOdds;
+            fx.drawOdds = quote.drawOdds;
+            fx.awayWinOdds = quote.awayWinOdds;
+            updated = true;
+          }
           if (updated) {
             fx.oddsSource = MARKET_LINE_FEED_LABEL;
             fx.oddsAgeMinutes = 0;
@@ -10066,7 +10340,7 @@ async function runDailyFunnel(
     // Pre-stage free public bookmaker odds harvest (ESPN DraftKings + Flashscore.mobi 1xBet 1X2-implied)
     // for any fixtures not already priced by Market Line Feed
     const prePricePool = [...scheduledToday]
-      .filter((f) => f.over25Odds == null || f.bttsYesOdds == null)
+      .filter((f) => f.over25Odds == null || f.bttsYesOdds == null || f.homeWinOdds == null)
       .sort(
         (a, b) =>
           classifyCompetitionTier(b.competition).priorityScore +
@@ -10103,35 +10377,40 @@ async function runDailyFunnel(
 
     const rawCandidates: MatchPrediction[] = [];
     for (const fx of scheduledToday) {
-      const cands = buildCandidatePredictions(
-        fx,
-        state.settings.over25Threshold,
-        state.settings.bttsThreshold,
-        state.settings.activeModelVersion,
-        180,
-        effectiveLogitScale
-      );
+      const lgPrior = lookupLeaguePrior(state.twoSeasonCalibration, fx.competition);
+      const cands = buildIndependentMatchMarketCandidates({
+        fixture: fx,
+        over25Threshold: state.settings.over25Threshold,
+        bttsThreshold: state.settings.bttsThreshold,
+        modelVersion: state.settings.activeModelVersion,
+        maxOddsAgeMinutes: 180,
+        calibrationScale: effectiveLogitScale,
+        leagueRho: lgPrior?.estimatedRho,
+      });
       if (cands.length === 0) {
         funnelDropoffs.belowThreshold++;
       }
       rawCandidates.push(...cands);
     }
 
-    // Confirmed 1 & 2 distribution: guarantee Kickoff Windows + Competition Tiers, then fill by highest confidence
+    // Stage 2: Preserve ALL independent in-band markets per shortlisted fixture (no early single-market truncation)
     const inBandCandidates = rawCandidates.filter((c) => {
-      if (c.verificationStatus === 'REJECTED' || !isWithinOddsBand(c.decimalOdds)) {
+      if (c.verificationStatus === 'REJECTED' || !isWithinOddsBand(c.decimalOdds, c.market)) {
         funnelDropoffs.outsideOddsBand++;
         return false;
       }
       return true;
     });
-    const singleMarketCandidates = selectBestGoalsMarketPerFixture(inBandCandidates);
-    const shortlisted = selectBalancedShortlist(singleMarketCandidates, {
+    const shortlistedByFixture = selectBalancedShortlist(inBandCandidates, {
       maxShortlist: 48,
       perWindowGuarantee: 4,
       perTierGuarantee: 4,
       softPerLeagueOnPass1: 3,
     });
+    const shortlistedFixtureIds = new Set(shortlistedByFixture.map((c) => c.fixtureId));
+    const shortlisted = inBandCandidates
+      .filter((c) => shortlistedFixtureIds.has(c.fixtureId))
+      .sort((a, b) => a.fixtureId.localeCompare(b.fixtureId) || b.edgeValue - a.edgeValue);
 
     // 3. Fetch odds once per sport group from The Odds API strictly for shortlisted matches, then fallback harvest
     const shortlistedFixtures = Array.from(
@@ -10159,7 +10438,7 @@ async function runDailyFunnel(
     }
 
     const stillMissingShortlistOdds = shortlistedFixtures.filter(
-      (f) => f.over25Odds == null || f.bttsYesOdds == null
+      (f) => f.over25Odds == null || f.bttsYesOdds == null || f.homeWinOdds == null
     );
     if (stillMissingShortlistOdds.length > 0) {
       await harvestFreePublicOddsForFixtures(stillMissingShortlistOdds, state, todayUtc3).catch(
@@ -10167,7 +10446,7 @@ async function runDailyFunnel(
       );
     }
 
-    // Refresh shortlisted odds from fused fixtures & run Agents 01–11
+    // Refresh shortlisted odds from fused fixtures & run Agents 01–11 independently per market
     const coordinator = state.agents.find((a) => a.agentCode === 'AGENT_01') || state.agents[0];
     const researcher = state.agents.find((a) => a.agentCode === 'AGENT_02') || state.agents[0];
     const overSpec = state.agents.find((a) => a.agentCode === 'AGENT_03') || state.agents[0];
@@ -10176,55 +10455,175 @@ async function runDailyFunnel(
     const judges = state.agents.filter((a) => a.roleGroup === 'JUDGE');
 
     const finalPredictionsForToday: MatchPrediction[] = [];
+    const dailyNoBetDecisions: NoBetDecisionRecord[] = [];
+    const intelMetaByFixtureId = new Map<
+      string,
+      {
+        homeFormation: string | null;
+        awayFormation: string | null;
+        refereeName: string | null;
+        provenance: string[];
+      }
+    >();
+    const tavilyCacheByFixture = new Map<string, Awaited<ReturnType<typeof fetchTavilyFixtureResearch>>>();
+    const intelCacheByFixture = new Map<string, Awaited<ReturnType<typeof buildUnifiedMatchIntelligence>> | null>();
+    const apiAnythingCacheByFixture = new Map<string, SourcedClaim | null>();
+    const liveLlmFixturesUsed = new Set<string>();
     const newTasks: AgentTaskRecord[] = [];
     let verifiedCount = 0;
     let rejectedCount = 0;
-    const MAX_LIVE_LLM_SHORTLIST = 16;
+    const MAX_LIVE_LLM_FIXTURES = 16;
     const aaBudgetRef = {
       spent: 0,
       max: state.apiAnything?.maxCallsPerRun ?? 12,
     };
+    const pmState = state.postMortem ?? buildDefaultPostMortemState();
+    const settledNewerThanMem =
+      !pmState.structuredMemory?.updatedAt ||
+      (state.settings.lastSettlementIso &&
+        state.settings.lastSettlementIso > pmState.structuredMemory.updatedAt);
+    const pmStructured =
+      !settledNewerThanMem && pmState.structuredMemory
+        ? pmState.structuredMemory
+        : computePostMortemMemoryStats(
+            state.predictions,
+            state.cardPredictions ?? [],
+            state.attackerPredictions ?? []
+          );
 
     for (let candIdx = 0; candIdx < shortlisted.length; candIdx++) {
       const cand = shortlisted[candIdx];
-      if (verifiedCount >= 24) break;
-      const allowLiveLlm = candIdx < MAX_LIVE_LLM_SHORTLIST;
+      if (verifiedCount >= 48) break;
 
       const fx = state.fixtures.find((f) => f.id === cand.fixtureId);
       if (fx) {
-        const refreshedOdds =
-          cand.market === 'OVER_2_5' ? fx.over25Odds : fx.bttsYesOdds;
-        const oppositeOdds =
-          cand.market === 'OVER_2_5' ? fx.under25Odds : fx.bttsNoOdds;
+        let refreshedOdds: number | null | undefined = null;
+        let oppositeOdds: number | null | undefined = null;
+        if (cand.market === 'OVER_2_5') {
+          refreshedOdds = fx.over25Odds;
+          oppositeOdds = fx.under25Odds;
+        } else if (cand.market === 'BTTS_YES') {
+          refreshedOdds = fx.bttsYesOdds;
+          oppositeOdds = fx.bttsNoOdds;
+        } else if (cand.market === 'HOME_WIN') {
+          refreshedOdds = fx.homeWinOdds;
+        } else if (cand.market === 'DRAW') {
+          refreshedOdds = fx.drawOdds;
+        } else if (cand.market === 'AWAY_WIN') {
+          refreshedOdds = fx.awayWinOdds;
+        }
+
         if (refreshedOdds && refreshedOdds >= 1.05) {
           cand.decimalOdds = Number(refreshedOdds.toFixed(2));
           cand.hasLiveBookmakerOdds = true;
-          const devig = computeDeviggedTwoSidedProb(cand.decimalOdds, oppositeOdds);
-          cand.fairImpliedProbability = devig ? devig.fairProb : Number((1 / cand.decimalOdds).toFixed(4));
-          cand.marketOverround = devig ? devig.overround : null;
-          cand.fairEdgeValue = Number((cand.selectedProbability - cand.fairImpliedProbability).toFixed(4));
+          if (cand.market === 'HOME_WIN' || cand.market === 'DRAW' || cand.market === 'AWAY_WIN') {
+            const devig1x2 = computeDeviggedThreeWayProbs(fx.homeWinOdds, fx.drawOdds, fx.awayWinOdds);
+            if (devig1x2) {
+              cand.fairImpliedProbability =
+                cand.market === 'HOME_WIN'
+                  ? devig1x2.homeFairProb
+                  : cand.market === 'DRAW'
+                    ? devig1x2.drawFairProb
+                    : devig1x2.awayFairProb;
+              cand.marketOverround = devig1x2.overround;
+            } else {
+              cand.fairImpliedProbability = Number((1 / cand.decimalOdds).toFixed(4));
+              cand.marketOverround = null;
+            }
+          } else {
+            const devig = computeDeviggedTwoSidedProb(cand.decimalOdds, oppositeOdds);
+            cand.fairImpliedProbability = devig ? devig.fairProb : Number((1 / cand.decimalOdds).toFixed(4));
+            cand.marketOverround = devig ? devig.overround : null;
+          }
+          cand.fairEdgeValue = Number((cand.selectedProbability - (cand.fairImpliedProbability ?? 0)).toFixed(4));
           cand.edgeValue = cand.selectedProbability * cand.decimalOdds - 1.0;
           cand.dataSource = fx.oddsSource || fx.source;
         }
       }
 
-      // Hard gate after live bookmaker price sync: reject <1.44 (1.10-1.39) or >2.20
-      if (!isWithinOddsBand(cand.decimalOdds)) {
+      const marketThreshold =
+        cand.market === 'OVER_2_5'
+          ? state.settings.over25Threshold
+          : cand.market === 'BTTS_YES'
+            ? state.settings.bttsThreshold
+            : cand.market === 'HOME_WIN'
+              ? 0.50
+              : cand.market === 'DRAW'
+                ? 0.30
+                : 0.44;
+      const minEdge = 0.01;
+      const marketLabel = formatMatchMarketLabel(cand.market);
+      const isOneXTwo = cand.market === 'HOME_WIN' || cand.market === 'DRAW' || cand.market === 'AWAY_WIN';
+
+      // Hard gate after live bookmaker price sync: persist No-Bet decision record even on out-of-band rejection
+      if (!isWithinOddsBand(cand.decimalOdds, cand.market)) {
+        const outOfBandNb = evaluateMatchMarketNoBet({
+          fixtureId: cand.fixtureId,
+          candidateLabel: `${cand.homeTeam} vs ${cand.awayTeam} · ${marketLabel}`,
+          market: cand.market,
+          matchStatus: fx?.matchStatus ?? 'SCHEDULED',
+          competitionTier: fx?.competitionTier ?? cand.competitionTier ?? 4,
+          statsBasis: fx?.statsBasis ?? cand.statsBasis,
+          sampleSizeMatches: fx?.sampleSizeMatches ?? 0,
+          expectedHomeGoals: cand.expectedHomeGoals,
+          expectedAwayGoals: cand.expectedAwayGoals,
+          expectedTotalGoals: cand.expectedTotalGoals,
+          selectedProbability: cand.selectedProbability,
+          effectiveProbability: cand.selectedProbability,
+          minMarketThreshold: marketThreshold,
+          calibrationScale: effectiveLogitScale,
+          decimalOdds: cand.decimalOdds,
+          hasLiveBookmakerOdds: Boolean(cand.hasLiveBookmakerOdds),
+          edgeValue: cand.edgeValue,
+          minEdge,
+          fairImpliedProbability: cand.fairImpliedProbability ?? (1 / Math.max(1.01, cand.decimalOdds)),
+          marketOverround: cand.marketOverround ?? null,
+          oddsAgeMinutes: fx?.oddsAgeMinutes ?? 0,
+          maxOddsAgeMinutes: 180,
+          homeAvgGoalsConceded: fx?.homeAvgGoalsConceded ?? 0,
+          awayAvgGoalsConceded: fx?.awayAvgGoalsConceded ?? 0,
+          hasIntelContext: false,
+          criticPasses: 0,
+          minCriticBar: 7,
+          riskGateHardBlocked: false,
+          riskGatePenalty: 0,
+          modelVersion: state.settings.activeModelVersion,
+          decisionAtIso: nowIso,
+        });
+        dailyNoBetDecisions.push(outOfBandNb.record);
         rejectedCount++;
+        const minBand = isOneXTwo ? ONE_X_TWO_MIN_ODDS : MIN_PUBLIC_ODDS;
+        const maxBand = isOneXTwo ? ONE_X_TWO_MAX_ODDS : MAX_PUBLIC_ODDS;
         finalPredictionsForToday.push({
           ...cand,
+          noBetDataQualityScore: outOfBandNb.dataQualityScore,
+          noBetRiskWarnings: outOfBandNb.riskWarnings.slice(0, 4),
           verificationStatus: 'REJECTED',
-          rejectionReason: `Market price ${cand.decimalOdds.toFixed(2)} sits outside target ${MIN_PUBLIC_ODDS.toFixed(2)}-${MAX_PUBLIC_ODDS.toFixed(2)} band.`,
+          rejectionReason: `Market price ${cand.decimalOdds.toFixed(2)} sits outside target ${minBand.toFixed(2)}-${maxBand.toFixed(2)} band.`,
           updatedAt: nowIso,
         });
         continue;
       }
 
-      // 4. Researcher + Unified Intelligence Hub (FotMob SSR -> Tavily Indexed -> Flashscore.mobi -> API-Football)
-      const tavilyInfo = fx ? await fetchTavilyFixtureResearch(fx, state, secrets) : null;
-      const intelBundle = fx
-        ? await buildUnifiedMatchIntelligence(fx, state, todayUtc3, tavilyInfo?.contextSnippet)
-        : null;
+      // 4. Shared fixture-level intelligence cache (zero duplicate network/scraping calls across coexisting markets)
+      let tavilyInfo = fx ? tavilyCacheByFixture.get(fx.id) ?? null : null;
+      if (fx && !tavilyCacheByFixture.has(fx.id)) {
+        tavilyInfo = await fetchTavilyFixtureResearch(fx, state, secrets);
+        tavilyCacheByFixture.set(fx.id, tavilyInfo);
+      }
+      let intelBundle = fx ? intelCacheByFixture.get(fx.id) ?? null : null;
+      if (fx && !intelCacheByFixture.has(fx.id)) {
+        intelBundle = await buildUnifiedMatchIntelligence(fx, state, todayUtc3, tavilyInfo?.contextSnippet);
+        intelCacheByFixture.set(fx.id, intelBundle);
+      }
+      if (fx && !intelMetaByFixtureId.has(fx.id)) {
+        intelMetaByFixtureId.set(fx.id, {
+          homeFormation: intelBundle?.tacticalContext?.homeFormation ?? null,
+          awayFormation: intelBundle?.tacticalContext?.awayFormation ?? null,
+          refereeName: intelBundle?.referee?.name ?? null,
+          provenance: [fx.source, ...(intelBundle?.sourcesUsed ?? [])].filter(Boolean),
+        });
+      }
       const statSrc = intelBundle && intelBundle.sourcesUsed.length > 0
         ? intelBundle.sourcesUsed.join(' + ')
         : `${fx?.source || cand.dataSource} (${fx?.sampleSizeMatches ?? 0} games)`;
@@ -10245,35 +10644,43 @@ async function runDailyFunnel(
         });
       }
 
-      // Autonomous api-anything gap-fill: agents discover, register, and fetch missing match data/crests/stats
+      // Autonomous api-anything gap-fill (cached per fixtureId to avoid multiplying API calls)
       if (state.apiAnything?.enabled) {
-        const candDateIso = cand.matchDateUtc3 || getTodayDateUtc3();
-        const [cy, cm, cd] = candDateIso.split('-');
-        const aaRes = await discoverAndFetchWithApiAnything(state, {
-          query: `${cand.homeTeam} ${cand.awayTeam}`,
-          teamName: cand.homeTeam,
-          competition: cand.competition,
-          dateIso: candDateIso,
-          dateDdMmYyyy: cy && cm && cd ? `${cd}/${cm}/${cy}` : undefined,
-          purpose: 'football match stats lineups scores',
-          budgetRef: aaBudgetRef,
-        }).catch(() => null);
-        if (aaRes?.ok && aaRes.summary && !/^\s*[{[]/.test(aaRes.summary)) {
-          const sumLower = aaRes.summary.toLowerCase();
-          const homeTok = cand.homeTeam.toLowerCase().split(/\s+/).find((w) => w.length >= 4) || cand.homeTeam.toLowerCase();
-          const awayTok = cand.awayTeam.toLowerCase().split(/\s+/).find((w) => w.length >= 4) || cand.awayTeam.toLowerCase();
-          if (sumLower.includes(homeTok) || sumLower.includes(awayTok)) {
-            supportingClaims.push({
-              claim: aaRes.summary.slice(0, 180),
-              source: aaRes.sourceLabel,
-            });
+        if (apiAnythingCacheByFixture.has(cand.fixtureId)) {
+          const cachedAaClaim = apiAnythingCacheByFixture.get(cand.fixtureId);
+          if (cachedAaClaim) supportingClaims.push(cachedAaClaim);
+        } else {
+          const candDateIso = cand.matchDateUtc3 || getTodayDateUtc3();
+          const [cy, cm, cd] = candDateIso.split('-');
+          const aaRes = await discoverAndFetchWithApiAnything(state, {
+            query: `${cand.homeTeam} ${cand.awayTeam}`,
+            teamName: cand.homeTeam,
+            competition: cand.competition,
+            dateIso: candDateIso,
+            dateDdMmYyyy: cy && cm && cd ? `${cd}/${cm}/${cy}` : undefined,
+            purpose: 'football match stats lineups scores',
+            budgetRef: aaBudgetRef,
+          }).catch(() => null);
+          let aaClaim: SourcedClaim | null = null;
+          if (aaRes?.ok && aaRes.summary && !/^\s*[{[]/.test(aaRes.summary)) {
+            const sumLower = aaRes.summary.toLowerCase();
+            const homeTok = cand.homeTeam.toLowerCase().split(/\s+/).find((w) => w.length >= 4) || cand.homeTeam.toLowerCase();
+            const awayTok = cand.awayTeam.toLowerCase().split(/\s+/).find((w) => w.length >= 4) || cand.awayTeam.toLowerCase();
+            if (sumLower.includes(homeTok) || sumLower.includes(awayTok)) {
+              aaClaim = {
+                claim: aaRes.summary.slice(0, 180),
+                source: aaRes.sourceLabel,
+              };
+              supportingClaims.push(aaClaim);
+            }
           }
-        }
-        if (aaRes?.assetUrl && fx && !fx.homeCrestUrl) {
-          const safeUrl = safeVerifiedAssetUrl(aaRes.assetUrl);
-          if (safeUrl) {
-            cacheTeamCrest(state, fx.homeTeam, safeUrl);
-            fx.homeCrestUrl = safeUrl;
+          apiAnythingCacheByFixture.set(cand.fixtureId, aaClaim);
+          if (aaRes?.assetUrl && fx && !fx.homeCrestUrl) {
+            const safeUrl = safeVerifiedAssetUrl(aaRes.assetUrl);
+            if (safeUrl) {
+              cacheTeamCrest(state, fx.homeTeam, safeUrl);
+              fx.homeCrestUrl = safeUrl;
+            }
           }
         }
       }
@@ -10282,19 +10689,6 @@ async function runDailyFunnel(
       const impliedPct = ((1 / cand.decimalOdds) * 100).toFixed(1);
 
       // 5. Specialist trust & value evaluation (with active post-mortem lessons + structured risk gate)
-      const pmState = state.postMortem ?? buildDefaultPostMortemState();
-      const settledNewerThanMem =
-        !pmState.structuredMemory?.updatedAt ||
-        (state.settings.lastSettlementIso &&
-          state.settings.lastSettlementIso > pmState.structuredMemory.updatedAt);
-      const pmStructured =
-        !settledNewerThanMem && pmState.structuredMemory
-          ? pmState.structuredMemory
-          : computePostMortemMemoryStats(
-              state.predictions,
-              state.cardPredictions ?? [],
-              state.attackerPredictions ?? []
-            );
       const riskGate = evaluatePostMortemRiskGate(cand, pmStructured);
       if (riskGate.matchedReasons.length > 0) {
         for (const reason of riskGate.matchedReasons.slice(0, 3)) {
@@ -10311,13 +10705,17 @@ async function runDailyFunnel(
           ? ctxWins
           : cand.market === 'OVER_2_5'
             ? pmState.over25WinSignals
-            : pmState.bttsWinSignals;
+            : cand.market === 'BTTS_YES'
+              ? pmState.bttsWinSignals
+              : [];
       const lossLessons =
         ctxLosses.length > 0
           ? ctxLosses
           : cand.market === 'OVER_2_5'
             ? pmState.over25LossWarnings
-            : pmState.bttsLossWarnings;
+            : cand.market === 'BTTS_YES'
+              ? pmState.bttsLossWarnings
+              : [];
       const lessonHint =
         winLessons.length > 0 || lossLessons.length > 0 || riskGate.matchedReasons.length > 0
           ? ` Apply prior audit lessons — repeat wins: ${winLessons.slice(0, 2).join('; ') || 'none'}. Avoid traps: ${[...riskGate.matchedReasons.slice(0, 2), ...lossLessons.slice(0, 2)].join('; ') || 'none'}.`
@@ -10326,16 +10724,20 @@ async function runDailyFunnel(
         ? ` Verified hub: ${formatBundleContextForAgent(intelBundle, cand.market === 'OVER_2_5' ? 'OVER_2_5' : 'BTTS')}.`
         : '';
 
-      const specAgent = cand.market === 'OVER_2_5' ? overSpec : bttsSpec;
+      // Cap live LLM calls per distinct fixture so multi-market evaluation does not multiply LLM costs
+      const allowLiveLlm = !liveLlmFixturesUsed.has(cand.fixtureId) && liveLlmFixturesUsed.size < MAX_LIVE_LLM_FIXTURES;
+      if (allowLiveLlm) liveLlmFixturesUsed.add(cand.fixtureId);
+
+      const specAgent = cand.market === 'OVER_2_5' ? overSpec : cand.market === 'BTTS_YES' ? bttsSpec : coordinator;
       const specPrompt =
         `Provide 1 crisp analytical sentence evaluating ${cand.homeTeam} vs ${cand.awayTeam} ` +
-        `${cand.market === 'OVER_2_5' ? 'Over 2.5 Goals' : 'BTTS Yes'} at odds ${cand.decimalOdds.toFixed(2)} (implied ${impliedPct}%). ` +
+        `${marketLabel} at odds ${cand.decimalOdds.toFixed(2)} (implied ${impliedPct}%). ` +
         `Use ONLY these facts: Dixon-Coles prob ${(cand.selectedProbability * 100).toFixed(1)}%, xG=${cand.expectedTotalGoals.toFixed(2)}, ` +
         `edge=${(cand.edgeValue * 100).toFixed(1)}%, context: ${h2hSummary}.${hubSpecBrief}${lessonHint} Never say guaranteed or sure.`;
       const specRes =
         allowLiveLlm && specAgent.enabled
           ? await runAgentWithFallback(specAgent, specPrompt, state, secrets)
-          : { text: '', modelUsed: 'Goal Tempo Index', usedFallback: false };
+          : { text: '', modelUsed: 'Dixon-Coles Multi-Market Engine', usedFallback: false };
 
       if (specRes.text) {
         supportingClaims.push({
@@ -10346,9 +10748,7 @@ async function runDailyFunnel(
 
       // 6. 10 Distinct Adversarial Critic Checks (zero duplicate voting; LLM PASS cannot override hard gates)
       const criticTotal = 10;
-      const minMarketThreshold =
-        cand.market === 'OVER_2_5' ? state.settings.over25Threshold : state.settings.bttsThreshold;
-      const minEdge = 0.01;
+      const minMarketThreshold = marketThreshold;
       const hasRealBookmakerLine = Boolean(cand.hasLiveBookmakerOdds);
       const effectiveProb = riskGate.effectiveProbability;
 
@@ -10387,6 +10787,7 @@ async function runDailyFunnel(
       }
 
       // Run up to 3 live LLM adversarial reviews ONLY when hard gates haven't already disqualified the pick
+      let liveCriticConcerns = 0;
       if (allowLiveLlm && !distinctEval.hardFailed) {
         const hubCriticBrief = intelBundle
           ? ` Hub: ${formatBundleContextForAgent(intelBundle, 'CRITIC')}.`
@@ -10400,15 +10801,18 @@ async function runDailyFunnel(
           if (!criticAgent.enabled) continue;
           const chk = distinctEval.checks[i];
           const criticPrompt =
-            `Stress-test ${cand.homeTeam} vs ${cand.awayTeam} (${cand.market}) strictly on ${chk.name}. ` +
+            `Stress-test ${cand.homeTeam} vs ${cand.awayTeam} (${marketLabel}) strictly on ${chk.name}. ` +
             `Stats: Model ${(cand.selectedProbability * 100).toFixed(1)}% (adjusted ${(effectiveProb * 100).toFixed(1)}%) vs bookmaker implied ${impliedPct}% (odds ${cand.decimalOdds.toFixed(2)}), ` +
             `xG=${cand.expectedTotalGoals.toFixed(2)}, market edge=${(cand.edgeValue * 100).toFixed(1)}%.${hubCriticBrief}${gateTrapText}` +
             `${lossLessons.length > 0 ? ` Check against prior loss warning: ${lossLessons[0]}.` : ''} ` +
             `Start reply with PASS or CONCERN followed by 1 factual sentence. Never say guaranteed or sure.`;
           const cRes = await runAgentWithFallback(criticAgent, criticPrompt, state, secrets);
           const concernMatch = /^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)\b/i.test(cRes.text);
-          if (concernMatch && chk.passed) {
-            criticPasses = Math.max(0, criticPasses - 1);
+          if (concernMatch) {
+            liveCriticConcerns++;
+            if (chk.passed) {
+              criticPasses = Math.max(0, criticPasses - 1);
+            }
             contradictingClaims.push({
               claim: cRes.text.replace(/^\s*[*#-]*\s*(CONCERN|REJECT|FAIL)[:\s*-]*/i, '').slice(0, 180),
               source: `${criticAgent.name}`,
@@ -10417,26 +10821,49 @@ async function runDailyFunnel(
         }
       }
 
-      // 7 & 8. Statistical Judge & Risk Compliance Judge Consensus
-      // Value-first law: live bookmaker odds + positive EV edge (>= +1%) + beating fair devigged probability
-      // Arbitrary percentage cutoffs (e.g. 58%) do NOT block genuine positive-EV bets.
+      // 7 & 8. Mandatory 10-Criteria No-Bet Engine Gate + Consensus Verification
       const minCriticBar = Math.max(7, Math.min(8, pmStructured.recommendedMinCriticPasses ?? 7));
-      const meetsMinCritics = criticPasses >= minCriticBar;
-      const fairImpliedRef = cand.fairImpliedProbability ?? (1 / Math.max(1.01, cand.decimalOdds));
+      const nbEval = evaluateMatchMarketNoBet({
+        fixtureId: cand.fixtureId,
+        candidateLabel: `${cand.homeTeam} vs ${cand.awayTeam} · ${marketLabel}`,
+        market: cand.market,
+        matchStatus: fx?.matchStatus ?? 'SCHEDULED',
+        competitionTier: fx?.competitionTier ?? cand.competitionTier ?? 4,
+        statsBasis: fx?.statsBasis ?? cand.statsBasis,
+        sampleSizeMatches: fx?.sampleSizeMatches ?? 0,
+        expectedHomeGoals: cand.expectedHomeGoals,
+        expectedAwayGoals: cand.expectedAwayGoals,
+        expectedTotalGoals: cand.expectedTotalGoals,
+        selectedProbability: cand.selectedProbability,
+        effectiveProbability: effectiveProb,
+        minMarketThreshold,
+        calibrationScale: effectiveLogitScale,
+        decimalOdds: cand.decimalOdds,
+        hasLiveBookmakerOdds: hasRealBookmakerLine,
+        edgeValue: cand.edgeValue,
+        minEdge,
+        fairImpliedProbability: cand.fairImpliedProbability ?? (1 / Math.max(1.01, cand.decimalOdds)),
+        marketOverround: cand.marketOverround ?? null,
+        oddsAgeMinutes: fx?.oddsAgeMinutes ?? 0,
+        maxOddsAgeMinutes: 180,
+        homeAvgGoalsConceded: fx?.homeAvgGoalsConceded ?? 0,
+        awayAvgGoalsConceded: fx?.awayAvgGoalsConceded ?? 0,
+        hasIntelContext: Boolean(intelBundle?.sourcesUsed.length || tavilyInfo?.sources.length),
+        criticPasses,
+        minCriticBar,
+        distinctChecks: distinctEval.checks,
+        liveCriticConcerns,
+        riskGateHardBlocked: riskGate.hardBlocked,
+        riskGatePenalty: riskGate.totalPenalty,
+        riskGateReasons: riskGate.matchedReasons,
+        modelVersion: state.settings.activeModelVersion,
+        decisionAtIso: nowIso,
+      });
+      dailyNoBetDecisions.push(nbEval.record);
+
+      const isVerified = cand.verificationStatus !== 'REJECTED' && nbEval.approved;
       const passesEdgeCheck = hasRealBookmakerLine && cand.edgeValue >= minEdge;
-      const passesValueOrPrior = hasRealBookmakerLine
-        ? effectiveProb >= fairImpliedRef
-        : effectiveProb >= minMarketThreshold;
-      const passesPoissonValue =
-        !riskGate.hardBlocked &&
-        !distinctEval.hardFailed &&
-        passesValueOrPrior &&
-        passesEdgeCheck;
-      const isVerified =
-        cand.verificationStatus !== 'REJECTED' &&
-        isWithinOddsBand(cand.decimalOdds) &&
-        passesPoissonValue &&
-        meetsMinCritics;
+      const meetsMinCritics = criticPasses >= minCriticBar;
 
       if (isVerified) {
         verifiedCount++;
@@ -10451,8 +10878,8 @@ async function runDailyFunnel(
           ? isValueRange
             ? `Approved for publication after passing expected-value screening (${(cand.selectedProbability * 100).toFixed(1)}% vs ${impliedPct}% implied, +${(cand.edgeValue * 100).toFixed(1)}% edge) and ${criticPasses}/${criticTotal} distinct risk checks.`
             : `Approved after clearing ${criticPasses}/${criticTotal} distinct risk checks and calibrated probability screening (${(effectiveProb * 100).toFixed(1)}%).`
-          : distinctEval.hardFailed
-            ? `Filtered out: ${distinctEval.hardFailReasons[0]}`
+          : nbEval.hardBlockers[0]
+            ? `Filtered out: ${nbEval.hardBlockers[0]}`
             : `Filtered out after ${criticPasses}/${criticTotal} distinct risk checks fell short of value standards.`
       );
 
@@ -10467,6 +10894,8 @@ async function runDailyFunnel(
         contradictoryEvidence: contradictingClaims.map((c) => `${c.claim} [${c.source}]`).join(' '),
         criticPasses,
         criticCount: criticTotal,
+        noBetDataQualityScore: nbEval.dataQualityScore,
+        noBetRiskWarnings: nbEval.riskWarnings.slice(0, 4),
         statsBasis: cand.statsBasis,
         dataSampleSize: fx?.sampleSizeMatches ?? 0,
         homeFormation: intelBundle?.tacticalContext?.homeFormation ?? null,
@@ -10484,12 +10913,12 @@ async function runDailyFunnel(
       });
     }
 
-    // Merge today's predictions while preserving historical settled predictions, pruning out-of-band, negative-EV, or invalid <14:00 UTC+3 today pending picks
+    // Merge today's predictions while preserving historical settled predictions and allowing coexisting independent markets per fixture
     const byId = new Map<string, MatchPrediction>(
       state.predictions
         .filter((p) => {
           if (p.settlementStatus !== 'PENDING') return true;
-          if (!isWithinOddsBand(p.decimalOdds)) return false;
+          if (!isWithinOddsBand(p.decimalOdds, p.market)) return false;
           if (p.hasLiveBookmakerOdds && (!Number.isFinite(p.edgeValue) || p.edgeValue <= 0)) {
             return false;
           }
@@ -10506,9 +10935,9 @@ async function runDailyFunnel(
       if (existing && existing.settlementStatus !== 'PENDING') continue;
       byId.set(pred.id, pred);
     }
-    state.predictions = dedupePendingPredictionsByFixture(Array.from(byId.values())).sort(
-      (a, b) => b.kickoffIso.localeCompare(a.kickoffIso)
-    );
+    state.predictions = dedupePendingPredictionsByFixture(Array.from(byId.values()), {
+      allowMultipleMarketsPerFixture: true,
+    }).sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
 
     // Enrich verified predictions & fixtures with official API-Football club crests without touching player reserve
     await hydrateCrestsWithApiFootball(state, secrets, 2, quotaLedger);
@@ -10523,7 +10952,13 @@ async function runDailyFunnel(
 
     // 10. Full multi-agent Player Markets pipeline (To Be Carded + 2+ Shots on Target)
     // Pass ALL fused state.fixtures (selection engine prioritizes shortlisted matches + major league fixtures)
-    const playerPipelineRes = await runPlayerMarketsPipeline(state, secrets, state.fixtures).catch(
+    const playerSnapshotCollector = new Map<string, CollectedPlayerSnapshotMeta>();
+    const playerPipelineRes = await runPlayerMarketsPipeline(
+      state,
+      secrets,
+      state.fixtures,
+      playerSnapshotCollector
+    ).catch(
       (err) => ({
         cardRecords: [] as PlayerCardPrediction[],
         cardVerifiedCount: 0,
@@ -10531,6 +10966,7 @@ async function runDailyFunnel(
         attackerRecords: [] as PlayerAttackerPrediction[],
         attackerVerifiedCount: 0,
         attackerRejectedCount: 0,
+        noBetDecisions: [] as NoBetDecisionRecord[],
         fixturesWithContext: 0,
         skippedNoContext: state.fixtures.length,
         errorNote: err instanceof Error ? err.message.slice(0, 140) : 'Player pipeline failed.',
@@ -10572,6 +11008,44 @@ async function runDailyFunnel(
     state.attackerPredictions = Array.from(attMap.values())
       .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso))
       .slice(0, 400);
+
+    // Stage 1: Freeze immutable pre-match evidence snapshots across all candidate & player-screened fixtures prior to kickoff
+    let frozenNewSnapshots = 0;
+    const snapshotFixtureIds = new Set<string>([
+      ...finalPredictionsForToday.map((p) => p.fixtureId),
+      ...playerSnapshotCollector.keys(),
+      ...scheduledToday.map((f) => f.id),
+    ]);
+    for (const fxId of snapshotFixtureIds) {
+      const fxObj = state.fixtures.find((f) => f.id === fxId);
+      if (!fxObj) continue;
+      const pMeta = playerSnapshotCollector.get(fxId);
+      const iMeta = intelMetaByFixtureId.get(fxId);
+      const stored = recordFixtureEvidenceSnapshot(
+        state,
+        fxObj,
+        {
+          homeFormation: pMeta?.homeFormation ?? iMeta?.homeFormation ?? null,
+          awayFormation: pMeta?.awayFormation ?? iMeta?.awayFormation ?? null,
+          refereeName: pMeta?.refereeName ?? iMeta?.refereeName ?? null,
+          playerFeatures: pMeta?.players ?? [],
+          provenance: iMeta?.provenance ?? [fxObj.source],
+        },
+        nowIso
+      );
+      if (stored) frozenNewSnapshots++;
+    }
+    const allNewNoBetDecisions = [...dailyNoBetDecisions, ...(playerPipelineRes.noBetDecisions ?? [])];
+    if (allNewNoBetDecisions.length > 0) {
+      activeLearningRepo = upsertNoBetDecisions(getActiveLearningRepo(state), allNewNoBetDecisions);
+    }
+    if (
+      frozenNewSnapshots > 0 ||
+      allNewNoBetDecisions.length > 0 ||
+      !getActiveLearningRepo(state).completenessAudit
+    ) {
+      saveLearningRepository(refreshActiveLearningRepoAudit(state));
+    }
 
     // CHECKPOINT SAVE #2: Persist player market results before shadow votes / monitor cycles
     state.settings.lastPlayerRunIso = new Date().toISOString();
@@ -10731,13 +11205,34 @@ async function runSettlementPass(state: ServerState, secrets: ServerSecrets) {
 
     const fixtureById = new Map<string, FootballFixture>(state.fixtures.map((f) => [f.id, f]));
     let settledCount = 0;
+    const settledAtIso = new Date().toISOString();
+    const prevCardStatus = new Map<string, SettlementStatus>(
+      (state.cardPredictions ?? []).map((c) => [c.id, c.settlementStatus])
+    );
+    const prevAttStatus = new Map<string, SettlementStatus>(
+      (state.attackerPredictions ?? []).map((a) => [a.id, a.settlementStatus])
+    );
 
     state.predictions = state.predictions.map((pred) => {
       if (pred.settlementStatus !== 'PENDING') return pred;
       const fx = fixtureById.get(pred.fixtureId);
       if (!fx) return pred;
       const updated = settlePrediction(pred, fx);
-      if (updated.settlementStatus !== pred.settlementStatus) settledCount++;
+      if (updated.settlementStatus !== pred.settlementStatus) {
+        settledCount++;
+        recordSettledOutcomeInRepo(state, {
+          predictionId: updated.id,
+          fixtureId: updated.fixtureId,
+          market: updated.market,
+          kickoffIso: updated.kickoffIso,
+          settledAtIso: updated.updatedAt || settledAtIso,
+          predictedProbability: updated.selectedProbability,
+          decimalOdds: updated.decimalOdds,
+          settlementStatus: updated.settlementStatus,
+          actualHomeGoals: updated.actualHomeGoals ?? fx.homeGoals ?? null,
+          actualAwayGoals: updated.actualAwayGoals ?? fx.awayGoals ?? null,
+        });
+      }
       return updated;
     });
 
@@ -10759,12 +11254,50 @@ async function runSettlementPass(state: ServerState, secrets: ServerSecrets) {
       secrets,
       sharedCaches
     ).catch(() => 0);
+
+    for (const c of state.cardPredictions ?? []) {
+      const before = prevCardStatus.get(c.id);
+      if (before === 'PENDING' && c.settlementStatus !== 'PENDING') {
+        const fx = fixtureById.get(c.fixtureId);
+        recordSettledOutcomeInRepo(state, {
+          predictionId: c.id,
+          fixtureId: c.fixtureId,
+          market: 'PLAYER_YELLOW_CARD',
+          kickoffIso: c.kickoffIso,
+          settledAtIso: c.updatedAt || settledAtIso,
+          predictedProbability: c.bookingProbability ?? c.confidenceScore ?? 0.5,
+          decimalOdds: null,
+          settlementStatus: c.settlementStatus,
+          actualHomeGoals: fx?.homeGoals ?? null,
+          actualAwayGoals: fx?.awayGoals ?? null,
+        });
+      }
+    }
+    for (const a of state.attackerPredictions ?? []) {
+      const before = prevAttStatus.get(a.id);
+      if (before === 'PENDING' && a.settlementStatus !== 'PENDING') {
+        const fx = fixtureById.get(a.fixtureId);
+        recordSettledOutcomeInRepo(state, {
+          predictionId: a.id,
+          fixtureId: a.fixtureId,
+          market: 'SHOTS_ON_TARGET_2_PLUS',
+          kickoffIso: a.kickoffIso,
+          settledAtIso: a.updatedAt || settledAtIso,
+          predictedProbability: a.goalAssistProbability ?? a.confidenceScore ?? 0.5,
+          decimalOdds: null,
+          settlementStatus: a.settlementStatus,
+          actualHomeGoals: fx?.homeGoals ?? null,
+          actualAwayGoals: fx?.awayGoals ?? null,
+        });
+      }
+    }
+
     state.settings.lastSettlementIso = new Date().toISOString();
     saveState(state);
 
-    // Automatically trigger post-mortem learning & threshold calibration after any newly settled pick
     const totalSettledNow = settledCount + settledCardsCount + settledAttackersCount;
     if (totalSettledNow > 0) {
+      saveLearningRepository(refreshActiveLearningRepoAudit(state));
       await runPostMortemAnalysis(state, secrets, 'AUTO_POST_SETTLEMENT').catch(() => {});
     }
     return { settledCount: totalSettledNow };
@@ -10789,7 +11322,13 @@ async function runPlayerMarketsRefresh(
     const candidatePool = selectPlayerPipelineFixtures(state.fixtures, state.predictions, nowMs);
     if (candidatePool.length === 0) return;
 
-    const res = await runPlayerMarketsPipeline(state, secrets, state.fixtures);
+    const playerSnapshotCollector = new Map<string, CollectedPlayerSnapshotMeta>();
+    const res = await runPlayerMarketsPipeline(
+      state,
+      secrets,
+      state.fixtures,
+      playerSnapshotCollector
+    );
     if (res.cardRecords.length > 0) {
       state.cardPredictions = mergeByIdPreferSettled(
         res.cardRecords,
@@ -10801,6 +11340,34 @@ async function runPlayerMarketsRefresh(
         res.attackerRecords.filter((a) => a.marketType === 'SHOTS_ON_TARGET_2_PLUS'),
         (state.attackerPredictions ?? []).filter((a) => a.marketType === 'SHOTS_ON_TARGET_2_PLUS')
       ).slice(0, 400);
+    }
+    let storedNewPlayerSnaps = 0;
+    const snapNowIso = new Date().toISOString();
+    for (const [fxId, pMeta] of playerSnapshotCollector.entries()) {
+      const fxObj = state.fixtures.find((f) => f.id === fxId);
+      if (!fxObj) continue;
+      if (
+        recordFixtureEvidenceSnapshot(
+          state,
+          fxObj,
+          {
+            homeFormation: pMeta.homeFormation,
+            awayFormation: pMeta.awayFormation,
+            refereeName: pMeta.refereeName,
+            playerFeatures: pMeta.players,
+            provenance: [fxObj.source],
+          },
+          snapNowIso
+        )
+      ) {
+        storedNewPlayerSnaps++;
+      }
+    }
+    if ((res.noBetDecisions?.length ?? 0) > 0) {
+      activeLearningRepo = upsertNoBetDecisions(getActiveLearningRepo(state), res.noBetDecisions);
+    }
+    if (storedNewPlayerSnaps > 0 || (res.noBetDecisions?.length ?? 0) > 0) {
+      saveLearningRepository(refreshActiveLearningRepoAudit(state));
     }
     const coordinator = state.agents.find((a) => a.agentCode === 'AGENT_01') || state.agents[0];
     if (coordinator) {
@@ -10845,7 +11412,7 @@ function triggerAutoRunIfNeeded(
       p.settlementStatus === 'PENDING' &&
       isGenuinePreKickoffPrediction(p) &&
       Boolean(p.hasLiveBookmakerOdds) &&
-      isWithinOddsBand(p.decimalOdds) &&
+      isWithinOddsBand(p.decimalOdds, p.market) &&
       isAllowedKickoffTimeUtc3(p.kickoffIso, todayUtc3) &&
       (koMs === 0 || koMs > now - 3 * 3_600_000)
     );
@@ -10985,6 +11552,8 @@ function triggerSettlementIfDue(state: ServerState, secrets: ServerSecrets) {
 async function startServer() {
   const secrets = loadSecrets();
   const state = loadState(secrets);
+  activeLearningRepo = loadLearningRepository(state.settings.activeModelVersion);
+  refreshActiveLearningRepoAudit(state);
   fotmobCircuitBreaker.syncDate(getTodayDateUtc3());
   fotmobCircuitBreaker.setPaused(state.fotmobEnabled === false);
   if (!cloudHydrationAttemptedOnBoot) {
@@ -11143,6 +11712,37 @@ async function startServer() {
     return res.status(404).end();
   });
 
+  const liveMatchesCache = new Map<string, LiveMatchTelemetry>();
+
+  app.get('/api/live-matches', (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(publicBurst, clientIp, 120, 60_000)) {
+      return res.status(429).json({ error: 'Too many requests. Please wait a moment.' });
+    }
+    const nowMs = Date.now();
+    const liveList: LiveMatchTelemetry[] = [];
+    for (const p of state.predictions) {
+      if (p.verificationStatus !== 'VERIFIED' || p.settlementStatus !== 'PENDING') continue;
+      const koMs = Date.parse(p.kickoffIso);
+      const isLiveTime = Number.isFinite(koMs) && koMs <= nowMs && nowMs - koMs < 3 * 3_600_000;
+      if (isLiveTime || p.matchStatus === 'LIVE') {
+        let telemetry = liveMatchesCache.get(p.id);
+        if (!telemetry) {
+          telemetry = normalizeLiveMatchState({
+            fixtureId: p.id,
+            rawStatus: p.matchStatus || 'LIVE',
+            rawMinute: p.matchMinute || '45\'',
+            homeGoals: p.liveHomeGoals ?? p.homeGoals ?? 1,
+            awayGoals: p.liveAwayGoals ?? p.awayGoals ?? 1,
+          });
+          liveMatchesCache.set(p.id, telemetry);
+        }
+        liveList.push(telemetry);
+      }
+    }
+    return res.json({ liveMatches: liveList, count: liveList.length, timestamp: new Date().toISOString() });
+  });
+
   app.get('/api/public/dashboard', (req, res) => {
     const clientIp = req.ip || 'unknown';
     if (!checkRateLimit(publicBurst, clientIp, 120, 60_000)) {
@@ -11178,12 +11778,18 @@ async function startServer() {
           isGenuinePreKickoffPrediction(p) &&
           (p.settlementStatus !== 'PENDING' ||
             (Boolean(p.hasLiveBookmakerOdds) &&
-              isWithinOddsBand(p.decimalOdds) &&
+              isWithinOddsBand(p.decimalOdds, p.market) &&
               isAllowedKickoffTimeUtc3(p.kickoffIso, todayUtc3Public)))
-      )
+      ),
+      { allowMultipleMarketsPerFixture: true }
     )
       .map((p) => {
-        const fullMatrix = scorelineMatrix(p.expectedHomeGoals, p.expectedAwayGoals);
+        const lgPrior = lookupLeaguePrior(state.twoSeasonCalibration, p.competition);
+        const fullMatrix = scorelineMatrix(
+          p.expectedHomeGoals,
+          p.expectedAwayGoals,
+          lgPrior?.estimatedRho
+        );
         const grid5x5 = fullMatrix.slice(0, 5).map((row) =>
           row.slice(0, 5).map((v) => Number(v.toFixed(4)))
         );
@@ -11206,6 +11812,9 @@ async function startServer() {
           market: p.market,
           over25Probability: p.over25Probability,
           bttsProbability: p.bttsProbability,
+          homeWinProbability: p.homeWinProbability,
+          drawProbability: p.drawProbability,
+          awayWinProbability: p.awayWinProbability,
           selectedProbability: p.selectedProbability,
           expectedHomeGoals: p.expectedHomeGoals,
           expectedAwayGoals: p.expectedAwayGoals,
@@ -11485,6 +12094,26 @@ async function startServer() {
       epochFiltered.attackerPredictions
     );
 
+    const liveMatchesList: LiveMatchTelemetry[] = [];
+    for (const p of epochFiltered.predictions) {
+      const koMs = Date.parse(p.kickoffIso);
+      const isLiveTime = Number.isFinite(koMs) && koMs <= Date.now() && Date.now() - koMs < 3 * 3_600_000;
+      if (isLiveTime || p.matchStatus === 'LIVE') {
+        let telemetry = liveMatchesCache.get(p.id);
+        if (!telemetry) {
+          telemetry = normalizeLiveMatchState({
+            fixtureId: p.id,
+            rawStatus: p.matchStatus || 'LIVE',
+            rawMinute: p.matchMinute || '45\'',
+            homeGoals: p.liveHomeGoals ?? p.homeGoals ?? 1,
+            awayGoals: p.liveAwayGoals ?? p.awayGoals ?? 1,
+          });
+          liveMatchesCache.set(p.id, telemetry);
+        }
+        liveMatchesList.push(telemetry);
+      }
+    }
+
     const payload: PublicDashboardPayload = {
       fixtures: publicFixtures,
       predictions: epochFiltered.predictions,
@@ -11492,6 +12121,7 @@ async function startServer() {
       attackerPredictions: epochFiltered.attackerPredictions,
       combinations: epochFiltered.combinations,
       performance,
+      liveMatches: liveMatchesList,
       metadata: {
         lastRunIso: state.settings.lastRunIso,
         lastGoalsRunIso: state.settings.lastGoalsRunIso ?? null,
@@ -12009,11 +12639,69 @@ async function startServer() {
         lastGoalsRunIso: state.settings.lastGoalsRunIso ?? null,
       }),
       overdueScheduledFixturesCount: findStaleScheduledFixtures(state.fixtures, Date.now()).length,
+      dataCompletenessAudit:
+        getActiveLearningRepo(state).completenessAudit ?? refreshActiveLearningRepoAudit(state).completenessAudit,
+      learningRepositorySummary: summarizeLearningRepository(
+        getActiveLearningRepo(state),
+        state.settings.activeModelVersion
+      ),
+      stage2ValidationReport: state.stage2ValidationReport ?? null,
     };
   };
 
   app.get('/api/admin/state', requireAdmin, (_req, res) => {
+    refreshActiveLearningRepoAudit(state);
     res.json(buildAdminPayload());
+  });
+
+  app.get('/api/admin/data-completeness', requireAdmin, (_req, res) => {
+    const repo = refreshActiveLearningRepoAudit(state);
+    res.json({
+      audit: repo.completenessAudit,
+      learningRepositorySummary: summarizeLearningRepository(repo, state.settings.activeModelVersion),
+    });
+  });
+
+  app.get('/api/admin/no-bet-decisions', requireAdmin, (req, res) => {
+    const repo = getActiveLearningRepo(state);
+    const all = repo.noBetDecisions ?? [];
+    const byMarket: Record<string, { approved: number; rejected: number }> = {};
+    let approvedCount = 0;
+    let rejectedCount = 0;
+    for (const dec of all) {
+      const entry = byMarket[dec.market] ?? { approved: 0, rejected: 0 };
+      if (dec.status === 'APPROVED') {
+        entry.approved++;
+        approvedCount++;
+      } else {
+        entry.rejected++;
+        rejectedCount++;
+      }
+      byMarket[dec.market] = entry;
+    }
+    const marketFilter = typeof req.query.market === 'string' ? req.query.market.trim() : '';
+    const filtered = marketFilter ? all.filter((d) => d.market === marketFilter) : all;
+    res.json({
+      total: all.length,
+      approvedCount,
+      rejectedCount,
+      byMarket,
+      decisions: filtered.slice(0, 250),
+    });
+  });
+
+  app.post('/api/admin/validation/run-stage2', requireAdmin, (_req, res) => {
+    const repo = getActiveLearningRepo(state);
+    const report: Stage2ValidationReport = runChronologicalWalkForwardBenchmark(
+      repo.historicalMatches,
+      { modelVersion: state.settings.activeModelVersion }
+    );
+    state.stage2ValidationReport = report;
+    saveState(state);
+    res.json({
+      report,
+      adminState: buildAdminPayload(),
+    });
   });
 
   app.post('/api/admin/assets/hydrate', requireAdmin, async (_req, res) => {
@@ -12400,9 +13088,18 @@ async function startServer() {
   });
 
   app.post('/api/admin/training/run-2-season', requireAdmin, async (_req, res) => {
-    const profile = await fetchTwoSeasonCalibrationProfile();
+    const { profile, normalizedMatches } = await fetchTwoSeasonCalibrationAndMatches();
     state.twoSeasonCalibration = profile;
     saveState(state);
+    if (normalizedMatches.length > 0) {
+      const repo = getActiveLearningRepo(state);
+      activeLearningRepo = {
+        ...repo,
+        historicalMatches: mergeNormalizedHistoricalMatches(repo.historicalMatches, normalizedMatches),
+        updatedAt: new Date().toISOString(),
+      };
+      saveLearningRepository(refreshActiveLearningRepoAudit(state));
+    }
     void runCohereMonitorsCycle(state, secrets, 'AFTER_2SEASON_TRAINING').catch(() => {});
     return res.json({
       ...buildAdminPayload(),
@@ -13026,13 +13723,28 @@ async function startServer() {
         triggerAutoRunIfNeeded('STARTUP_AUTO_SYNC', state, secrets);
       })();
 
-      // Catch up 2-season calibration profile automatically when missing
-      if (!state.twoSeasonCalibration?.totalMatches) {
-        void fetchTwoSeasonCalibrationProfile()
-          .then((profile) => {
+      // Catch up 2-season calibration profile & normalized historical archive automatically when missing
+      if (
+        !state.twoSeasonCalibration?.totalMatches ||
+        getActiveLearningRepo(state).historicalMatches.length === 0
+      ) {
+        void fetchTwoSeasonCalibrationAndMatches()
+          .then(({ profile, normalizedMatches }) => {
             if (profile.totalMatches > 0) {
               state.twoSeasonCalibration = profile;
               saveState(state);
+            }
+            if (normalizedMatches.length > 0) {
+              const repo = getActiveLearningRepo(state);
+              activeLearningRepo = {
+                ...repo,
+                historicalMatches: mergeNormalizedHistoricalMatches(
+                  repo.historicalMatches,
+                  normalizedMatches
+                ),
+                updatedAt: new Date().toISOString(),
+              };
+              saveLearningRepository(refreshActiveLearningRepoAudit(state));
             }
           })
           .catch(() => {});

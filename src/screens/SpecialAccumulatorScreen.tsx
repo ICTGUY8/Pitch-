@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { MatchPrediction, OddsCombination, PublicDashboardPayload } from '../types/pitch';
 import {
   formatLocalTime,
+  formatMatchMarketLabel,
   formatUtc3Date,
   formatUtc3DateReadable,
 } from '../utils/formatting';
@@ -451,7 +452,7 @@ export const SpecialAccumulatorScreen: React.FC<SpecialAccumulatorScreenProps> =
                           </div>
                           <div className="text-right shrink-0 pl-2">
                             <div className="text-[11px] font-bold text-[var(--accent)]">
-                              {sel.market === 'OVER_2_5' ? 'Over 2.5' : 'BTTS Yes'}
+                              {formatMatchMarketLabel(sel.market, true)}
                             </div>
                             <div className="font-mono-num text-xs font-extrabold text-[var(--text-primary)]">
                               @ {sel.decimalOdds.toFixed(2)}

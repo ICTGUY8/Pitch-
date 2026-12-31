@@ -38,6 +38,7 @@ import type {
 } from '../types/pitch';
 import { sanitizePublicCopy } from '../utils/formatting';
 import { SUPPORTED_FREE_COMPETITIONS } from '../data/publicCompetitions';
+import { filterFirestorePublicPredictions } from '../engine/persistenceHelpers';
 import {
   buildRecordSyncFingerprint,
   compactPostMortemLessonsBalanced,
@@ -289,9 +290,9 @@ export interface CloudSyncSummary {
 }
 
 function collectVerifiedSyncSets(payload: PublicDashboardPayload) {
-  const verifiedPreds = payload.predictions
-    .filter((p) => p.verificationStatus === 'VERIFIED' && Number.isFinite(p.decimalOdds))
-    .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
+  // Keep Firestore public_predictions writes strictly compliant with firestore.rules (OVER_2_5 / BTTS_YES);
+  // Stage 2 1X2 predictions are served through the backend API & server state without altering security rules.
+  const verifiedPreds = filterFirestorePublicPredictions(payload.predictions);
 
   const verifiedCards = (payload.cardPredictions ?? [])
     .filter(

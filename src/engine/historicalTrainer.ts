@@ -1,30 +1,141 @@
 import type {
+  FullTimeOutcomeCode,
   LeagueSeasonPrior,
+  NormalizedHistoricalMatch,
   OddsBandPrior,
   RefereePrior,
   TwoSeasonCalibrationProfile,
 } from '../types/pitch';
 
 export interface HistoricalMatchRow {
+  id?: string;
   season: string;
   leagueCode: string;
   leagueName: string;
   date: string;
+  dateIso?: string;
   homeTeam: string;
   awayTeam: string;
+  fullTimeResult?: FullTimeOutcomeCode;
   homeGoals: number;
   awayGoals: number;
+  halfTimeHomeGoals?: number | null;
+  halfTimeAwayGoals?: number | null;
+  halfTimeResult?: FullTimeOutcomeCode | null;
   referee: string | null;
+  homeShots?: number | null;
+  awayShots?: number | null;
   homeShotsOnTarget: number | null;
   awayShotsOnTarget: number | null;
+  homeCorners?: number | null;
+  awayCorners?: number | null;
   homeFouls: number | null;
   awayFouls: number | null;
   homeYellows: number | null;
   awayYellows: number | null;
   homeReds: number | null;
   awayReds: number | null;
+  preMatchHomeOdds?: number | null;
+  preMatchDrawOdds?: number | null;
+  preMatchAwayOdds?: number | null;
+  closingHomeOdds?: number | null;
+  closingDrawOdds?: number | null;
+  closingAwayOdds?: number | null;
   oddsOver25: number | null;
   oddsUnder25: number | null;
+  provenance?: 'football-data.co.uk' | 'openfootball';
+}
+
+export function normalizeHistoricalDateToIso(rawDate: string | undefined | null): string {
+  const s = (rawDate || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const slash = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})$/);
+  if (!slash) return '';
+  const dd = slash[1].padStart(2, '0');
+  const mm = slash[2].padStart(2, '0');
+  const yr = slash[3].length === 2 ? `20${slash[3]}` : slash[3];
+  return `${yr}-${mm}-${dd}`;
+}
+
+export function deriveFullTimeResult(
+  homeGoals: number,
+  awayGoals: number,
+  rawResult?: string | null
+): FullTimeOutcomeCode {
+  const r = (rawResult || '').trim().toUpperCase();
+  if (r === 'H' || r === 'D' || r === 'A') return r;
+  if (homeGoals > awayGoals) return 'H';
+  if (homeGoals < awayGoals) return 'A';
+  return 'D';
+}
+
+function buildHistoricalMatchId(
+  season: string,
+  leagueCode: string,
+  dateIso: string,
+  homeTeam: string,
+  awayTeam: string
+): string {
+  const norm = (v: string) =>
+    v
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 32);
+  return `hist_${leagueCode}_${season.replace(/[^a-z0-9]/gi, '')}_${dateIso || 'nodate'}_${norm(homeTeam)}_${norm(awayTeam)}`;
+}
+
+export function toNormalizedHistoricalMatch(
+  row: HistoricalMatchRow,
+  observedAtIso = new Date().toISOString()
+): NormalizedHistoricalMatch {
+  const dateIso = row.dateIso || normalizeHistoricalDateToIso(row.date);
+  const ftr = deriveFullTimeResult(row.homeGoals, row.awayGoals, row.fullTimeResult);
+  const htHg = row.halfTimeHomeGoals ?? null;
+  const htAg = row.halfTimeAwayGoals ?? null;
+  const htRes =
+    row.halfTimeResult ??
+    (htHg !== null && htAg !== null ? deriveFullTimeResult(htHg, htAg, null) : null);
+  return {
+    id: row.id || buildHistoricalMatchId(row.season, row.leagueCode, dateIso, row.homeTeam, row.awayTeam),
+    season: row.season,
+    leagueCode: row.leagueCode,
+    leagueName: row.leagueName,
+    date: row.date,
+    dateIso,
+    homeTeam: row.homeTeam,
+    awayTeam: row.awayTeam,
+    fullTimeResult: ftr,
+    homeGoals: row.homeGoals,
+    awayGoals: row.awayGoals,
+    halfTimeHomeGoals: htHg,
+    halfTimeAwayGoals: htAg,
+    halfTimeResult: htRes,
+    homeShots: row.homeShots ?? null,
+    awayShots: row.awayShots ?? null,
+    homeShotsOnTarget: row.homeShotsOnTarget ?? null,
+    awayShotsOnTarget: row.awayShotsOnTarget ?? null,
+    homeCorners: row.homeCorners ?? null,
+    awayCorners: row.awayCorners ?? null,
+    homeFouls: row.homeFouls ?? null,
+    awayFouls: row.awayFouls ?? null,
+    homeYellows: row.homeYellows ?? null,
+    awayYellows: row.awayYellows ?? null,
+    homeReds: row.homeReds ?? null,
+    awayReds: row.awayReds ?? null,
+    referee: row.referee ?? null,
+    preMatchHomeOdds: row.preMatchHomeOdds ?? null,
+    preMatchDrawOdds: row.preMatchDrawOdds ?? null,
+    preMatchAwayOdds: row.preMatchAwayOdds ?? null,
+    closingHomeOdds: row.closingHomeOdds ?? null,
+    closingDrawOdds: row.closingDrawOdds ?? null,
+    closingAwayOdds: row.closingAwayOdds ?? null,
+    oddsOver25: row.oddsOver25 ?? null,
+    oddsUnder25: row.oddsUnder25 ?? null,
+    observedAtIso,
+    provenance: row.provenance ?? 'football-data.co.uk',
+  };
 }
 
 export const HISTORICAL_LEAGUES: Array<{ code: string; name: string; openFootballFile: string }> = [
@@ -96,11 +207,19 @@ export function parseFootballDataCsv(
   const iAway = idx('AwayTeam');
   const iFTHG = idx('FTHG');
   const iFTAG = idx('FTAG');
+  const iFTR = idx('FTR');
+  const iHTHG = idx('HTHG');
+  const iHTAG = idx('HTAG');
+  const iHTR = idx('HTR');
   if (iHome < 0 || iAway < 0 || iFTHG < 0 || iFTAG < 0) return [];
 
   const iRef = idx('Referee');
+  const iHS = idx('HS');
+  const iAS = idx('AS');
   const iHST = idx('HST');
   const iAST = idx('AST');
+  const iHC = idx('HC');
+  const iAC = idx('AC');
   const iHF = idx('HF');
   const iAF = idx('AF');
   const iHY = idx('HY');
@@ -108,7 +227,17 @@ export function parseFootballDataCsv(
   const iHR = idx('HR');
   const iAR = idx('AR');
 
-  // Prefer sharp closing Pinnacle -> Avg -> Bet365
+  // Pre-match 1X2 (opening / market snapshot before closing)
+  const iPreH = [idx('PSH'), idx('AvgH'), idx('B365H'), idx('WHH'), idx('BWH')];
+  const iPreD = [idx('PSD'), idx('AvgD'), idx('B365D'), idx('WHD'), idx('BWD')];
+  const iPreA = [idx('PSA'), idx('AvgA'), idx('B365A'), idx('WHA'), idx('BWA')];
+
+  // Sharp closing 1X2 (Pinnacle Closing -> Avg Closing -> Bet365 Closing)
+  const iClsH = [idx('PSCH'), idx('AvgCH'), idx('B365CH'), idx('MaxCH')];
+  const iClsD = [idx('PSCD'), idx('AvgCD'), idx('B365CD'), idx('MaxCD')];
+  const iClsA = [idx('PSCA'), idx('AvgCA'), idx('B365CA'), idx('MaxCA')];
+
+  // Prefer sharp closing Pinnacle -> Avg -> Bet365 for Over/Under 2.5
   const iO25P = idx('PC>2.5') >= 0 ? idx('PC>2.5') : idx('P>2.5');
   const iO25Avg = idx('AvgC>2.5') >= 0 ? idx('AvgC>2.5') : idx('Avg>2.5');
   const iO25B = idx('B365C>2.5') >= 0 ? idx('B365C>2.5') : idx('B365>2.5');
@@ -130,32 +259,66 @@ export function parseFootballDataCsv(
       for (const k of indices) {
         if (k < 0) continue;
         const v = parseOptionalNum(cols[k]);
-        if (v !== null && v >= 1.05 && v <= 20) return v;
+        if (v !== null && v >= 1.05 && v <= 50) return v;
       }
       return null;
     };
 
+    const rawDate = iDate >= 0 ? (cols[iDate] || '').trim() : '';
+    const dateIso = normalizeHistoricalDateToIso(rawDate);
+    const htHg = iHTHG >= 0 ? parseOptionalNum(cols[iHTHG]) : null;
+    const htAg = iHTAG >= 0 ? parseOptionalNum(cols[iHTAG]) : null;
+    const rawHtr = iHTR >= 0 ? (cols[iHTR] || '').trim().toUpperCase() : '';
+    const halfTimeResult: FullTimeOutcomeCode | null =
+      rawHtr === 'H' || rawHtr === 'D' || rawHtr === 'A'
+        ? rawHtr
+        : htHg !== null && htAg !== null
+          ? deriveFullTimeResult(htHg, htAg, null)
+          : null;
+    const fullTimeResult = deriveFullTimeResult(
+      homeGoals,
+      awayGoals,
+      iFTR >= 0 ? cols[iFTR] : null
+    );
     const refRaw = iRef >= 0 ? (cols[iRef] || '').trim() : '';
+
     rows.push({
+      id: buildHistoricalMatchId(seasonLabel, leagueCode, dateIso, homeTeam, awayTeam),
       season: seasonLabel,
       leagueCode,
       leagueName,
-      date: iDate >= 0 ? (cols[iDate] || '').trim() : '',
+      date: rawDate,
+      dateIso,
       homeTeam,
       awayTeam,
+      fullTimeResult,
       homeGoals,
       awayGoals,
+      halfTimeHomeGoals: htHg,
+      halfTimeAwayGoals: htAg,
+      halfTimeResult,
       referee: refRaw.length >= 2 ? refRaw : null,
+      homeShots: iHS >= 0 ? parseOptionalNum(cols[iHS]) : null,
+      awayShots: iAS >= 0 ? parseOptionalNum(cols[iAS]) : null,
       homeShotsOnTarget: iHST >= 0 ? parseOptionalNum(cols[iHST]) : null,
       awayShotsOnTarget: iAST >= 0 ? parseOptionalNum(cols[iAST]) : null,
+      homeCorners: iHC >= 0 ? parseOptionalNum(cols[iHC]) : null,
+      awayCorners: iAC >= 0 ? parseOptionalNum(cols[iAC]) : null,
       homeFouls: iHF >= 0 ? parseOptionalNum(cols[iHF]) : null,
       awayFouls: iAF >= 0 ? parseOptionalNum(cols[iAF]) : null,
       homeYellows: iHY >= 0 ? parseOptionalNum(cols[iHY]) : null,
       awayYellows: iAY >= 0 ? parseOptionalNum(cols[iAY]) : null,
       homeReds: iHR >= 0 ? parseOptionalNum(cols[iHR]) : null,
       awayReds: iAR >= 0 ? parseOptionalNum(cols[iAR]) : null,
+      preMatchHomeOdds: pickOdds(...iPreH),
+      preMatchDrawOdds: pickOdds(...iPreD),
+      preMatchAwayOdds: pickOdds(...iPreA),
+      closingHomeOdds: pickOdds(...iClsH),
+      closingDrawOdds: pickOdds(...iClsD),
+      closingAwayOdds: pickOdds(...iClsA),
       oddsOver25: pickOdds(iO25P, iO25Avg, iO25B),
       oddsUnder25: pickOdds(iU25P, iU25Avg, iU25B),
+      provenance: 'football-data.co.uk',
     });
   }
   return rows;
@@ -171,33 +334,55 @@ export function parseOpenFootballJson(
   if (!obj || !Array.isArray(obj.matches)) return [];
   const rows: HistoricalMatchRow[] = [];
   for (const m of obj.matches) {
-    const score = (m.score as { ft?: [number, number] } | undefined)?.ft;
+    const score = (m.score as { ft?: [number, number]; ht?: [number, number] } | undefined)?.ft;
     if (!Array.isArray(score) || score.length < 2) continue;
     const hg = Number(score[0]);
     const ag = Number(score[1]);
+    const htScore = (m.score as { ht?: [number, number] } | undefined)?.ht;
+    const htHg = Array.isArray(htScore) && htScore.length >= 2 && Number.isFinite(Number(htScore[0])) ? Number(htScore[0]) : null;
+    const htAg = Array.isArray(htScore) && htScore.length >= 2 && Number.isFinite(Number(htScore[1])) ? Number(htScore[1]) : null;
     const homeTeam = String(m.team1 || '').trim();
     const awayTeam = String(m.team2 || '').trim();
     if (!homeTeam || !awayTeam || !Number.isFinite(hg) || !Number.isFinite(ag)) continue;
+    const rawDate = String(m.date || '').trim();
+    const dateIso = normalizeHistoricalDateToIso(rawDate);
     rows.push({
+      id: buildHistoricalMatchId(seasonLabel, leagueCode, dateIso, homeTeam, awayTeam),
       season: seasonLabel,
       leagueCode,
       leagueName,
-      date: String(m.date || '').trim(),
+      date: rawDate,
+      dateIso,
       homeTeam,
       awayTeam,
+      fullTimeResult: deriveFullTimeResult(hg, ag, null),
       homeGoals: hg,
       awayGoals: ag,
+      halfTimeHomeGoals: htHg,
+      halfTimeAwayGoals: htAg,
+      halfTimeResult: htHg !== null && htAg !== null ? deriveFullTimeResult(htHg, htAg, null) : null,
       referee: null,
+      homeShots: null,
+      awayShots: null,
       homeShotsOnTarget: null,
       awayShotsOnTarget: null,
+      homeCorners: null,
+      awayCorners: null,
       homeFouls: null,
       awayFouls: null,
       homeYellows: null,
       awayYellows: null,
       homeReds: null,
       awayReds: null,
+      preMatchHomeOdds: null,
+      preMatchDrawOdds: null,
+      preMatchAwayOdds: null,
+      closingHomeOdds: null,
+      closingDrawOdds: null,
+      closingAwayOdds: null,
       oddsOver25: null,
       oddsUnder25: null,
+      provenance: 'openfootball',
     });
   }
   return rows;
@@ -607,9 +792,13 @@ export function lookupLeaguePrior(
 }
 
 /**
- * Fetches live 2-season historical match data from football-data.co.uk CSVs (with openfootball JSON fallback).
+ * Fetches live 2-season historical match data from football-data.co.uk CSVs (with openfootball JSON fallback)
+ * returning both the aggregated calibration profile AND normalized individual match records.
  */
-export async function fetchTwoSeasonCalibrationProfile(): Promise<TwoSeasonCalibrationProfile> {
+export async function fetchTwoSeasonCalibrationAndMatches(): Promise<{
+  profile: TwoSeasonCalibrationProfile;
+  normalizedMatches: NormalizedHistoricalMatch[];
+}> {
   const allRows: HistoricalMatchRow[] = [];
   const sourceNotes: string[] = [];
 
@@ -654,5 +843,18 @@ export async function fetchTwoSeasonCalibrationProfile(): Promise<TwoSeasonCalib
     }
   }
 
-  return computeTwoSeasonCalibration(allRows, sourceNotes);
+  const nowIso = new Date().toISOString();
+  const normalizedMatches = allRows.map((row) => toNormalizedHistoricalMatch(row, nowIso));
+  return {
+    profile: computeTwoSeasonCalibration(allRows, sourceNotes),
+    normalizedMatches,
+  };
+}
+
+/**
+ * Fetches live 2-season historical match data and returns the calibration profile (backward-compatible wrapper).
+ */
+export async function fetchTwoSeasonCalibrationProfile(): Promise<TwoSeasonCalibrationProfile> {
+  const res = await fetchTwoSeasonCalibrationAndMatches();
+  return res.profile;
 }

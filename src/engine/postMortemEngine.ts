@@ -66,32 +66,38 @@ export function selectBestGoalsMarketPerFixture(
 }
 
 /**
- * Removes duplicate PENDING picks on the same matchday fixture (keeping the strongest one).
- * Never modifies or removes settled historical records (WON/LOST/VOID/POSTPONED).
+ * Removes duplicate PENDING picks.
+ * - Default mode (allowMultipleMarketsPerFixture = false): keeps strictly ONE pending pick per fixture
+ *   and drops pending picks when any pick on that fixture has already settled.
+ * - Multi-market mode (allowMultipleMarketsPerFixture = true, Stage 2+): evaluates and deduplicates each
+ *   (fixtureId, market) pair independently so verified 1X2, Over 2.5, and BTTS picks on the same match coexist.
  */
 export function dedupePendingPredictionsByFixture(
-  predictions: MatchPrediction[]
+  predictions: MatchPrediction[],
+  options?: { allowMultipleMarketsPerFixture?: boolean }
 ): MatchPrediction[] {
+  const allowMulti = options?.allowMultipleMarketsPerFixture === true;
   const settled: MatchPrediction[] = [];
-  const pendingBestByFixture = new Map<string, MatchPrediction>();
-  const settledFixtureKeys = new Set<string>();
+  const pendingBestByKey = new Map<string, MatchPrediction>();
+  const settledKeys = new Set<string>();
 
   for (const p of predictions) {
     const fxKey = p.fixtureId || `${p.homeTeam}__${p.awayTeam}__${p.matchDateUtc3}`;
+    const dedupeKey = allowMulti ? `${fxKey}::${p.market}` : fxKey;
     if (p.settlementStatus !== 'PENDING') {
       settled.push(p);
-      settledFixtureKeys.add(fxKey);
+      settledKeys.add(dedupeKey);
     }
   }
 
   for (const p of predictions) {
     if (p.settlementStatus !== 'PENDING') continue;
     const fxKey = p.fixtureId || `${p.homeTeam}__${p.awayTeam}__${p.matchDateUtc3}`;
-    // If a fixture already has a settled pick, don't leave a second market pending
-    if (settledFixtureKeys.has(fxKey)) continue;
-    const prev = pendingBestByFixture.get(fxKey);
+    const dedupeKey = allowMulti ? `${fxKey}::${p.market}` : fxKey;
+    if (settledKeys.has(dedupeKey)) continue;
+    const prev = pendingBestByKey.get(dedupeKey);
     if (!prev) {
-      pendingBestByFixture.set(fxKey, p);
+      pendingBestByKey.set(dedupeKey, p);
       continue;
     }
     const prevVerifiedRank = prev.verificationStatus === 'VERIFIED' ? 1 : 0;
@@ -101,11 +107,11 @@ export function dedupePendingPredictionsByFixture(
       (nextVerifiedRank === prevVerifiedRank &&
         computeGoalsCandidateCompositeScore(p) > computeGoalsCandidateCompositeScore(prev))
     ) {
-      pendingBestByFixture.set(fxKey, p);
+      pendingBestByKey.set(dedupeKey, p);
     }
   }
 
-  return [...pendingBestByFixture.values(), ...settled].sort((a, b) =>
+  return [...pendingBestByKey.values(), ...settled].sort((a, b) =>
     (b.kickoffIso || '').localeCompare(a.kickoffIso || '')
   );
 }
@@ -679,4 +685,14 @@ export function evaluatePlayerPostMortemRiskGate(
 
 export function isGoalsMarketType(m: PostMortemMarket): m is MarketType {
   return m === 'OVER_2_5' || m === 'BTTS_YES';
+}
+
+export function isMatchMarketType(m: PostMortemMarket): m is MarketType {
+  return (
+    m === 'OVER_2_5' ||
+    m === 'BTTS_YES' ||
+    m === 'HOME_WIN' ||
+    m === 'DRAW' ||
+    m === 'AWAY_WIN'
+  );
 }

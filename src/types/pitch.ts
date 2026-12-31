@@ -1,7 +1,7 @@
 export type PitchTheme = 'frost-sky' | 'midnight' | 'panther-black';
 export type PitchAccent = 'blue' | 'violet' | 'rose' | 'amber' | 'teal';
 
-export type MarketType = 'OVER_2_5' | 'BTTS_YES';
+export type MarketType = 'OVER_2_5' | 'BTTS_YES' | 'HOME_WIN' | 'DRAW' | 'AWAY_WIN';
 export type VerificationStatus = 'PENDING_REVIEW' | 'VERIFIED' | 'REJECTED';
 export type SettlementStatus = 'PENDING' | 'WON' | 'LOST' | 'VOID' | 'POSTPONED' | 'UNVERIFIED';
 export type CardSettlementType = 'YELLOW' | 'SECOND_YELLOW' | 'RED' | 'NONE';
@@ -171,6 +171,9 @@ export interface FootballFixture {
   under25Odds?: number | null;
   bttsYesOdds?: number | null;
   bttsNoOdds?: number | null;
+  homeWinOdds?: number | null;
+  drawOdds?: number | null;
+  awayWinOdds?: number | null;
   oddsSource?: string | null;
   oddsAgeMinutes: number;
   sampleSizeMatches: number;
@@ -281,10 +284,15 @@ export interface MatchPrediction {
   market: MarketType;
   over25Probability: number;
   bttsProbability: number;
+  homeWinProbability?: number;
+  drawProbability?: number;
+  awayWinProbability?: number;
   selectedProbability: number;
   expectedHomeGoals: number;
   expectedAwayGoals: number;
   expectedTotalGoals: number;
+  noBetDataQualityScore?: number;
+  noBetRiskWarnings?: string[];
   decimalOdds: number;
   hasLiveBookmakerOdds?: boolean;
   edgeValue: number;
@@ -751,6 +759,26 @@ export interface PerformanceSummary {
   shotsHitRate?: number;
 }
 
+export interface LiveMatchEvent {
+  id: string;
+  type: 'GOAL' | 'YELLOW' | 'RED' | 'SUB';
+  minute: number;
+  playerName: string;
+  team: 'home' | 'away';
+  detail?: string;
+}
+
+export interface LiveMatchTelemetry {
+  fixtureId: string;
+  matchStatus: 'PENDING' | 'LIVE' | 'FINISHED' | 'SETTLED' | 'POSTPONED' | 'CANCELLED';
+  matchMinute: string;
+  liveHomeGoals: number;
+  liveAwayGoals: number;
+  events: LiveMatchEvent[];
+  freshnessIso: string;
+  staleFeed: boolean;
+}
+
 export interface PublicDashboardPayload {
   fixtures: FootballFixture[];
   predictions: MatchPrediction[];
@@ -758,6 +786,7 @@ export interface PublicDashboardPayload {
   attackerPredictions?: PlayerAttackerPrediction[];
   combinations: OddsCombination[];
   performance: PerformanceSummary;
+  liveMatches?: LiveMatchTelemetry[];
   metadata: {
     lastRunIso: string | null;
     lastGoalsRunIso?: string | null;
@@ -865,4 +894,348 @@ export interface AdminDashboardPayload {
     reason: string;
   } | null;
   overdueScheduledFixturesCount?: number;
+  dataCompletenessAudit?: DataCompletenessAuditReport | null;
+  learningRepositorySummary?: LearningRepositorySummary | null;
+  stage2ValidationReport?: Stage2ValidationReport | null;
 }
+
+export type FullTimeOutcomeCode = 'H' | 'D' | 'A';
+
+export type EvolutionMarketKey =
+  | 'OVER_2_5'
+  | 'BTTS_YES'
+  | 'HOME_WIN'
+  | 'DRAW'
+  | 'AWAY_WIN'
+  | 'ANYTIME_GOALSCORER'
+  | 'POTENTIAL_GOALSCORER'
+  | 'FIRST_GOALSCORER'
+  | 'TWO_PLUS_GOALS'
+  | 'PLAYER_ASSIST'
+  | 'POTENTIAL_ASSIST'
+  | 'SHOTS_ON_TARGET_2_PLUS'
+  | 'PLAYER_YELLOW_CARD';
+
+export type MarketCompletenessStatus =
+  | 'READY'
+  | 'PARTIAL'
+  | 'BLOCKED_PENDING_FORWARD_COLLECTION';
+
+export interface NormalizedHistoricalMatch {
+  id: string;
+  season: string;
+  leagueCode: string;
+  leagueName: string;
+  date: string;
+  dateIso: string;
+  homeTeam: string;
+  awayTeam: string;
+  fullTimeResult: FullTimeOutcomeCode;
+  homeGoals: number;
+  awayGoals: number;
+  halfTimeHomeGoals: number | null;
+  halfTimeAwayGoals: number | null;
+  halfTimeResult: FullTimeOutcomeCode | null;
+  homeShots: number | null;
+  awayShots: number | null;
+  homeShotsOnTarget: number | null;
+  awayShotsOnTarget: number | null;
+  homeCorners: number | null;
+  awayCorners: number | null;
+  homeFouls: number | null;
+  awayFouls: number | null;
+  homeYellows: number | null;
+  awayYellows: number | null;
+  homeReds: number | null;
+  awayReds: number | null;
+  referee: string | null;
+  preMatchHomeOdds: number | null;
+  preMatchDrawOdds: number | null;
+  preMatchAwayOdds: number | null;
+  closingHomeOdds: number | null;
+  closingDrawOdds: number | null;
+  closingAwayOdds: number | null;
+  oddsOver25: number | null;
+  oddsUnder25: number | null;
+  observedAtIso: string;
+  provenance: 'football-data.co.uk' | 'openfootball' | 'live-settled';
+}
+
+export interface MarketCompletenessAudit {
+  market: EvolutionMarketKey;
+  label: string;
+  status: MarketCompletenessStatus;
+  historicalRowsTotal: number;
+  historicalRowsUsable: number;
+  liveRecordsTotal: number;
+  liveRecordsWithKeyEvidence: number;
+  missingCapabilities: string[];
+  notes: string;
+}
+
+export interface DataCompletenessAuditReport {
+  generatedAtIso: string;
+  historicalMatchesTotal: number;
+  historicalLeagues: string[];
+  historicalSeasons: string[];
+  historicalEarliestDateIso: string | null;
+  historicalLatestDateIso: string | null;
+  historicalFieldCoverage: {
+    withFullTimeResult: number;
+    withHalfTimeResult: number;
+    withShots: number;
+    withShotsOnTarget: number;
+    withCorners: number;
+    withFouls: number;
+    withYellows: number;
+    withReferee: number;
+    withPreMatch1x2Odds: number;
+    withClosing1x2Odds: number;
+    withOver25Odds: number;
+    withPlayerLevelStats: number;
+  };
+  liveFieldCoverage: {
+    fixturesTotal: number;
+    fixturesWithXg: number;
+    fixturesWith1x2Odds: number;
+    fixturesWithOver25Odds: number;
+    fixturesWithBttsOdds: number;
+    predictionsTotal: number;
+    cardsTotal: number;
+    cardsWithFoulsOrReferee: number;
+    attackersTotal: number;
+    attackersWithPreMatchSotAvg: number;
+    immutableSnapshotsTotal: number;
+  };
+  markets: MarketCompletenessAudit[];
+}
+
+export interface PreMatchPlayerFeatureSnapshot {
+  playerName: string;
+  playerTeam: string;
+  position: string | null;
+  tacticalSlot: string | null;
+  lineupStatus: 'CONFIRMED' | 'PROJECTED';
+  starterLikelihood: number;
+  expectedMinutes: number | null;
+  seasonGoals: number | null;
+  seasonAssists: number | null;
+  shotsOnTargetAvg: number | null;
+  shotsTotalAvg: number | null;
+  xgPer90: number | null;
+  xaPer90: number | null;
+  foulsAvg: number | null;
+  yellowCardsSeason: number | null;
+  tacklesAvg: number | null;
+  observedAtIso: string;
+  dataSource: string;
+}
+
+export interface PreMatchEvidenceSnapshot {
+  id: string;
+  fixtureId: string;
+  competition: string;
+  homeTeam: string;
+  awayTeam: string;
+  kickoffIso: string;
+  cutoffIso: string;
+  observedAtIso: string;
+  snapshotHash: string;
+  immutable: true;
+  provenance: string[];
+  teamFeatures: {
+    homeAvgGoalsScored: number;
+    homeAvgGoalsConceded: number;
+    awayAvgGoalsScored: number;
+    awayAvgGoalsConceded: number;
+    leagueAvgGoals: number;
+    homeXg: number | null;
+    awayXg: number | null;
+    homeForm: string;
+    awayForm: string;
+    sampleSizeMatches: number;
+    statsBasis: StatsBasis | 'NONE';
+    homeFormation: string | null;
+    awayFormation: string | null;
+    refereeName: string | null;
+    historicalSampleBeforeKickoff: number;
+  };
+  marketPrices: {
+    homeWinOdds: number | null;
+    drawOdds: number | null;
+    awayWinOdds: number | null;
+    over25Odds: number | null;
+    under25Odds: number | null;
+    bttsYesOdds: number | null;
+    bttsNoOdds: number | null;
+    oddsSource: string | null;
+    oddsAgeMinutes: number;
+  };
+  playerFeatures: PreMatchPlayerFeatureSnapshot[];
+  completenessScore: number;
+  createdAt: string;
+}
+
+export interface NoBetDecisionRecord {
+  id: string;
+  fixtureId: string;
+  market: EvolutionMarketKey;
+  candidateLabel: string;
+  modelProbability: number;
+  availableOdds: number | null;
+  impliedProbability: number | null;
+  status: 'APPROVED' | 'REJECTED';
+  hardBlockers: string[];
+  riskWarnings: string[];
+  rejectionReasons: string[];
+  dataQualityScore: number;
+  modelVersion: string;
+  decisionAtIso: string;
+  counterfactualOutcome?: 'WON' | 'LOST' | 'VOID' | 'PENDING';
+}
+
+export interface NoBetCriterionResult {
+  index: number;
+  name: string;
+  passed: boolean;
+  hardGate: boolean;
+  reason: string;
+}
+
+export interface NoBetEvaluationResult {
+  approved: boolean;
+  hardBlockers: string[];
+  riskWarnings: string[];
+  rejectionReasons: string[];
+  criteria: NoBetCriterionResult[];
+  dataQualityScore: number;
+  record: NoBetDecisionRecord;
+}
+
+export type WalkForwardReadinessVerdict =
+  | 'VALIDATED'
+  | 'NEEDS_CALIBRATION'
+  | 'NO_ODDS_BENCHMARK'
+  | 'INSUFFICIENT_SAMPLE';
+
+export interface WalkForwardMarketBenchmark {
+  market: 'HOME_WIN' | 'DRAW' | 'AWAY_WIN' | 'OVER_2_5' | 'BTTS_YES';
+  label: string;
+  sampleSize: number;
+  wins: number;
+  hitRate: number;
+  brierScore: number;
+  logLoss: number;
+  calibrationError: number;
+  oddsSampleSize: number;
+  evQualifiedCount: number;
+  evHitRate: number | null;
+  evRoiPercent: number | null;
+  readinessVerdict: WalkForwardReadinessVerdict;
+  notes: string;
+}
+
+export interface Stage2ValidationReport {
+  generatedAtIso: string;
+  modelVersion: string;
+  totalHistoricalMatches: number;
+  evaluatedOutOfSampleCount: number;
+  leakageViolationCount: number;
+  sum1x2MaxDeviationPct: number;
+  markets: WalkForwardMarketBenchmark[];
+}
+
+export interface SettledOutcomeRecord {
+  id: string;
+  predictionId: string;
+  fixtureId: string;
+  snapshotId: string | null;
+  market: EvolutionMarketKey;
+  kickoffIso: string;
+  settledAtIso: string;
+  predictedProbability: number;
+  decimalOdds: number | null;
+  settlementStatus: SettlementStatus;
+  actualHomeGoals: number | null;
+  actualAwayGoals: number | null;
+}
+
+export interface ForensicReportRecord {
+  id: string;
+  fixtureId: string;
+  snapshotId: string | null;
+  archetype: string;
+  summary: string;
+  preMatchSignals: string[];
+  missingDataGaps: string[];
+  modelLimitations: string[];
+  unpredictableShocks: string[];
+  hypothesisIds: string[];
+  createdAt: string;
+}
+
+export interface HypothesisRecord {
+  id: string;
+  market: EvolutionMarketKey;
+  title: string;
+  status: 'PROPOSED' | 'VALIDATED' | 'FAILED';
+  supportCount: number;
+  outOfSampleDeltaBrier: number | null;
+  createdAt: string;
+  evaluatedAt: string | null;
+}
+
+export interface TrainingDatasetRecord {
+  id: string;
+  market: EvolutionMarketKey;
+  sampleSize: number;
+  dateRangeStartIso: string;
+  dateRangeEndIso: string;
+  createdAt: string;
+  leakageChecked: boolean;
+}
+
+export interface ModelVersionRecord {
+  versionId: string;
+  market: EvolutionMarketKey | 'GLOBAL';
+  role: 'CHAMPION' | 'CHALLENGER' | 'ARCHIVED';
+  metrics: {
+    brierScore: number | null;
+    logLoss: number | null;
+    calibrationError: number | null;
+    hitRate: number | null;
+    sampleSize: number;
+  };
+  promotedAtIso: string | null;
+  createdAt: string;
+}
+
+export interface LearningRepositorySummary {
+  version: number;
+  updatedAt: string;
+  historicalMatchesCount: number;
+  evidenceSnapshotsCount: number;
+  candidateEvaluationsCount: number;
+  noBetDecisionsCount: number;
+  settledOutcomesCount: number;
+  forensicReportsCount: number;
+  hypothesesCount: number;
+  trainingDatasetsCount: number;
+  modelVersionsCount: number;
+  activeChampionVersion: string;
+}
+
+export interface LearningRepositoryState {
+  version: number;
+  updatedAt: string;
+  historicalMatches: NormalizedHistoricalMatch[];
+  completenessAudit: DataCompletenessAuditReport | null;
+  evidenceSnapshots: PreMatchEvidenceSnapshot[];
+  noBetDecisions: NoBetDecisionRecord[];
+  settledOutcomes: SettledOutcomeRecord[];
+  forensicReports: ForensicReportRecord[];
+  hypotheses: HypothesisRecord[];
+  trainingDatasets: TrainingDatasetRecord[];
+  modelVersions: ModelVersionRecord[];
+}
+

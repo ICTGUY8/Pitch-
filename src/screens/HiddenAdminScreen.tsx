@@ -94,7 +94,7 @@ import {
   syncPublicDashboardToFirestore,
   type CloudSyncSummary,
 } from '../services/firebase';
-import { formatLocalDateTime } from '../utils/formatting';
+import { formatLocalDateTime, formatMatchMarketLabel } from '../utils/formatting';
 import { parseFriendlyError } from '../utils/errorHelpers';
 import { TacticalShieldIcon } from '../components/PitchIcons';
 import { ErrorDialog, ErrorNotice } from '../components/ErrorDialog';
@@ -2414,15 +2414,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                     style={{ background: 'var(--card-bg)' }}
                   >
                     <div className="flex items-center justify-between font-mono-num font-bold text-[var(--text-primary)]">
-                      <span>
-                        {ev.market === 'OVER_2_5'
-                          ? 'Over 2.5'
-                          : ev.market === 'PLAYER_CARD'
-                            ? 'Player Cards'
-                            : ev.market === 'SHOTS_ON_TARGET_2_PLUS'
-                              ? '2+ Shots OT'
-                              : 'BTTS Yes'}
-                      </span>
+                      <span>{formatMatchMarketLabel(ev.market, true)}</span>
                       <span className="text-[var(--accent)]">
                         {Math.round(ev.previousThreshold * 100)}% &rarr; {Math.round(ev.newThreshold * 100)}%
                       </span>
@@ -2470,13 +2462,7 @@ export const HiddenAdminScreen: React.FC<{ onExitPublic: () => void }> = ({ onEx
                         }
                       >
                         {lesson.outcomeType === 'WIN_SIGNAL' ? 'WIN SIGNAL' : 'LOSS WARNING'} ·{' '}
-                        {lesson.market === 'OVER_2_5'
-                          ? 'Over 2.5'
-                          : lesson.market === 'PLAYER_CARD'
-                            ? 'Cards'
-                            : lesson.market === 'SHOTS_ON_TARGET_2_PLUS'
-                              ? '2+ Shots OT'
-                              : 'BTTS'}
+                        {formatMatchMarketLabel(lesson.market, true)}
                       </span>
                       <span className="text-[var(--text-muted)] truncate max-w-[140px]">
                         {lesson.modelUsed}

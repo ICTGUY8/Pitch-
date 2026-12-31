@@ -17,6 +17,7 @@ import {
   formatLocalDate,
   formatLocalDateReadable,
   formatLocalTime,
+  formatMatchMarketLabel,
   getLocalDateKey,
 } from '../utils/formatting';
 import {
@@ -43,6 +44,8 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
 }) => {
   const perf = data?.performance;
 
+  const [selectedResultMarket, setSelectedResultMarket] = useState<string>('ALL');
+
   const isGenuinePreKickoff = (p: MatchPrediction) =>
     p.wasRetroactiveReplay !== true &&
     p.publishedBeforeKickoff !== false &&
@@ -50,44 +53,50 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
 
   const settledMatches = useMemo(() => {
     if (!data) return [];
-    return data.predictions
-      .filter(
-        (p) =>
-          p.verificationStatus === 'VERIFIED' &&
-          p.settlementStatus !== 'PENDING' &&
-          isGenuinePreKickoff(p) &&
-          isOnOrAfterPublicEpoch(p.matchDateUtc3, p.kickoffIso, p.createdAt)
-      )
-      .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
-  }, [data]);
+    const list = data.predictions.filter(
+      (p) =>
+        p.verificationStatus === 'VERIFIED' &&
+        p.settlementStatus !== 'PENDING' &&
+        isGenuinePreKickoff(p) &&
+        isOnOrAfterPublicEpoch(p.matchDateUtc3, p.kickoffIso, p.createdAt)
+    );
+    if (selectedResultMarket === 'ALL') return list.sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
+    return list.filter((p) => {
+      if (selectedResultMarket === 'OVER_2_5') return p.marketType === 'OVER_2_5';
+      if (selectedResultMarket === 'BTTS') return p.marketType === 'BTTS_YES';
+      if (selectedResultMarket === '1X2') return p.marketType === 'HOME_WIN' || p.marketType === 'DRAW' || p.marketType === 'AWAY_WIN';
+      if (selectedResultMarket === 'GOALSCORER') return p.marketType === 'ANYTIME_GOALSCORER' || p.marketType === 'FIRST_GOALSCORER';
+      return false;
+    }).sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
+  }, [data, selectedResultMarket]);
 
-  const settledCards = useMemo(
-    () =>
-      (data?.cardPredictions ?? [])
-        .filter(
-          (c) =>
-            isEligibleVerifiedPlayerPick(c) &&
-            isAllowedYellowCardCompetition(c.competition) &&
-            c.settlementStatus !== 'PENDING' &&
-            isOnOrAfterPublicEpoch(c.matchDateUtc3, c.kickoffIso, c.createdAt)
-        )
-        .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso)),
-    [data?.cardPredictions]
-  );
+  const settledCards = useMemo(() => {
+    const list = (data?.cardPredictions ?? []).filter(
+      (c) =>
+        isEligibleVerifiedPlayerPick(c) &&
+        isAllowedYellowCardCompetition(c.competition) &&
+        c.settlementStatus !== 'PENDING' &&
+        isOnOrAfterPublicEpoch(c.matchDateUtc3, c.kickoffIso, c.createdAt)
+    );
+    if (selectedResultMarket === 'ALL' || selectedResultMarket === 'YELLOW_CARD') {
+      return list.sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
+    }
+    return [];
+  }, [data?.cardPredictions, selectedResultMarket]);
 
-  const settledShotsOnTarget = useMemo(
-    () =>
-      (data?.attackerPredictions ?? [])
-        .filter(
-          (a) =>
-            isEligibleVerifiedPlayerPick(a) &&
-            a.marketType === 'SHOTS_ON_TARGET_2_PLUS' &&
-            a.settlementStatus !== 'PENDING' &&
-            isOnOrAfterPublicEpoch(a.matchDateUtc3, a.kickoffIso, a.createdAt)
-        )
-        .sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso)),
-    [data?.attackerPredictions]
-  );
+  const settledShotsOnTarget = useMemo(() => {
+    const list = (data?.attackerPredictions ?? []).filter(
+      (a) =>
+        isEligibleVerifiedPlayerPick(a) &&
+        a.marketType === 'SHOTS_ON_TARGET_2_PLUS' &&
+        a.settlementStatus !== 'PENDING' &&
+        isOnOrAfterPublicEpoch(a.matchDateUtc3, a.kickoffIso, a.createdAt)
+    );
+    if (selectedResultMarket === 'ALL' || selectedResultMarket === 'SHOTS_ON_TARGET_2_PLUS') {
+      return list.sort((a, b) => b.kickoffIso.localeCompare(a.kickoffIso));
+    }
+    return [];
+  }, [data?.attackerPredictions, selectedResultMarket]);
 
   // Unified date-grouped ledger (2026-12-27 onward) so days with only Cards/SoT (e.g. Mon 28 Dec) always appear
   const unifiedByDate = useMemo(() => {
@@ -555,6 +564,37 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
         </div>
       )}
 
+      {/* In-Tab Market Filter Buttons (Stage 6) */}
+      {!loading && (
+        <div className="flex items-center gap-2 overflow-x-auto pb-2 scrollbar-none">
+          {[
+            { key: 'ALL', label: 'All Markets' },
+            { key: 'OVER_2_5', label: 'Over 2.5 Goals' },
+            { key: 'BTTS', label: 'BTTS Yes' },
+            { key: '1X2', label: 'Match Result 1X2' },
+            { key: 'GOALSCORER', label: 'Goalscorers' },
+            { key: 'YELLOW_CARD', label: 'Yellow Cards' },
+            { key: 'SHOTS_ON_TARGET_2_PLUS', label: '2+ Shots OT' },
+          ].map((filter) => {
+            const isActive = selectedResultMarket === filter.key;
+            return (
+              <button
+                key={filter.key}
+                type="button"
+                onClick={() => setSelectedResultMarket(filter.key)}
+                className={`px-4 py-2 rounded-xl text-xs font-bold shrink-0 transition-all cursor-pointer ${
+                  isActive
+                    ? 'bg-[var(--accent)] text-[var(--accent-contrast)] shadow-xs'
+                    : 'bg-[var(--card-bg)] text-[var(--text-secondary)] border border-[var(--border)] hover:border-[var(--accent)]'
+                }`}
+              >
+                {filter.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {!loading &&
         unifiedByDate.map(([dateKey, bucket]) => {
           const allItems = [...bucket.matches, ...bucket.cards, ...bucket.shots];
@@ -594,7 +634,7 @@ export const ResultsHistoryScreen: React.FC<ResultsHistoryScreenProps> = ({
                     <div className="flex items-center gap-3 shrink-0">
                       <div className="text-right">
                         <div className="text-xs font-bold text-[var(--accent)]">
-                          {item.market === 'OVER_2_5' ? 'Over 2.5' : 'BTTS Yes'}
+                          {formatMatchMarketLabel(item.market, true)}
                         </div>
                         <div className="font-mono-num text-[11px] text-[var(--text-muted)]">
                           {item.actualHomeGoals != null && item.actualAwayGoals != null
